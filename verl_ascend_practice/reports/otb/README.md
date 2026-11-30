@@ -85,8 +85,6 @@ and `metrics.log` contains all trainer metrics.
 ## Training results
 
 The training run completed 100 updates with process/container exit codes 0/0.
-[All 101 metric records](otb_training_metrics_187.jsonl) include initial
-validation at step 0 and every training step from 1 to 100.
 
 | Measurement | Result |
 | --- | ---: |
