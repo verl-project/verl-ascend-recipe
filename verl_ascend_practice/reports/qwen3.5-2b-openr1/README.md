@@ -14,7 +14,7 @@ Open-R1 图像与数学问题 → vLLM-Ascend TP1（每 prompt 5 条 response）
 
 | 路径 | 内容 |
 | --- | --- |
-| `run_qwen3_5_2b_openr1_fsdp2_npu.sh` | 训练配置、数据准备与启动入口 |
+| [run_qwen3_5_2b_openr1_fsdp2_npu.sh](../../../grpo/qwen3.5-2b/run_qwen3_5_2b_openr1_fsdp2_npu.sh) | 训练配置、数据准备与启动入口 |
 | `README.md` | 环境、复现命令、关键配置与结果 |
 | `assets/reward_curve.png` | reward 逐步值及 10-step moving average |
 | `assets/loss_curve.png` | actor loss 逐步值及 10-step moving average |
