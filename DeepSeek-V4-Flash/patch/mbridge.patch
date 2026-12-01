@@ -1,5 +1,5 @@
 diff --git a/mbridge/core/bridge.py b/mbridge/core/bridge.py
-index 031e922..d353fe0 100644
+index 031e922..491da90 100644
 --- a/mbridge/core/bridge.py
 +++ b/mbridge/core/bridge.py
 @@ -171,7 +171,7 @@ class Bridge(ABC):
@@ -101,6 +101,15 @@ index 031e922..d353fe0 100644
  
          return ret
  
+@@ -770,7 +773,7 @@ class Bridge(ABC):
+             and "expert_bias" not in mcore_weights_name
+         ):
+             hf_weights = [
+-                w.to(self.dtype) if w.dtype != self.dtype else w for w in hf_weights
++                w.to(self.dtype) if w.is_floating_point() and w.dtype != self.dtype else w for w in hf_weights
+             ]
+ 
+         if len(hf_weights) == 1:
 @@ -852,7 +855,7 @@ class Bridge(ABC):
          if self.mpu.tp_size == 1:
              assert len(mcore_weights) == 1
