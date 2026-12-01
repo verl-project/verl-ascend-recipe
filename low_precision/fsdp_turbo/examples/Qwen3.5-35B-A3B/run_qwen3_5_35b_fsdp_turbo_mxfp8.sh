@@ -57,11 +57,6 @@ RUNTIME_ENV=${RUNTIME_ENV:-"${WORKING_DIR}/verl/trainer/runtime_env.yaml"}
 QUANT_MODE=${QUANT_MODE-ascend}
 # training-side FSDPTurbo dynamic MXFP8 switch: 1=on (actor+ref), 0=pure bf16
 MXFP8=${MXFP8:-1}
-# rollout-side online MXFP8 gate (the env switch of vllm-ascend-scalefix.patch, off by default
-# in the patch): bf16 on-disk weights get quantized online at engine load and the per-step RL
-# refit reuses the same chain. Unset means scalefix is installed but the gate stays closed
-# (silently bf16), hence default 1 here plus an explicit npu-block export.
-VLLM_ASCEND_ONLINE_WEIGHT_QUANT=${VLLM_ASCEND_ONLINE_WEIGHT_QUANT:-1}
 ########################### MXFP8 quantization plan (training side) ###########################
 QUANT_APPLY_MODULES="['model.language_model.layers.{*}']"
 QUANT_IGNORED_MODULES="['model.language_model.layers.{*}.linear_attn.*']"
@@ -87,8 +82,6 @@ case "${DEVICE}" in
         # HF_DEACTIVATE_ASYNC_LOAD disables the async-loading race
         export PYTORCH_NPU_ALLOC_CONF=${PYTORCH_NPU_ALLOC_CONF:-max_split_size_mb:1024}
         export HF_DEACTIVATE_ASYNC_LOAD=${HF_DEACTIVATE_ASYNC_LOAD:-1}
-        # scalefix env gate: explicit export so ray child processes inherit it
-        export VLLM_ASCEND_ONLINE_WEIGHT_QUANT
         n_devices_per_node=8
         fsdp_size=8
         EP_SIZE=8

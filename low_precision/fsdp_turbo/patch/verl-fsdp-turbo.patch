@@ -4,7 +4,7 @@
 #   1. fsdp-rollout-quant：FSDP 引擎 set_rollout_weight_quantizer 接线
 #   2. vllm-translate-names：量化 refit 权重名映射 translate_weight_names_for_vllm
 #   3. gdn-repack：GDN conv 权重 refit 重打包（VERL_GDN_REPACK=0 可关）
-#   4. modelslim-export：ModelSlim 专家模板折叠＋R1 scale 语义
+#   4. modelslim-export：ModelSlim 专家模板折叠
 # 用法：cd verl \
 #   && git apply --whitespace=nowarn ../verl-ascend-recipe/low_precision/patch/verl.patch \
 #   && git apply --whitespace=nowarn ../verl-ascend-recipe/low_precision/fsdp_turbo/patch/verl-fsdp-turbo.patch
@@ -193,25 +193,7 @@ diff --git a/verl/utils/qat/ascend_modelslim.py b/verl/utils/qat/ascend_modelsli
  class ModelSlimMxfp8WeightExporter:
      """Export trainer weights using an existing ModelSlim MXFP8 recipe.
  
-@@ -60,10 +81,14 @@
-     def _export_weight(name: str, weight: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
-         import torch_npu
- 
--        quantized, scale = torch_npu.npu_dynamic_mx_quant(weight, axis=-1, dst_type=torch.float8_e4m3fn)
--        groups = (weight.shape[-1] + 31) // 32
-+        # SCALEFIX-B: old-stack R1 chain semantics. Pre-cast
-+        # to bf16 (the old stack quantized w.to(torch.bfloat16); pr8511 fed the
-+        # raw dtype) and keep the operator's per-group scale grid via
-+        # flatten+squeeze (R1 original) instead of the truncated slice.
-+        w = weight.to(torch.bfloat16).contiguous()
-+        quantized, scale = torch_npu.npu_dynamic_mx_quant(w, axis=-1, dst_type=torch.float8_e4m3fn)
-         yield name, quantized
--        yield name + "_scale", scale.flatten(-2, -1)[..., :groups]
-+        yield name + "_scale", scale.flatten(-2, -1).squeeze(-1)
- 
-     def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
-         for name, tensor in weights:
-@@ -75,8 +100,14 @@
+@@ -75,8 +95,14 @@
                  yield from self._export_selected_weight(name, tensor)
  
      def _export_selected_weight(self, name: str, tensor: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:

@@ -79,7 +79,7 @@ VLLM_TARGET_DEVICE=empty python -m pip install --no-build-isolation -e "$work_di
 step "Install vLLM-Ascend requirements and build the extension"
 clone_at vllm-ascend https://github.com/vllm-project/vllm-ascend.git 59ebc4384b340065127e9b1e1bb73a257c51895e
 python -m pip install -r vllm-ascend/requirements.txt
-apply_recipe_patches vllm-ascend "$recipe_dir/../patch/vllm-ascend-attention.patch" "$recipe_dir/patch/vllm-ascend-scalefix.patch"
+apply_recipe_patches vllm-ascend "$recipe_dir/../patch/vllm-ascend-attention.patch"
 COMPILE_CUSTOM_KERNELS=1 python -m pip install --no-build-isolation --no-deps -e "$work_dir/vllm-ascend"
 
 step "Install FSDPTurbo, verl and training extensions"

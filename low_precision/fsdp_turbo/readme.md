@@ -74,4 +74,5 @@ bash ../verl-ascend-recipe/low_precision/fsdp_turbo/examples/Qwen3.5-35B-A3B/run
 | `low_precision/patch/verl.patch` | verl（公共层） | 上游 #169 原件：R1 发送侧预量化链（PR 8511）；fsdp_turbo 与 megatron 两链路共用，先应用 |
 | `low_precision/patch/vllm-ascend-attention.patch` | vllm-ascend（公共层） | attention 连续 KV（上游 #169 原件）；两链路共用 |
 | `verl-fsdp-turbo.patch` | verl | fsdp 链路专属四段：接线／权重名映射／GDN repack／ModelSlim（前置公共层 verl.patch，两步 apply） |
-| `vllm-ascend-scalefix.patch` | vllm-ascend | w8a8_mxfp8 SCALEFIX（在线 MXFP8 重载；env 门 `VLLM_ASCEND_ONLINE_WEIGHT_QUANT=1`，低精 launcher 已内置默认开，详见「启动训练」段） |
+
+rollout 同步时由 Actor 侧 ModelSlim exporter 生成 FP8 权重和 scale，接收端加载后恢复推理布局。`_export_weight()` 沿用公共补丁中的 PR #8511 实现：直接量化输入权重，并按逻辑分组数截取 scale。

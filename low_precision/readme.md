@@ -11,7 +11,7 @@ low_precision/
 │   ├── readme.md / install.sh                    # 补丁引用上层 patch/（上游 #169 原件）
 │   └── examples/Qwen3-30B-A3B/                   # Qwen3-30B-A3B（4 x Atlas A5）
 └── fsdp_turbo/               # FSDPTurbo 链路（训练侧动态 MXFP8）
-    ├── readme.md / install.sh / patch/           # verl 合并件＋SCALEFIX＋GDN fallback
+    ├── readme.md / install.sh / patch/           # FSDP 专属 verl 补丁（含 GDN refit 刷新）
     └── examples/Qwen3.5-35B-A3B/                 # Qwen3.5-35B-A3B（1 x Atlas A5，8 x Ascend950DT）
 ```
 
