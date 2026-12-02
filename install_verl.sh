@@ -108,13 +108,9 @@ list_recipes() {
             rel="${f#"$SCRIPT_DIR"/}"
             name="${rel%/REQUIRED_VERL.txt}"
             mode="$(get_field "$f" MODE)"
-            pip_line="$(get_field "$f" PIP_INSTALL)"
-            if [[ -z "$pip_line" ]]; then
-                pip_line="$(get_field "$f" ROLLING_PIP_INSTALL)"
-            fi
-            if [[ -z "$pip_line" ]]; then
-                pip_line="$(get_field "$f" OPTION_B_PIP_INSTALL)"
-            fi
+            # Use the same option defaults as an install. Resolve in a subshell
+            # so a malformed spec does not prevent listing the other recipes.
+            pip_line="$(resolve_spec "$f" "" 2>/dev/null; printf '%s' "$R_PIP_INSTALL")" || pip_line=""
             printf '%-32s  MODE=%-24s  %s\n' "$name" "${mode:-?}" "${pip_line:-?}"
         done
 }
