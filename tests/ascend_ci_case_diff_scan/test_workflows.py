@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 # ============================================================================
 # classify_workflow
 # ============================================================================
@@ -500,6 +502,29 @@ class TestBuildWorkflowGroups:
 
 
 class TestParseWorkflowContent:
+    @pytest.mark.parametrize(
+        "args",
+        [
+            "./tests/test_keep.py",
+            "./tests/ --ignore ./tests/test_skip.py",
+            "./tests/ --ignore=./tests/test_skip.py",
+            "./tests/ --ignore-glob './tests/test_skip*.py'",
+            "./tests/ --ignore-glob='./tests/test_skip*.py'",
+        ],
+    )
+    def test_pytest_dot_relative_paths(self, args, sample_workflow_yaml, empty_config, tmp_path):
+        from modules.workflows import parse_workflow_content
+
+        tests = tmp_path / "tests"
+        tests.mkdir()
+        (tests / "test_keep.py").write_text("def test_keep(): pass\n", encoding="utf-8")
+        (tests / "test_skip.py").write_text("def test_skip(): pass\n", encoding="utf-8")
+        workflow = sample_workflow_yaml.replace("pytest tests/", f"pytest {args}")
+        _, cases = parse_workflow_content(
+            "gpu_unit_tests.yml", ".github/workflows/gpu_unit_tests.yml", workflow, tmp_path, empty_config
+        )
+        assert [case["target"] for case in cases] == ["tests/test_keep.py::test_keep"]
+
     def test_extracts_pytest_case(self, sample_workflow_yaml, empty_config, tmp_path):
         from modules.workflows import parse_workflow_content
 

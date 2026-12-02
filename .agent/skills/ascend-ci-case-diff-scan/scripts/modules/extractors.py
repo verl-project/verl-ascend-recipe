@@ -42,6 +42,11 @@ def normalize_path_text(value: str) -> str:
     return value.replace("\\", "/").strip()
 
 
+def _normalize_pytest_path(value: str) -> str:
+    """Use repository-relative paths for pytest targets and exclusions."""
+    return normalize_path_text(value).removeprefix("./")
+
+
 def extract_pytest_specs(tokens: list[str], pytest_idx: int) -> tuple[list[str], list[str], list[str]]:
     """Extract pytest targets and ignore options without mistaking option values for paths."""
     targets: list[str] = []
@@ -51,7 +56,7 @@ def extract_pytest_specs(tokens: list[str], pytest_idx: int) -> tuple[list[str],
     while idx < len(tokens):
         token = tokens[idx]
         if token in PATH_VALUE_OPTIONS and idx + 1 < len(tokens):
-            value = normalize_path_text(tokens[idx + 1].strip("\"'"))
+            value = _normalize_pytest_path(tokens[idx + 1].strip("\"'"))
             if token == "--ignore":
                 ignore_paths.append(value)
             else:
@@ -62,17 +67,17 @@ def extract_pytest_specs(tokens: list[str], pytest_idx: int) -> tuple[list[str],
             idx += 2
             continue
         if token.startswith("--ignore="):
-            ignore_paths.append(normalize_path_text(token.split("=", 1)[1].strip("\"'")))
+            ignore_paths.append(_normalize_pytest_path(token.split("=", 1)[1].strip("\"'")))
             idx += 1
             continue
         if token.startswith("--ignore-glob="):
-            ignore_globs.append(normalize_path_text(token.split("=", 1)[1].strip("\"'")))
+            ignore_globs.append(_normalize_pytest_path(token.split("=", 1)[1].strip("\"'")))
             idx += 1
             continue
         if token.startswith("-"):
             idx += 1
             continue
-        normalized = normalize_path_text(token.strip("\"'"))
+        normalized = _normalize_pytest_path(token.strip("\"'"))
         if normalized in PYTEST_DIRECTORY_TARGETS or normalized.startswith("tests/"):
             targets.append(normalized)
         idx += 1
