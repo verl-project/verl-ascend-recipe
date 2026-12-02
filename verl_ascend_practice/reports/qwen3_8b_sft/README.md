@@ -18,6 +18,20 @@
 
 启动脚本通过 `USE_PEFT` 和 `SP_SIZE` 分别控制两个开关，允许在命令末尾追加 Hydra 参数。适配 verl 0.9.1 时移除了模型配置中未声明的 `model.lora_dropout` 覆盖项。[训练入口](../../../sft/run_qwen3_8b_fsdp_sft_npu.sh)
 
+## 脚本快速使用
+
+从仓库根目录运行以下命令。训练和验证数据默认位于 `$HOME/data/gsm8k_sft/`；可通过 `TRAIN_DATA`、`TEST_DATA`、`MODEL_PATH` 和 `SAVE_PATH` 指定实际路径。
+
+```bash
+# 全参数训练，关闭序列并行
+USE_PEFT=0 SP_SIZE=1 bash sft/run_qwen3_8b_fsdp_sft_npu.sh
+
+# LoRA + 两路 Ulysses 序列并行（脚本默认配置）
+bash sft/run_qwen3_8b_fsdp_sft_npu.sh
+```
+
+脚本默认使用 8 张 NPU、全局 batch 32、每卡 micro batch 2、最大序列长度 4,096；LoRA 默认 rank 32、alpha 16。可通过 `NPROC_PER_NODE`、`MICRO_BATCH_SIZE_PER_GPU`、`MAX_LENGTH`、`LORA_RANK` 和 `LORA_ALPHA` 等环境变量调整。下文的实测命令将每卡 micro batch 设为 1，最大序列长度设为 1,024，并使用独立输出目录。训练器默认检查点位于 `SAVE_PATH/global_step_<step>`；可核对各 rank 的模型、优化器和额外状态分片。
+
 ## 环境与依赖
 
 | 组件 | 实测配置 |
