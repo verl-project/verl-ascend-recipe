@@ -7,11 +7,9 @@ CANN_DIR=/usr/local/Ascend
 source $CANN_DIR/ascend-toolkit/set_env.sh
 source $CANN_DIR/nnal/atb/set_env.sh
 
-# vLLM 使用开头的环境配置及当前 Python 安装，避免旧路径抢占优先级。
-# 七个源码仓库与 verl 同级（按 readme 从 verl 目录下启动本脚本）。
-REPO_ROOT=$(cd .. && pwd)
-export PYTHONPATH="$REPO_ROOT/vllm:$PYTHONPATH"
-export PYTHONPATH="$REPO_ROOT/vllm-ascend:$PYTHONPATH"
+# vLLM 路径
+export PYTHONPATH="/workspace-verl/vllm:$PYTHONPATH"
+export PYTHONPATH="/workspace-verl/vllm-ascend:$PYTHONPATH"
 export CPU_AFFINITY_CONF=1
 export HCCL_BUFFSIZE=150
 export HCCL_CONNECT_TIMEOUT=900
