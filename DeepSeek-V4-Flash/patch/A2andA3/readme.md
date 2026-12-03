@@ -1,6 +1,6 @@
-# DeepSeek-V4-Flash on Atlas A2
+# DeepSeek-V4-Flash on Atlas A2/A3
 
-本目录提供 DeepSeek-V4-Flash 在 Atlas 910b 上进行 RLHF 后训练所需的源码 patch 和安装入口。当前包含七个源码仓库的 37 个 patch，详细功能和应用顺序见 [patch-read.md](./patch-read.md)。
+本目录提供 DeepSeek-V4-Flash 在 Atlas A2（Ascend 910B）和 A3（Ascend 910_93）上进行 RLHF 后训练所需的源码 patch 和安装入口。当前包含七个源码仓库的 37 个 patch，详细功能和应用顺序见 [patch-read.md](./patch-read.md)。
 
 ## 环境版本
 
@@ -26,7 +26,7 @@
 在用于保存七个源码仓库的父目录中执行：
 
 ```bash
-bash /path/to/verl-ascend-recipe/DeepSeek-V4-Flash/patch/A2/install.sh
+bash /path/to/verl-ascend-recipe/DeepSeek-V4-Flash/patch/A2andA3/install.sh
 ```
 
 [install.sh](./install.sh) 会克隆并固定上表 commit，安装依赖，然后按编号应用各仓库 patch。每份 patch 在应用前都会执行 `git apply --check`，任何一步失败都会立即停止。
@@ -45,10 +45,14 @@ bash /path/to/verl-ascend-recipe/DeepSeek-V4-Flash/patch/A2/install.sh
 
 ## 启动训练
 
-启动脚本和实际数据、权重、集群路径将在后续补充。
+请根据实际数据/权重等路径修改 ray_start.sh 以及 train_deepseek_v4_grpo_mindspeed_vllm_20k.sh 中的相应路径
 
 ```bash
+cd verl
+bash ../verl-ascend-recipe/DeepSeek-V4-Flash/examples/ray_start.sh
 ```
+
+
 
 ## 训练效果
 

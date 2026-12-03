@@ -6,7 +6,7 @@ set -euo pipefail
 # rollout TP4/DP8/EP32，两份 replica；DSpark K5；关闭 reference/KL。
 # 按 train_deepseek_v4_grpo_mindspeed_vllm.sh 的格式直接启动 Python。
 # 在已配置好环境、能导入 torch_npu 的 Ray 主节点运行：
-#   bash examples/train_deepseek_v4_grpo_mindspeed_vllm_A2.sh
+#   bash examples/train_deepseek_v4_grpo_mindspeed_vllm_20k.sh
 # Hydra 覆盖参数可以追加在命令末尾，优先级最高。
 
 # Project Configuration
@@ -402,9 +402,7 @@ ROLLOUT_CONFIG=(
     actor_rollout_ref.rollout.data_parallel_size=${gen_dp}
     actor_rollout_ref.rollout.expert_parallel_size=${gen_ep}
     actor_rollout_ref.rollout.pipeline_model_parallel_size=1
-    # prefix：yaml 默认 True，必须关。每步 weight sync + free_cache_engine 会清掉；DSV4 MLA KV 前缀缓存未验证。
     actor_rollout_ref.rollout.enable_prefix_caching=False
-    # chunked prefill 按上述单次 token 预算处理完整 22k 上下文。
     actor_rollout_ref.rollout.enable_chunked_prefill=True
     actor_rollout_ref.rollout.enforce_eager=False
     actor_rollout_ref.rollout.free_cache_engine=True
@@ -429,7 +427,6 @@ TRAINER_CONFIG=(
     trainer.test_freq=-1
     trainer.save_freq=-1
     trainer.default_local_dir="${CKPTS_DIR}"
-    #trainer.use_legacy_worker_impl=disable
     trainer.resume_mode=disable
     actor_rollout_ref.actor.checkpoint.save_contents="['model']"
     trainer.v1.trainer_mode=colocate_async
@@ -494,7 +491,6 @@ DSPARK_TP4_GRAPH_ARGS=(
 )
 
 # Training Entrypoint
-# 保留源脚本的参数顺序：DSpark/graph 在通用 rollout 后覆盖，用户参数最后覆盖。
 PPO_ARGS=(
     model_engine=mindspeed
     "${DATA_CONFIG[@]}"
@@ -513,4 +509,4 @@ mkdir -p logs
 PYTHONUNBUFFERED=1 python3 -m verl.trainer.main_ppo \
     --config-path=config \
     --config-name=ppo_trainer.yaml \
-    "${PPO_ARGS[@]}" 2>&1 | tee "logs/run_deepseek_v4_npu_A2_${RUN_TIMESTAMP}_$$.log"
+    "${PPO_ARGS[@]}" 2>&1 | tee "logs/run_deepseek_v4_npu_A2A3_${RUN_TIMESTAMP}_$$.log"

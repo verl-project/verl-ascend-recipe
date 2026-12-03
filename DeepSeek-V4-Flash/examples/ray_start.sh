@@ -1,4 +1,4 @@
-
+#!/usr/bin/env bash
 pkill -9 python
 ray stop --force
 
@@ -8,10 +8,10 @@ source $CANN_DIR/ascend-toolkit/set_env.sh
 source $CANN_DIR/nnal/atb/set_env.sh
 
 # vLLM 使用开头的环境配置及当前 Python 安装，避免旧路径抢占优先级。
-export PYTHONPATH="/workspace-verl/vllm:$PYTHONPATH"
-export PYTHONPATH="/workspace-verl/vllm-ascend:$PYTHONPATH"
-
-#!/usr/bin/env bash
+# 七个源码仓库与 verl 同级（按 readme 从 verl 目录下启动本脚本）。
+REPO_ROOT=$(cd .. && pwd)
+export PYTHONPATH="$REPO_ROOT/vllm:$PYTHONPATH"
+export PYTHONPATH="$REPO_ROOT/vllm-ascend:$PYTHONPATH"
 export CPU_AFFINITY_CONF=1
 export HCCL_BUFFSIZE=150
 export HCCL_CONNECT_TIMEOUT=900
@@ -35,11 +35,11 @@ export VLLM_USE_V2_MODEL_RUNNER=1
 
 # 修改为当前需要跑的用例路径
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
-DEFAULT_SH=$SCRIPT_DIR/train_deepseek_v4_grpo_mindspeed_vllm.sh
+DEFAULT_SH=$SCRIPT_DIR/train_deepseek_v4_grpo_mindspeed_vllm_20k.sh
 echo "Use $DEFAULT_SH"
 
 ulimit -n 32768
-mkdir logs
+mkdir -p logs
 
 NNODES=4
 NPUS_PER_NODE=16

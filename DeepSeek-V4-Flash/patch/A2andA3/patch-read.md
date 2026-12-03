@@ -1,4 +1,4 @@
-# A2 patch 说明
+# A2/A3 patch 说明
 
 ## MindSpeed-LLM patch
 

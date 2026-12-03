@@ -36,7 +36,7 @@ CANN_INSTALL_PATH=${CANN_INSTALL_PATH:-"/usr/local/Ascend"}
 source ${CANN_INSTALL_PATH}/cann/set_env.sh
 
 # 然后执行安装步骤
-bash verl-ascend-recipe/DeepSeek-V4-Flash/install_A5.sh
+bash verl-ascend-recipe/DeepSeek-V4-Flash/patch/A5/install_A5.sh
 
 # 创建软链接
 cd verl
@@ -135,7 +135,7 @@ MemFabric Hybrid AccOffload:
 
 ### 启动训练
 
-请根据实际数据/权重等路径修改ray_start_A5.sh 以及 train_deepseek_v4_grpo_mindspeed_vllm_A5.sh的中相应路径
+请根据实际数据/权重等路径修改 ray_start_A5.sh 以及 train_deepseek_v4_grpo_mindspeed_vllm_A5.sh 中的相应路径
 
 tips：全层任务需在 CPU 侧宿主机内存总量 ≥ 1.5TB 的机器上运行。运行前请清理环境，执行 free -h，确认 Mem 行的 total 列 ≥ 1.5TB。
 
@@ -145,12 +145,12 @@ cd verl
 bash ../verl-ascend-recipe/DeepSeek-V4-Flash/examples/ray_start_A5.sh
 ```
 
-单机减层可参考[train_deepseek_v4_4layer_grpo_mindspeed_vllm_single_node_A5.sh](examples/train_deepseek_v4_4layer_grpo_mindspeed_vllm_single_node_A5.sh)
+单机减层可参考[train_deepseek_v4_4layer_grpo_mindspeed_vllm_single_node_A5.sh](../../examples/train_deepseek_v4_4layer_grpo_mindspeed_vllm_single_node_A5.sh)
 
 ### 训练效果
 
 长跑80步训练效果曲线示例：
-![deepseekv4-a5](./src/run_deepseek_v4_npu_A5.PNG)
+![deepseekv4-a5](./figure/run_deepseek_v4_npu_A5.PNG)
 
 减层性能效果示例：
-![deepseekv4-4layer-a5](./src/run_deepseek_v4_4layer-a5.PNG)
+![deepseekv4-4layer-a5](./figure/run_deepseek_v4_4layer-a5.PNG)
