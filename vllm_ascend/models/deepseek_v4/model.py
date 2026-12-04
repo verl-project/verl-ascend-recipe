@@ -266,6 +266,24 @@ class DeepseekV2MLP(nn.Module):
         return x
 
 
+def layer_expert_config(config, layer_idx):
+    counts = getattr(config, "num_experts_per_layer", None)
+    if counts is None:
+        return config
+    if len(counts) != config.num_hidden_layers or any(
+        not isinstance(n, int) or isinstance(n, bool) or n < config.num_experts_per_tok for n in counts
+    ):
+        raise ValueError("Invalid num_experts_per_layer: expected one count >= top-k per model layer")
+    if not 0 <= layer_idx < len(counts):
+        raise ValueError("Per-layer expert counts do not cover this layer (MTP must be disabled)")
+    import copy
+
+    local = copy.copy(config)
+    local.n_routed_experts = counts[layer_idx]
+    local.num_local_experts = counts[layer_idx]
+    return local
+
+
 class DeepseekV4MoE(nn.Module):
     def __init__(
         self,
@@ -280,6 +298,10 @@ class DeepseekV4MoE(nn.Module):
         self.tp_rank = get_tensor_model_parallel_rank()
         layer_idx = int(prefix.split(sep=".")[-2])
         self.layer_idx = layer_idx
+        config = layer_expert_config(config, layer_idx)
+        if getattr(config, "num_experts_per_layer", None) is not None:
+            if is_draft_layer or parallel_config.enable_eplb or getattr(get_ascend_config(), "mix_placement", False):
+                raise ValueError("Per-layer experts currently require MTP/EPLB/mix_placement disabled")
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.5)
         self.swiglu_limit = getattr(config, "swiglu_limit", None)
 
@@ -1124,7 +1146,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
             ckpt_gate_proj_name="gate_proj",
             ckpt_down_proj_name="down_proj",
             ckpt_up_proj_name="up_proj",
-            num_experts=self.config.n_routed_experts
+            num_experts=max(getattr(self.config, "num_experts_per_layer", None) or [self.config.n_routed_experts])
             + (self.config.n_shared_experts if getattr(get_ascend_config(), "mix_placement", False) else 0),
             num_redundant_experts=0,
         )
@@ -1153,7 +1175,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
             ckpt_gate_proj_name="gate_proj",
             ckpt_down_proj_name="down_proj",
             ckpt_up_proj_name="up_proj",
-            num_experts=self.config.n_routed_experts
+            num_experts=max(getattr(self.config, "num_experts_per_layer", None) or [self.config.n_routed_experts])
             + (self.config.n_shared_experts if rocm_aiter_moe_shared_expert_enabled else 0),
             num_redundant_experts=self.num_redundant_experts,
         )

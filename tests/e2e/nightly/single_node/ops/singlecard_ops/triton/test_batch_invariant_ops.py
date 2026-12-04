@@ -7,6 +7,7 @@ import torch
 from vllm_ascend.ops.triton.batch_invariant.matmul import (
     addmm_batch_invariant,
     bmm_batch_invariant,
+    linear_backward_batch_invariant,
     linear_batch_invariant,
     linear_persistent,
     matmul_batch_invariant,
@@ -327,3 +328,74 @@ def test_addmm_batch_invariant_alpha_beta_precision(dtype, alpha, beta):
     expected = (expected + beta * input_.cpu().float()).to(dtype)
 
     assert_kernel_close(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    ("left_shape", "right_shape"),
+    [((1, 80, 64, 128), (1, 1, 128, 20)), ((2, 1, 5, 16), (1, 3, 16, 7))],
+)
+def test_matmul_broadcasts_4d_batch_dimensions(dtype, left_shape, right_shape):
+    """Cover shared indexer KV and broadcasting in both operands."""
+    torch.manual_seed(SEED)
+    left = (torch.randn(left_shape) * 0.1).to(dtype=dtype, device=DEVICE)
+    right = (
+        (torch.randn((*right_shape[:-2], right_shape[-1], right_shape[-2])) * 0.1)
+        .to(dtype=dtype, device=DEVICE)
+        .transpose(-1, -2)
+    )
+    expected = torch.matmul(left.cpu().float(), right.cpu().float()).to(dtype)
+    actual = matmul_batch_invariant(left, right)
+    assert_kernel_close(actual, expected)
+    destination = torch.empty_like(actual)
+    assert matmul_batch_invariant(left, right, out=destination) is destination
+    torch.testing.assert_close(destination, actual, rtol=0, atol=0)
+
+
+def test_matmul_rejects_incompatible_4d_batch_dimensions():
+    left = torch.empty((2, 3, 4, 8), device=DEVICE)
+    right = torch.empty((5, 3, 8, 6), device=DEVICE)
+    with pytest.raises(RuntimeError, match="broadcast"):
+        matmul_batch_invariant(left, right)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("shape", [(7, 65), (2, 9, 65)])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_registered_linear_backward(dtype, shape, with_bias):
+    """Exercise the autograd dispatcher and compare against independent CPU math."""
+    torch.manual_seed(301)
+    x = torch.randn(shape, dtype=dtype, device=DEVICE).requires_grad_()
+    weight = torch.randn((31, 65), dtype=dtype, device=DEVICE).requires_grad_()
+    bias = torch.randn(31, dtype=dtype, device=DEVICE).requires_grad_() if with_bias else None
+    x_ref = x.detach().cpu().double().requires_grad_()
+    weight_ref = weight.detach().cpu().double().requires_grad_()
+    bias_ref = bias.detach().cpu().double().requires_grad_() if with_bias else None
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        lib.impl("linear", linear_batch_invariant, "NPU")
+        lib.impl("mm", mm_batch_invariant, "NPU")
+        lib.impl("linear_backward", linear_backward_batch_invariant, "NPU")
+        output = torch.nn.functional.linear(x, weight, bias)
+        grad = torch.randn_like(output)
+        output.backward(grad)
+    finally:
+        lib._destroy()
+    torch.nn.functional.linear(x_ref, weight_ref, bias_ref).backward(grad.cpu().double())
+    pairs = [(x, x_ref), (weight, weight_ref)]
+    if with_bias:
+        pairs.append((bias, bias_ref))
+    for actual, expected in pairs:
+        assert torch.isfinite(actual.grad).all()
+        relative_l2 = (actual.grad.cpu().double() - expected.grad).norm() / expected.grad.norm()
+        assert relative_l2 < (0.004 if dtype == torch.bfloat16 else 1e-5)
+
+
+@pytest.mark.parametrize("mask", [(True, False, False), (False, True, False), (False, False, True)])
+def test_linear_backward_output_mask(mask):
+    x = torch.randn((2, 3, 16), device=DEVICE)
+    weight = torch.randn((7, 16), device=DEVICE)
+    grad = torch.randn((2, 3, 7), device=DEVICE)
+    result = linear_backward_batch_invariant(x, grad, weight, mask)
+    for requested, tensor in zip(mask, result):
+        assert (tensor is not None) == requested

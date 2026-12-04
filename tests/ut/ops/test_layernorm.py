@@ -187,3 +187,35 @@ def test_norm_bias_lookup_handles_empty_description(clean_norm_bias_cache):
     assert ascend_layernorm._quant_description_has_norm_bias({}) is False
     assert ascend_layernorm._quant_description_has_norm_bias(None) is False
     assert not ascend_layernorm._NORM_BIAS_IN_QUANT_DESCRIPTION
+
+
+@pytest.mark.parametrize("has_weight", [False, True])
+def test_RMSNorm_unit_scale_survives_level2_buffer_restore(default_vllm_config, has_weight):
+    default_vllm_config.quant_config = None
+    layer = RMSNorm(hidden_size=8, has_weight=has_weight)
+    before = layer.weight.clone()
+    if has_weight:
+        assert "weight" in dict(layer.named_parameters())
+        assert "weight" in layer.state_dict()
+        assert "weight" not in dict(layer.named_buffers())
+    else:
+        assert "weight" not in dict(layer.named_parameters())
+        assert "weight" not in layer.state_dict()
+        saved = {name: buffer.clone() for name, buffer in layer.named_buffers()}
+        assert "weight" in saved
+        # Model the worker's level-2 discard and its named-buffer restoration.
+        layer.weight.zero_()
+        for name, buffer in layer.named_buffers():
+            buffer.copy_(saved[name])
+        torch.testing.assert_close(layer.weight, before, rtol=0, atol=0)
+        x = torch.randn(4, 8)
+        expected = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + layer.variance_epsilon)
+        with patch(
+            "torch_npu.npu_rms_norm",
+            side_effect=lambda data, weight, eps: (
+                data * torch.rsqrt(data.square().mean(-1, keepdim=True) + eps) * weight,
+                None,
+            ),
+        ):
+            actual = layer.forward_oot(x)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)

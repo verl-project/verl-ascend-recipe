@@ -55,6 +55,14 @@ class AscendRMSNorm(RMSNorm):
         dtype: torch.dtype | None = None,
     ) -> None:
         super().__init__(hidden_size, eps, var_hidden_size, has_weight, dtype)
+        if not self.has_weight:
+            # Ascend's RMSNorm kernel still consumes the unit scale when there
+            # is no learned weight. Keep it in the level-2 sleep buffer backup;
+            # a plain Tensor attribute is discarded with the weights pool and
+            # cannot be restored by a checkpoint reload.
+            unit_weight = self.weight
+            del self.weight
+            self.register_buffer("weight", unit_weight, persistent=False)
         vllm_config = get_current_vllm_config()
         self.bias = None
         self.bias_loaded = False
@@ -128,7 +136,9 @@ class AscendGemmaRMSNorm(GemmaRMSNorm):
                     x, residual, 1.0 + self.weight, None, self.variance_epsilon
                 )
             else:
-                x, _, residual = torch_npu.npu_add_rms_norm(x, residual, 1.0 + self.weight.float(), self.variance_epsilon)
+                x, _, residual = torch_npu.npu_add_rms_norm(
+                    x, residual, 1.0 + self.weight.float(), self.variance_epsilon
+                )
             return x, residual
 
         if vllm_envs.VLLM_BATCH_INVARIANT:

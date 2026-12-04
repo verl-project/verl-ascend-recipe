@@ -412,12 +412,15 @@ def matmul_batch_invariant(a, b, *, out=None):
     elif a.ndim == 4 and b.ndim == 4:
         # Handle 4D attention tensors: [batch, heads, seq, dim]
         # Reshape to 3D, process, reshape back
-        batch, heads, seq_a, dim_a = a.shape
-        _, _, dim_b, seq_b = b.shape
+        batch, heads = torch.broadcast_shapes(a.shape[:-2], b.shape[:-2])
+        seq_a, dim_a = a.shape[-2:]
+        dim_b, seq_b = b.shape[-2:]
 
-        # Reshape to [batch*heads, seq_a, dim_a]
-        a_3d = a.reshape(batch * heads, seq_a, dim_a)
-        b_3d = b.reshape(batch * heads, dim_b, seq_b)
+        # torch.matmul broadcasts leading dimensions. The DeepSeek V4 indexer
+        # shares compressed KV across query positions ([B, S, H, D] @
+        # [B, 1, D, T]); reshape alone cannot materialize that broadcast.
+        a_3d = a.expand(batch, heads, seq_a, dim_a).reshape(batch * heads, seq_a, dim_a)
+        b_3d = b.expand(batch, heads, dim_b, seq_b).reshape(batch * heads, dim_b, seq_b)
 
         # Do batched matmul
         result_3d = bmm_batch_invariant(a_3d, b_3d)
@@ -446,3 +449,18 @@ def linear_batch_invariant(input_, weight, bias=None):
     if bias is not None:
         output = output + bias
     return output
+
+
+def linear_backward_batch_invariant(input, grad_output, weight, output_mask):
+    """First-order linear gradients for the explicit NPU linear registration.
+
+    Registering aten::linear bypasses its usual composite decomposition. Its
+    autograd formula then calls linear_backward, which torch_npu does not
+    implement. Express that derivative through the existing mm implementation.
+    """
+    grad_2d = grad_output.reshape(-1, weight.shape[0])
+    input_2d = input.reshape(-1, weight.shape[1])
+    grad_input = torch.mm(grad_2d, weight).reshape(input.shape) if output_mask[0] else None
+    grad_weight = torch.mm(grad_2d.t(), input_2d) if output_mask[1] else None
+    grad_bias = grad_2d.sum(0) if output_mask[2] else None
+    return grad_input, grad_weight, grad_bias
