@@ -17,7 +17,7 @@ index 8fd27bb..4ed1107 100644
  
      pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
 diff --git a/mbridge/core/bridge.py b/mbridge/core/bridge.py
-index d353fe0..424dfe2 100644
+index 491da90..ea23605 100644
 --- a/mbridge/core/bridge.py
 +++ b/mbridge/core/bridge.py
 @@ -1,7 +1,7 @@
@@ -696,7 +696,7 @@ index d353fe0..424dfe2 100644
 +            and not self._is_fp32_hf_param(mcore_weights_name)
          ):
              hf_weights = [
-                 w.to(self.dtype) if w.dtype != self.dtype else w for w in hf_weights
+                 w.to(self.dtype) if w.is_floating_point() and w.dtype != self.dtype else w for w in hf_weights
              ]
  
 +        if self._is_expert_gemm_name(mcore_weights_name):

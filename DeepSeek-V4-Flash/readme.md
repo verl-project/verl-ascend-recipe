@@ -75,6 +75,8 @@ ln -s ../mbridge/mbridge mbridge
     
     仅需修改模型权重路径下的 config.json 的 num_hidden_layers 对应数值改成 4
 
+> **注意（`tid2eid` 路由表完整性）**：早期版本的 `patch/mbridge.patch` 未跳过非浮点张量的 `bf16` 转换，导致 `int64` 类型的 `layers.*.ffn.gate.tid2eid` 路由表在导入时经 `bf16` 舍入（`383 -> 384` 及 `257..383` 奇数专家 ID 偏移），从而触发 NPU rollout `MoeDistributeDispatchV2` 越界异常或静默路由偏差。当前补丁（含 `patch/r3/mbridge.patch`）已仅对浮点张量执行目标精度转换；如此前已用旧补丁产出过 RL checkpoint，请检查其 `tid2eid`（确认 `(t >= 384).any()` 为 `False`，并与原始 HF 权重执行 `torch.equal` 校验）。
+
 ### 启动训练
 请根据实际数据/权重等路径修改ray_start.sh 以及 train_deepseek_v4_grpo_mindspeed_vllm.sh的中相应路径
 ```bash
