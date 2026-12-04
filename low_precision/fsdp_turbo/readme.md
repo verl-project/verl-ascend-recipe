@@ -44,7 +44,7 @@ python verl-ascend-recipe/low_precision/tool/smart_create_quant_weight_dir.py \
     --profile qwen3_5_moe --exclude_pattern '.*linear_attn\..*'
 ```
 
-使用上述排除规则时，生成的 `quant_model_description.json` 应为 **360 项 `W8A8_MXFP8`**（experts 200 + shared_expert 120 + self_attn 40），**linear_attn 的 90 项全部 `FLOAT`**。
+使用上述排除规则时，生成的 `quant_model_description.json` 应为 **360 项 `W8A8_MXFP8`**（experts 200 + shared_expert 120 + self_attn 40），**linear_attn 的 270 项全部 `FLOAT`**，其中 90 项由上述排除规则覆盖。
 
 每层的 `experts.0.gate_proj` 和 `up_proj` 查表键继承融合权重 `experts.gate_up_proj` 的量化类型，`down_proj` 继承 `experts.down_proj`。vLLM-Ascend 为同一层的所有专家使用相同量化类型。要把某一层专家全部保留为 BF16，可追加 `--exclude_pattern '.*\.layers\.0\.mlp\.experts\.(gate_up_proj|down_proj)$'`（示例为第 0 层）。只排除其中一个投影或单个专家时，工具会在复制权重前报告冲突键。
 
