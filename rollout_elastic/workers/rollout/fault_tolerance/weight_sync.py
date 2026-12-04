@@ -211,7 +211,8 @@ def _isolated_replica_failures(failures: tuple[StageFailure, ...]) -> tuple[Stag
     if replica_id is None or any(f.member.side != "rollout" or f.member.replica_id != replica_id for f in failures):
         return failures
     return tuple(
-        replace(f, kind="isolated_replica_error", retryable=True) if f.kind == "remote_error" else f for f in failures
+        replace(f, kind="isolated_replica_error", retryable=True) if f.kind == "remote_error" else f
+        for f in failures
     )
 
 

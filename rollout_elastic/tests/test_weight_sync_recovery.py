@@ -29,21 +29,15 @@ class TestTransferRecovery(unittest.TestCase):
             (sync.WeightSyncStage.RESET_GROUP, {1, 2}, True),
         ]:
             with self.subTest(stage=stage, failed=failed):
-
-                def get(ref, failed=failed):
+                def get(ref):
                     if ref in failed:
                         raise RuntimeError("remote worker error")
 
-                result = asyncio.run(
-                    sync.wait_ray_stage(
-                        refs,
-                        stage=stage,
-                        timeout_s=5,
-                        ray_wait_fn=lambda refs, **kwargs: (refs, []),
-                        ray_get_fn=get,
-                        attempt_valid=lambda: True,
-                    )
-                )
+                result = asyncio.run(sync.wait_ray_stage(
+                    refs, stage=stage, timeout_s=5,
+                    ray_wait_fn=lambda refs, **kwargs: (refs, []),
+                    ray_get_fn=get, attempt_valid=lambda: True,
+                ))
                 self.assertEqual(result.retryable, retryable)
                 if retryable:
                     self.assertEqual(result.failed_replica_ids, ("A",))
@@ -55,21 +49,14 @@ class TestTransferRecovery(unittest.TestCase):
             (sync.WeightSyncStage.RESET_GROUP, {1: RuntimeError(), 2: TimeoutError()}, True),
         ]:
             with self.subTest(stage=stage, errors=errors):
-
-                def read(ref, errors=errors):
+                def read(ref):
                     if ref in errors:
                         raise errors[ref]
 
-                result = asyncio.run(
-                    sync.wait_ray_stage(
-                        refs,
-                        stage=stage,
-                        timeout_s=5,
-                        ray_wait_fn=lambda refs, **kwargs: (refs, []),
-                        ray_get_fn=read,
-                        attempt_valid=lambda: True,
-                    )
-                )
+                result = asyncio.run(sync.wait_ray_stage(
+                    refs, stage=stage, timeout_s=5, ray_wait_fn=lambda refs, **kwargs: (refs, []),
+                    ray_get_fn=read, attempt_valid=lambda: True,
+                ))
                 self.assertEqual(result.retryable, retryable)
                 if retryable:
                     self.assertEqual(result.failed_replica_ids, ("A",))
@@ -78,12 +65,9 @@ class TestTransferRecovery(unittest.TestCase):
             async def operation(member):
                 if member.replica_id == "A":
                     raise RuntimeError("replica unavailable")
-
             return await sync.wait_replica_stage(
                 [(entry.member, operation(entry.member)) for entry in refs[1:]],
-                stage=stage,
-                timeout_s=5,
-                attempt_valid=lambda: True,
+                stage=stage, timeout_s=5, attempt_valid=lambda: True,
             )
 
         for stage in (sync.WeightSyncStage.SLEEP, sync.WeightSyncStage.VERIFY_VERSION, sync.WeightSyncStage.WAKE_UP):
@@ -98,16 +82,11 @@ class TestTransferRecovery(unittest.TestCase):
         with patch.dict(sys.modules, {"verl.workers.rollout.fault_tolerance.exceptions": exceptions}):
             sync = SimpleNamespace(**runpy.run_path(str(module)))
         member = sync.SyncMember("rollout", 0, "A")
-        result = asyncio.run(
-            sync.wait_ray_stage(
-                [sync.StageRef(1, member)],
-                stage=sync.WeightSyncStage.TRANSFER,
-                timeout_s=5,
-                ray_wait_fn=lambda refs, **kwargs: (refs, []),
-                ray_get_fn=Mock(side_effect=RuntimeError("NPU error")),
-                attempt_valid=lambda: True,
-            )
-        )
+        result = asyncio.run(sync.wait_ray_stage(
+            [sync.StageRef(1, member)], stage=sync.WeightSyncStage.TRANSFER, timeout_s=5,
+            ray_wait_fn=lambda refs, **kwargs: (refs, []), ray_get_fn=Mock(side_effect=RuntimeError("NPU error")),
+            attempt_valid=lambda: True,
+        ))
         self.assertTrue(result.retryable)
         self.assertEqual(result.failed_replica_ids, ("A",))
 
@@ -118,11 +97,7 @@ class TestTransferRecovery(unittest.TestCase):
             failed_replica_ids = result.failed_replica_ids
 
         manager = SimpleNamespace(
-            replicas=["A"],
-            _pending_replicas=[],
-            _replica_id=str,
-            _dead_lock=threading.Lock(),
-            _membership_epoch=0,
+            replicas=["A"], _pending_replicas=[], _replica_id=str, _dead_lock=threading.Lock(), _membership_epoch=0,
         )
         namespace = {}
         load_functions("checkpoint.py", {"_handle_stage_failure"}, namespace)
