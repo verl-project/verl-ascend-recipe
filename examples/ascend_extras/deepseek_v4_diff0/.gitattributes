@@ -1,0 +1,2 @@
+# Preserve unified diff context lines in the external dependency patch.
+patches/*.patch whitespace=-blank-at-eol

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from contextlib import contextmanager
 
 import torch
@@ -20,6 +21,27 @@ from verl.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
+
+
+def dtype_homogeneous_fsdp_units(module):
+    """Partition a mixed-dtype model into FSDP units without rounding controls."""
+    units = {}
+
+    def visit(current, path):
+        dtypes = {parameter.dtype for parameter in current.parameters()}
+        if path and len(dtypes) == 1:
+            units[path] = {}
+            return
+        for name, child in current.named_children():
+            visit(child, f"{path}.{name}" if path else name)
+        own_dtypes = {parameter.dtype for parameter in current.parameters(recurse=False)}
+        if len(own_dtypes) > 1:
+            raise ValueError(f"FSDP unit {path!r} owns parameters of multiple dtypes: {own_dtypes}")
+        if path and own_dtypes:
+            units[path] = {}
+
+    visit(module, "")
+    return units
 
 
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
@@ -68,6 +90,12 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
     def _build_fsdp_module(self, module):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
+
+        if self.engine_config.batch_invariant and self.model_config.hf_config.model_type == "deepseek_v4":
+            # Keep checkpoint BF16 projections and FP32 control parameters intact.
+            # Autocast would otherwise round the router and mHC FP32 projections.
+            self._autocast_dtype = torch.float32
+            self.fsdp_turbo_config.distributed.fsdp_plan.apply_modules = dtype_homogeneous_fsdp_units(module)
 
         full_state = module.state_dict()
         module = FSDPTurbo(self.fsdp_turbo_config, module).model
@@ -147,6 +175,23 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         grad_norm_value = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
         grad_norm = torch.tensor(grad_norm_value, device=next(self.module.parameters()).device, dtype=torch.float32)
 
+        auditing = bool(os.environ.get("VERL_GRPO_DIFF0_DIR"))
+        if auditing:
+            from verl.experimental.deepseek_v4_batch_invariant.grpo_audit import optimizer_fingerprint, write_receipt
+
+            if scaler is not None or not torch.isfinite(grad_norm) or grad_norm.item() <= 0:
+                raise RuntimeError("GRPO audit requires an unscaled finite positive gradient norm")
+            if getattr(self, "_diff0_verify_only", False):
+                write_receipt(
+                    "final_backward",
+                    step=getattr(self, "_diff0_step", None),
+                    rank=torch.distributed.get_rank(),
+                    grad_norm=grad_norm.item(),
+                    optimizer_update=False,
+                )
+                self.optimizer.zero_grad()
+                return grad_norm.item()
+            before = optimizer_fingerprint(self.optimizer)
         if scaler is not None:
             # scaler handles inf/nan skipping internally via _check_inf_per_device.
             scaler.step(self.optimizer)
@@ -159,4 +204,18 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             else:
                 self.optimizer.step()
 
+        if auditing:
+            after = optimizer_fingerprint(self.optimizer)
+            changed = before["sha256"] != after["sha256"]
+            write_receipt(
+                "optimizer",
+                step=getattr(self, "_diff0_step", None),
+                rank=torch.distributed.get_rank(),
+                grad_norm=grad_norm.item(),
+                before=before,
+                after=after,
+                changed=changed,
+            )
+            if not changed:
+                raise RuntimeError("GRPO optimizer audit found no sampled parameter change")
         return grad_norm.item()

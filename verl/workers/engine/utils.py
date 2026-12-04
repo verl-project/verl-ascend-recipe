@@ -75,6 +75,15 @@ def enable_batch_invariance():
     ``torch.bmm`` to a kernel launch without autograd; the ``aten::bmm`` override keeps the invariant
     kernel, so the original ``torch.bmm`` is restored.
     """
+    if is_npu_available:
+        from vllm_ascend.batch_invariant import enable_batch_invariant_mode
+        from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+
+        os.environ["VLLM_BATCH_INVARIANT"] = "1"
+        init_device_properties_triton()
+        enable_batch_invariant_mode()
+        return
+
     try:
         batch_invariant = importlib.import_module("vllm.model_executor.determinism.batch_invariant")
     except ImportError as e:

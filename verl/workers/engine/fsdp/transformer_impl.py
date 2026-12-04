@@ -343,8 +343,15 @@ class FSDPEngine(BaseEngine):
                 fused_kernels_backend=fused_kernels_backend,
             )
 
-            # some parameters may not in torch_dtype
-            module.to(torch_dtype)
+            # Transformers already applies torch_dtype while retaining model-defined
+            # FP32 controls. A blanket cast would irreversibly round those controls.
+            preserve_fp32 = (
+                self.engine_config.strategy == "fsdp_turbo"
+                and self.engine_config.batch_invariant
+                and self.model_config.hf_config.model_type == "deepseek_v4"
+            )
+            if not preserve_fp32:
+                module.to(torch_dtype)
 
             if self.model_config.enable_gradient_checkpointing:
                 module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})

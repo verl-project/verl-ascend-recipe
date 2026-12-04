@@ -42,3 +42,10 @@ class PPOTrainerSync(PPOTrainer):
         self.checkpoint_manager.sleep_replicas()
         if self.curr_step_profile:
             self._stop_rollout_profiling()
+
+    def on_train_end(self):
+        if not os.environ.get("VERL_GRPO_DIFF0_DIR"):
+            return
+        from verl.experimental.deepseek_v4_batch_invariant.grpo_audit import verify_final_policy
+
+        verify_final_policy(self)

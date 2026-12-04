@@ -45,6 +45,7 @@ def test_batch_invariant_rejects_fused_kernels(monkeypatch):
 
 def _fake_vllm_batch_invariant(monkeypatch, install):
     """Stand-in for vLLM's batch_invariant module; ``install`` runs inside init_batch_invariance."""
+    monkeypatch.setattr("verl.workers.engine.utils.is_npu_available", False)
     fake = types.ModuleType("vllm.model_executor.determinism.batch_invariant")
     fake._batch_invariant_MODE = False
 
@@ -155,6 +156,7 @@ def test_veomni_engine_config_rejects_batch_invariant():
 
 
 def test_prepare_model_outputs_runs_with_a_veomni_engine_config(monkeypatch):
+    monkeypatch.setattr("verl.utils.torch_functional.NPU_CROSS_ENTROPY_LOSS_AVAILABLE", False)
     # VeOmniEngineWithLMHead reuses this method with its own engine config.
     # CPU tensors must use the torch path even when flash-attn is installed.
     monkeypatch.setenv("VERL_DISABLE_FLASH_ATTN_CE", "1")
@@ -181,3 +183,24 @@ def test_prepare_model_outputs_runs_with_a_veomni_engine_config(monkeypatch):
 
     ref = torch.log_softmax(logits, dim=-1).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
     assert torch.allclose(model_output["log_probs"].values(), ref)
+
+
+def test_enable_batch_invariance_uses_ascend_backend(monkeypatch):
+    calls = []
+    monkeypatch.setattr("verl.workers.engine.utils.is_npu_available", True)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.triton.triton_utils",
+        types.SimpleNamespace(init_device_properties_triton=lambda: calls.append("initialize_device")),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.batch_invariant",
+        types.SimpleNamespace(enable_batch_invariant_mode=lambda: calls.append("install_ascend")),
+    )
+    monkeypatch.setenv("NCCL_PROTO", "LL128")
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    enable_batch_invariance()
+    assert calls == ["initialize_device", "install_ascend"]
+    assert os.environ["VLLM_BATCH_INVARIANT"] == "1"
+    assert os.environ["NCCL_PROTO"] == "LL128"

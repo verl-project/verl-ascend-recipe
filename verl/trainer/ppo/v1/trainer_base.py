@@ -1779,6 +1779,8 @@ class PPOTrainer(ABC):
         #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
         rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
         bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
+        if os.environ.get("VERL_GRPO_DIFF0_DIR") and bypass_recomputing_logprobs:
+            raise ValueError("GRPO diff0 requires independent logprob recomputation")
         if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
             data = tq.kv_batch_get(
                 keys=batch.keys, partition_id=batch.partition_id, select_fields=["rollout_log_probs"]
@@ -1795,6 +1797,15 @@ class PPOTrainer(ABC):
                 "temperature": self.config.actor_rollout_ref.rollout.temperature,
             }
         )
+        if os.environ.get("VERL_GRPO_DIFF0_DIR"):
+            from verl.experimental.deepseek_v4_batch_invariant.grpo_audit import save_recompute_inputs
+
+            inputs = tq.kv_batch_get(
+                keys=batch.keys,
+                partition_id=batch.partition_id,
+                select_fields=["prompts", "responses", "response_mask", "rollout_log_probs"],
+            )
+            save_recompute_inputs(inputs, batch.extra_info, self.global_steps)
         output: KVBatchMeta = self.actor_rollout_wg.compute_log_prob(batch)
         assert len(output) == len(batch)
 
@@ -1806,6 +1817,18 @@ class PPOTrainer(ABC):
         # 2. write old_log_probs and entropy back to TransferQueue
         data["old_log_probs"] = response_from_nested(data.pop("log_probs"), data["response_mask"])
         data["entropy"] = response_from_nested(data.pop("entropy"), data["response_mask"])
+        if os.environ.get("VERL_GRPO_DIFF0_DIR"):
+            from verl.experimental.deepseek_v4_batch_invariant.grpo_audit import audit_logprobs
+
+            receipt = data.select("old_log_probs", "rollout_log_probs", "response_mask").to_padded_tensor()
+            audit_logprobs(
+                receipt["old_log_probs"],
+                receipt["rollout_log_probs"],
+                receipt["response_mask"],
+                "recompute",
+                step=self.global_steps,
+            )
+
         batch = tq.kv_batch_put(
             keys=batch.keys, partition_id=batch.partition_id, fields=data.select("old_log_probs", "entropy")
         )
@@ -1925,6 +1948,20 @@ class PPOTrainer(ABC):
             config=self.config.algorithm,
         )
 
+        if os.environ.get("VERL_GRPO_DIFF0_DIR"):
+            valid_advantages = data.batch["advantages"][data.batch["response_mask"].bool()]
+            if not torch.isfinite(valid_advantages).all() or not torch.count_nonzero(valid_advantages):
+                raise RuntimeError("GRPO audit requires finite, nonzero advantages from real rewards")
+            from verl.experimental.deepseek_v4_batch_invariant.grpo_audit import write_receipt
+
+            write_receipt(
+                "advantages",
+                step=self.global_steps,
+                rewards=data.batch["token_level_scores"].sum(-1).cpu().tolist(),
+                response_lengths=data.batch["response_mask"].sum(-1).cpu().tolist(),
+                nonzero_advantages=int(torch.count_nonzero(valid_advantages)),
+            )
+
         # 4. write nested advantages and returns back to TransferQueue
         fields = ["advantages", "returns"]
         if self.config.algorithm.use_kl_in_reward:
@@ -2003,6 +2040,9 @@ class PPOTrainer(ABC):
         }
         batch.extra_info.update(extra_info)
 
+        if os.environ.get("VERL_GRPO_DIFF0_DIR"):
+            batch.extra_info["diff0_step"] = self.global_steps
+            batch.extra_info["diff0_verify_only"] = getattr(self, "_diff0_verify_only", False)
         output: TensorDict = self.actor_rollout_wg.update_actor(batch)
         output = rename_dict(output["metrics"], "actor/")
         output["perf/mfu/actor"] = output.pop("actor/mfu")

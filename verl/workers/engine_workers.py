@@ -400,6 +400,8 @@ class TrainingWorker(Worker, DistProfilerExtension):
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
             Timer(name="train_batch", logger=None) as timer,
         ):
+            self.engine._diff0_step = tu.get_non_tensor_data(data, key="diff0_step", default=None)
+            self.engine._diff0_verify_only = tu.get_non_tensor_data(data, key="diff0_verify_only", default=False)
             output = self.engine.train_batch(data, loss_function=self.loss_fn)
             # containing loss, model_output and metrics
             # for training, we only care about loss and metrics
@@ -407,7 +409,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
         update_lr_scheduler = tu.get(data, key="update_lr_scheduler", default=False)
         # update lr scheduler
-        if update_lr_scheduler:
+        if update_lr_scheduler and not getattr(self.engine, "_diff0_verify_only", False):
             lr = self.engine.lr_scheduler_step()
         else:
             lr = None

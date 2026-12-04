@@ -1,0 +1,66 @@
+diff --git a/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py b/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py
+index 5c7a9ce..94f4b9a 100644
+--- a/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py
++++ b/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py
+@@ -52,7 +52,12 @@ def fully_shard_parallel_modules(
+     strategy = get_fsdp_strategy(fsdp_plan.fsdp_implementation)
+     fully_shard_fn = strategy.get_unified_fully_shard_fn()
+ 
+-    for module, plan in fsdp_modules.items():
++    # Wrap descendants first so parent units only claim their remaining parameters.
++    # Keep fsdp_modules in forward order for the prefetch and expert maps below.
++    for _, module in _post_order_traverse(model):
++        if module not in fsdp_modules:
++            continue
++        plan = fsdp_modules[module]
+         module_config = config.copy()
+         module_config.update(plan)
+         if getattr(module, "_fsdp_turbo_chunk_loss_head", False):
+diff --git a/tests/unit_tests/distributed/test_fsdp_nested_wrap_order.py b/tests/unit_tests/distributed/test_fsdp_nested_wrap_order.py
+new file mode 100644
+index 0000000..cb010b8
+--- /dev/null
++++ b/tests/unit_tests/distributed/test_fsdp_nested_wrap_order.py
+@@ -0,0 +1,42 @@
++# Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
++# Licensed under the Apache License, Version 2.0.
++
++import importlib
++from types import SimpleNamespace
++
++import torch
++from torch import nn
++
++from fsdp_turbo.fsdp_turbo_config import FSDPPlanConfig
++
++
++def test_nested_units_wrap_children_before_parents_without_reordering_prefetch(monkeypatch):
++    implementation = importlib.import_module(
++        "fsdp_turbo.distributed.fully_shard_parallel.fully_shard_parallel")
++    model = nn.Module()
++    model.block = nn.Module()
++    model.block.control = nn.Parameter(torch.ones(4, dtype=torch.float32))
++    model.block.projection = nn.Linear(4, 4, dtype=torch.bfloat16)
++    model.output = nn.Linear(4, 2, dtype=torch.bfloat16)
++    plan = FSDPPlanConfig(apply_modules={"block": {}, "block.projection": {}, "output": {}},
++                          hook_modules=[])
++    original_order = list(implementation.get_fsdp_modules(model, plan, set()))
++    calls, claimed = [], set()
++
++    def wrap(module, **kwargs):
++        unclaimed = [parameter for parameter in module.parameters() if id(parameter) not in claimed]
++        assert len({parameter.dtype for parameter in unclaimed}) <= 1
++        claimed.update(id(parameter) for parameter in unclaimed)
++        calls.append(module)
++        return module
++
++    monkeypatch.setattr(implementation, "get_fsdp_strategy", lambda _: SimpleNamespace(
++        get_unified_fully_shard_fn=lambda: wrap))
++    prefetch_orders = []
++    monkeypatch.setattr(implementation, "set_modules_to_prefetch",
++                        lambda model, modules, *args: prefetch_orders.append(list(modules)))
++    monkeypatch.setattr(implementation, "disable_default_backward_prefetch", lambda _: None)
++    implementation.fully_shard_parallel_modules(model, SimpleNamespace(device_type="cpu"), plan)
++    assert calls == [model.block.projection, model.block, model.output, model]
++    assert prefetch_orders == [original_order]
++    assert original_order == [model.block, model.block.projection, model.output]

@@ -83,6 +83,7 @@ _VLLM_VERSION = version.parse(vllm.__version__)
 # rollout.engine_kwargs.vllm passes everything else through but may not set these.
 _VERL_MANAGED_VLLM_ARGS = {
     "tensor_parallel_size": "rollout.tensor_model_parallel_size",
+    "pipeline_parallel_size": "rollout.pipeline_model_parallel_size",
     "data_parallel_size": "rollout.data_parallel_size",
     "enable_expert_parallel": "rollout.expert_parallel_size (= tensor_model_parallel_size * data_parallel_size)",
     "enable_lora": "actor_rollout_ref.model.lora",
@@ -365,6 +366,7 @@ class vLLMHttpServer:
             "gpu_memory_utilization": self.config.gpu_memory_utilization,
             "disable_log_stats": self.config.disable_log_stats,
             "tensor_parallel_size": self.config.tensor_model_parallel_size,
+            "pipeline_parallel_size": self.config.pipeline_model_parallel_size,
             "seed": self.replica_rank + self.config.seed,
             "override_generation_config": json.dumps(override_generation_config),
             "hf_overrides": hf_overrides,
@@ -1506,6 +1508,8 @@ class vLLMHttpServer:
 
     def _get_worker_extension_cls(self) -> str:
         """Return the fully-qualified colocate worker extension class name."""
+        if os.environ.get("VERL_GRPO_DIFF0_DIR") and self.model_config.hf_config.model_type == "deepseek_v4":
+            return "verl.experimental.deepseek_v4_batch_invariant.grpo_worker.GRPOWorker"
         return "verl.workers.rollout.vllm_rollout.utils.vLLMColocateWorkerExtension"
 
     def _get_cli_modules(self) -> list:

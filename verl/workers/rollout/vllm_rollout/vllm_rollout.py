@@ -224,6 +224,10 @@ class ServerAdapter(BaseRollout):
         assert wire_format == "named_tensors", (
             f"vLLM rollout supports wire_format='named_tensors' or 'delta_flush'; got {wire_format!r}"
         )
+        if os.environ.get("VERL_GRPO_DIFF0_DIR") and self.model_config.hf_config.model_type == "deepseek_v4":
+            from verl.experimental.deepseek_v4_batch_invariant.weight_mapping import serving_weights
+
+            weights = serving_weights(weights)
         start_time = time.time()
 
         future = await self._execute_method(

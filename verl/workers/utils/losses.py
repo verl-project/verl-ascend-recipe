@@ -100,12 +100,17 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         fields.append("rollout_is_weights")
     if "ref_log_prob" in data:
         fields.append("ref_log_prob")
+    diff0_step = tu.get_non_tensor_data(data, key="diff0_step", default=None)
     data = data.select(*fields).to_padded_tensor()
 
     response_mask = data["response_mask"].to(bool)
     # compute policy loss
     old_log_prob = data["old_log_probs"]
     advantages = data["advantages"]
+    from verl.experimental.deepseek_v4_batch_invariant.grpo_audit import audit_logprobs
+
+    audit_logprobs(log_prob, old_log_prob, response_mask, "gradient_forward", step=diff0_step)
+
     rollout_is_weights = data.get("rollout_is_weights", None)
 
     loss_agg_mode = config.loss_agg_mode

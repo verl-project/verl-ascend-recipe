@@ -232,6 +232,7 @@ class RolloutConfig(BaseConfig):
     expert_parallel_size: int = 1
     tensor_model_parallel_size: int = 2
     pipeline_model_parallel_size: int = 1
+    experimental_pipeline_parallel: bool = False
     moe_tensor_parallel_size: int = 1
     max_num_batched_tokens: int = 8192
     logprobs_mode: Optional[str] = "processed_logprobs"
@@ -359,7 +360,12 @@ class RolloutConfig(BaseConfig):
                 )
 
         if self.pipeline_model_parallel_size > 1:
-            if self.name == "vllm" or self.name == "sglang" or self.name == "trtllm":
+            if self.experimental_pipeline_parallel:
+                if self.name != "vllm" or self.data_parallel_size != 1:
+                    raise ValueError("Experimental pipeline rollout requires vLLM and DP=1")
+                if self.tensor_model_parallel_size != 1 or self.expert_parallel_size != 1:
+                    raise ValueError("Experimental pipeline rollout requires TP=EP=1")
+            elif self.name == "vllm" or self.name == "sglang" or self.name == "trtllm":
                 raise NotImplementedError(
                     f"Current rollout {self.name=} not implemented pipeline_model_parallel_size > 1 yet."
                 )
