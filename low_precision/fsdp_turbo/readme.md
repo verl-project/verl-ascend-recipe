@@ -60,7 +60,7 @@ cd verl
 bash ../verl-ascend-recipe/low_precision/fsdp_turbo/examples/Qwen3.5-35B-A3B/run_qwen3_5_35b_fsdp_turbo_mxfp8.sh
 ```
 
-MXFP8 和 BF16 两个启动脚本都默认每节点 8 卡。用 `NDEVICES_PER_NODE` 设置卡数，`FSDP_SIZE` 和 `EP_SIZE` 默认跟随该值，也可分别覆盖。BF16 对照使用同目录的 `run_qwen3_5_35b_fsdp_turbo_a5.sh` 和原始 BF16 模型目录。
+MXFP8 启动脚本默认每节点 8 卡。用 `NDEVICES_PER_NODE` 设置卡数，`FSDP_SIZE` 和 `EP_SIZE` 默认跟随该值，也可分别覆盖。
 
 ### FSDP 熵计算的编译设置
 
@@ -68,11 +68,11 @@ MXFP8 和 BF16 两个启动脚本都默认每节点 8 卡。用 `NDEVICES_PER_NO
 
 在配方固定的 PyTorch 2.10.0、torch_npu 2.10.0.post7 和 Triton Ascend 3.6.0.post2 上，Dynamo 跟踪张量时会进入 `torch.utils._triton._device_supports_tma()`。FSDPTurbo 初始化的 NPU 兼容层将 CUDA 查询转接到 NPU。设备可用时，TMA 检查继续调用 `torch.cuda.get_device_capability()`。未设置 `TORCH_NPU_DEVICE_CAPABILITY` 时，该调用返回 `None`，随后执行 `None >= (9, 0)`，触发 `TypeError: '>=' not supported between instances of 'NoneType' and 'tuple'`。
 
-BF16 和 MXFP8 启动器均设置 Actor、Ref 的 `fsdp_config.use_torch_compile=False`，让 FSDP 熵计算使用 eager 路径。外层的 `actor.use_torch_compile` 和 `ref.use_torch_compile` 是各自的独立字段。当前 Ref 前向只计算 log-prob，vLLM 的图编译由 rollout 配置控制。
+启动脚本设置 Actor 和 Ref 的 `fsdp_config.use_torch_compile=False`，让 FSDP 熵计算使用 eager 路径。外层的 `actor.use_torch_compile` 和 `ref.use_torch_compile` 是各自的独立字段。当前 Ref 前向只计算 log-prob，vLLM 的图编译由 rollout 配置控制。
 
 ## 保存 HF 模型权重
 
-两个脚本默认使用 `trainer.save_freq=-1`。需要导出模型时，设定保存间隔，并将 `hf_model` 加入 actor 的 `checkpoint.save_contents`。本配方默认按 BF16 导出模型参数。以下命令每 10 步为 vLLM-Ascend 导出一次 MXFP8 权重，在前述 `verl` 目录中运行。
+启动脚本默认使用 `trainer.save_freq=-1`。需要导出模型时，设定保存间隔，并将 `hf_model` 加入 actor 的 `checkpoint.save_contents`。本配方默认按 BF16 导出模型参数。以下命令每 10 步为 vLLM-Ascend 导出一次 MXFP8 权重，在前述 `verl` 目录中运行。
 
 ```bash
 bash ../verl-ascend-recipe/low_precision/fsdp_turbo/examples/Qwen3.5-35B-A3B/run_qwen3_5_35b_fsdp_turbo_mxfp8.sh \

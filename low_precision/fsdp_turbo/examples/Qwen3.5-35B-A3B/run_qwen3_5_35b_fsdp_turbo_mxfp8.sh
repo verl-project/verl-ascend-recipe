@@ -1,19 +1,9 @@
 #!/usr/bin/env bash
 # dependency: GPU vllm==0.30.0, transformers==5.22.2
 # dependency: NPU vllm==0.30.0, vllm-ascend v0.30.0 (upstream @59ebc4384 + recipe patches), transformers==5.22.2
-# Qwen3.5-35B-A3B GRPO launcher, MXFP8 arm: FSDPTurbo dynamic MXFP8 on the training side
-# + vLLM-Ascend MXFP8 weight loading on the rollout side. Paired with the bf16 baseline
-# run_qwen3_5_35b_fsdp_turbo_a5.sh; the only differences are the quantization knobs:
-#   training side: the MXFP8 gate group below (default on);
-#   rollout side: the rollout.quantization line + an MXFP8 weight dir (built with
-#   tool/smart_create_quant_weight_dir.py, linear_attn excluded, see readme.md).
-# MODEL_NAME + use_fused_causal_conv1d/use_fused_gdn (actor and ref, six keys in total) are
-# baked in, shared with the bf16 launcher; do not append them again at ignition -- colliding
-# + keys fail-fast at hydra config append.
-# Machine adaptation: weight_nz_mode=0 is baked into the npu block, no need to pass it again.
-# bf16 arm (same chassis, quantization stripped): set QUANT_MODE= (empty) + MXFP8=0 and point
-# MODEL_PATH at a bare bf16 dir; see the bf16 arm section in readme.md.
-# mm_device_do_normalize=false (npu block) is a train/rollout consistency fix, kept in both launchers.
+# Qwen3.5-35B-A3B GRPO with FSDPTurbo dynamic MXFP8 training and vLLM-Ascend rollout.
+# Prepare the rollout weight directory with tool/smart_create_quant_weight_dir.py
+# and exclude linear_attn as shown in the installation recipe.
 set -xeuo pipefail
 
 # Site-local config: the launcher itself only reads env vars with generic defaults (no real

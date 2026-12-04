@@ -136,7 +136,6 @@ def test_cli_writes_the_selected_description(checkpoint, tmp_path, profile):
 
 
 @pytest.mark.skipif(not shutil.which("bash"), reason="the launchers require Bash")
-@pytest.mark.parametrize("arm", ["a5", "mxfp8"])
 @pytest.mark.parametrize(
     ("overrides", "expected"),
     [
@@ -145,9 +144,9 @@ def test_cli_writes_the_selected_description(checkpoint, tmp_path, profile):
         ({"NDEVICES_PER_NODE": "16", "FSDP_SIZE": "8", "EP_SIZE": "4"}, ("16", "8", "4")),
     ],
 )
-def test_npu_launcher_passes_selected_topology_to_trainer(tmp_path, arm, overrides, expected):
+def test_npu_launcher_passes_selected_topology_to_trainer(tmp_path, overrides, expected):
     env = {k: v for k, v in os.environ.items() if k not in {"NDEVICES_PER_NODE", "FSDP_SIZE", "EP_SIZE"}}
-    script = EXAMPLES / f"run_qwen3_5_35b_fsdp_turbo_{arm}.sh"
+    script = EXAMPLES / "run_qwen3_5_35b_fsdp_turbo_mxfp8.sh"
     # Capture the real launcher's argv at the trainer boundary without starting training.
     result = subprocess.run(
         ["bash", "-c", 'python3() { printf "%s\\n" "$@"; }\nsource "$1"', "test-launcher", script.as_posix()],
