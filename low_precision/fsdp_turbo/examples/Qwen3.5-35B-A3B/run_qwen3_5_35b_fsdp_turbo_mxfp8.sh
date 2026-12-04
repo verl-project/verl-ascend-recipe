@@ -34,13 +34,13 @@ DEVICE=${DEVICE:-$(python3 -c 'import torch_npu' 2>/dev/null && echo npu || echo
 INFER_BACKEND=${INFER_BACKEND:-vllm}
 PROJECT_NAME=${PROJECT_NAME:-GRPO-Qwen3_5}
 EXPERIMENT_NAME=${EXPERIMENT_NAME:-GRPO-Qwen3_5-35B}
-NDEVICES_PER_NODE=${NDEVICES_PER_NODE:-}
+NDEVICES_PER_NODE=${NDEVICES_PER_NODE:-8}
 NNODES=${NNODES:-1}
 
 GEN_TP=${GEN_TP:-4}
 SP_SIZE=${SP_SIZE:-1}
-EP_SIZE=${EP_SIZE:-8}
-FSDP_SIZE=${FSDP_SIZE:-}
+EP_SIZE=${EP_SIZE:-${NDEVICES_PER_NODE}}
+FSDP_SIZE=${FSDP_SIZE:-${NDEVICES_PER_NODE}}
 ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.5}
 
 RAY_DATA_HOME=${RAY_DATA_HOME:-"${HOME}/verl"}
@@ -64,8 +64,6 @@ QUANT_CONVERTERS="['quantize.linear.mx','quantize.moe.mx']"
 ########################### end user-adjustable ###########################
 
 ########################### derived defaults ###########################
-n_devices_per_node=${NDEVICES_PER_NODE:-8}
-fsdp_size=${FSDP_SIZE:-8}
 ep_dispatcher=all2all
 ep_use_fused_ops=False
 
@@ -82,9 +80,6 @@ case "${DEVICE}" in
         # HF_DEACTIVATE_ASYNC_LOAD disables the async-loading race
         export PYTORCH_NPU_ALLOC_CONF=${PYTORCH_NPU_ALLOC_CONF:-max_split_size_mb:1024}
         export HF_DEACTIVATE_ASYNC_LOAD=${HF_DEACTIVATE_ASYNC_LOAD:-1}
-        n_devices_per_node=8
-        fsdp_size=8
-        EP_SIZE=8
         ep_use_fused_ops=True
         ;;
     *)
@@ -157,7 +152,7 @@ ACTOR=(
     actor_rollout_ref.actor.kl_loss_type=low_var_kl
     actor_rollout_ref.actor.use_dynamic_bsz=False
     actor_rollout_ref.actor.strategy=fsdp_turbo
-    "${ACTOR_TURBO}.distributed.fully_shard_parallel_size=${fsdp_size}"
+    "${ACTOR_TURBO}.distributed.fully_shard_parallel_size=${FSDP_SIZE}"
     "${ACTOR_TURBO}.distributed.expert_parallel_size=${EP_SIZE}"
     "${ACTOR_TURBO}.distributed.ulysses_parallel_size=${SP_SIZE}"
     "+${ACTOR_TURBO}.distributed.fsdp_plan.apply_modules=${FSDP_APPLY_MODULES}"
@@ -174,6 +169,9 @@ ACTOR=(
     actor_rollout_ref.actor.fsdp_config.entropy_checkpointing=True
     actor_rollout_ref.actor.fsdp_config.entropy_from_logits_with_chunking=True
     actor_rollout_ref.actor.entropy_from_logits_with_chunking=True
+    # On the tested A5 stack, PyTorch 2.10's Dynamo/Triton TMA check compares
+    # a missing CUDA capability (None) to (9, 0) and raises TypeError.
+    # Both actor and ref FSDP engines have their own compile flag for entropy.
     actor_rollout_ref.actor.use_torch_compile=False
     actor_rollout_ref.actor.fsdp_config.use_torch_compile=False
     actor_rollout_ref.actor.fsdp_config.offload_policy=True
@@ -184,7 +182,7 @@ ACTOR=(
 REF=(
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1
     actor_rollout_ref.ref.strategy=fsdp_turbo
-    "${REF_TURBO}.distributed.fully_shard_parallel_size=${fsdp_size}"
+    "${REF_TURBO}.distributed.fully_shard_parallel_size=${FSDP_SIZE}"
     "${REF_TURBO}.distributed.expert_parallel_size=${EP_SIZE}"
     "${REF_TURBO}.distributed.ulysses_parallel_size=${SP_SIZE}"
     "+${REF_TURBO}.distributed.fsdp_plan.apply_modules=${FSDP_APPLY_MODULES}"
@@ -272,7 +270,7 @@ TRAINER=(
     trainer.logger=['console']
     trainer.project_name="${PROJECT_NAME}"
     trainer.experiment_name="${EXPERIMENT_NAME}"
-    trainer.n_gpus_per_node=${n_devices_per_node}
+    trainer.n_gpus_per_node=${NDEVICES_PER_NODE}
     trainer.nnodes=${NNODES}
     trainer.balance_batch=False
     trainer.resume_from_path=checkpoints/

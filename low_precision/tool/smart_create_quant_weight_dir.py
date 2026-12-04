@@ -45,6 +45,7 @@ import shutil
 import struct
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 QUANT_DESC_FILENAME = "quant_model_description.json"
 INDEX_FILENAME = "model.safetensors.index.json"
@@ -66,7 +67,9 @@ def format_size(size_bytes):
     return f"{size_bytes:.2f} TB"
 
 
-def smart_copy_directory(src_dir, dst_dir, size_threshold=10 * 1024 * 1024, verbose=True):
+def smart_copy_directory(
+    src_dir, dst_dir, size_threshold=10 * 1024 * 1024, verbose=True, *, skip_quant_description=False
+):
     """
     智能复制目录
 
@@ -115,6 +118,8 @@ def smart_copy_directory(src_dir, dst_dir, size_threshold=10 * 1024 * 1024, verb
 
         # 处理文件
         for file in files:
+            if skip_quant_description and root_path == src_path and file == QUANT_DESC_FILENAME:
+                continue  # 结构感知引擎将在校验通过后写入新的描述。
             src_file = root_path / file
             dst_file = target_dir / file
             file_size = get_file_size(src_file)
@@ -232,7 +237,10 @@ SMALL_LINEAR_DIM = 64
 
 # vllm-ascend modelslim_config.py: packed_modules_model_mapping["qwen3_5_moe"]["experts"]
 # FusedMoE 用老式逐专家分片键查表（transformers 5.x 融合格式检查点需合成这些键）
-EXPERT_SHARD_NAMES = ("gate_proj", "up_proj", "down_proj")
+FUSED_EXPERT_SHARDS = {
+    "mlp.experts.gate_up_proj": ("gate_proj", "up_proj"),
+    "mlp.experts.down_proj": ("down_proj",),
+}
 
 # hf_to_vllm_mapper（vllm qwen3_vl.py / qwen3_5.py）：描述键变换规则
 HF_TO_VLLM_PREFIX = (
@@ -248,11 +256,10 @@ PACKED_MODULES = {
     "gate_up_proj": ("gate_proj", "up_proj"),
     "in_proj_qkvz": ("in_proj_qkv", "in_proj_z"),
     "in_proj_ba": ("in_proj_b", "in_proj_a"),
-    "experts": tuple(f"experts.0.{n}" for n in EXPERT_SHARD_NAMES),
+    "experts": tuple(f"experts.0.{name}" for shards in FUSED_EXPERT_SHARDS.values() for name in shards),
 }
 
 LANG_LAYER_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.(.+)$")
-FUSED_EXPERT_RE = re.compile(r"^mlp\.experts\.(gate_up_proj|down_proj)$")
 
 
 def load_safetensors_shapes(model_dir):
@@ -290,7 +297,7 @@ def classify_qwen3_5_weight(name, shape):
         return False, "out-of-scope"
     suffix = m.group(2)
 
-    if FUSED_EXPERT_RE.match(suffix):
+    if suffix in FUSED_EXPERT_SHARDS:
         # quantize.moe.mx：融合 3D 专家（(E, 2I, H) / (E, H, I)），无维度下限检查
         return True, "moe.mx fused experts"
 
@@ -310,7 +317,7 @@ def classify_qwen3_5_weight(name, shape):
 
 def create_qwen3_5_quant_model_description(
     src_dir,
-    dst_dir,
+    dst_dir=None,
     exclude_pattern=None,
     quant_config="W8A8_MXFP8",
     quant_method="ascend",
@@ -320,7 +327,7 @@ def create_qwen3_5_quant_model_description(
 
     步骤：读 index 的 weight_map -> 读各分片 safetensors 头部取 shape ->
     逐权重按结构语义分类 -> exclude 覆盖为 FLOAT -> 为融合专家层合成
-    逐专家查表键（同样受 exclude 约束）-> 写 json（含 quant_method/group_size）。
+    逐专家查表键 -> 校验融合权重和各分片的一致性。提供 dst_dir 时写 json。
     """
     exclude_pattern = exclude_pattern or []
     src_path = Path(src_dir)
@@ -337,8 +344,8 @@ def create_qwen3_5_quant_model_description(
     if missing_shape:
         raise RuntimeError(f"以下权重在 safetensors 头部中未找到: {missing_shape[:5]} ...")
 
-    description = {"quant_method": quant_method, "group_size": group_size}
-    n_quant = n_float = n_excluded = synthesized = 0
+    description = {}
+    n_excluded = synthesized = 0
 
     def excluded(key):
         return any(re.match(p, key) is not None for p in exclude_pattern)
@@ -346,50 +353,51 @@ def create_qwen3_5_quant_model_description(
     for key in weight_map:
         is_quant, _reason = classify_qwen3_5_weight(key, shapes[key])
         if is_quant and excluded(key):
-            # exclude 优先：命中负向正则的一律 FLOAT
-            description[key] = "FLOAT"
+            is_quant = False
             n_excluded += 1
-            n_float += 1
-        elif is_quant:
-            description[key] = quant_config
-            n_quant += 1
-        else:
-            description[key] = "FLOAT"
-            n_float += 1
+        description[key] = quant_config if is_quant else "FLOAT"
 
     # 合成 FusedMoE 查表键：vllm-ascend 对 "experts" 前缀按老式逐专家键查表
     for key in weight_map:
         m = LANG_LAYER_RE.match(key)
-        if not (m and FUSED_EXPERT_RE.match(m.group(2))):
+        if not m:
             continue
-        layer_prefix = key[: key.index("mlp.experts")]
-        for shard in EXPERT_SHARD_NAMES:
-            synth = f"{layer_prefix}mlp.experts.0.{shard}.weight"
+        for shard in FUSED_EXPERT_SHARDS.get(m.group(2), ()):
+            synth = f"{key.rsplit('.', 1)[0]}.0.{shard}.weight"
             if synth not in description:
-                if excluded(synth):
-                    description[synth] = "FLOAT"
-                    n_excluded += 1
-                    n_float += 1
-                else:
-                    description[synth] = quant_config
-                    n_quant += 1
+                description[synth] = "FLOAT" if excluded(synth) else description[key]
+                n_excluded += description[synth] == "FLOAT"
                 synthesized += 1
 
-    print(f"  profile: qwen3_5_moe (model_type={cfg['model_type']}, "
-          f"layers={cfg['num_hidden_layers']}, experts/layer={cfg['num_experts']})")
+    n_float = sum(value == "FLOAT" for value in description.values())
+    n_quant = len(description) - n_float
+    description.update(quant_method=quant_method, group_size=group_size)
+    errors = validate_qwen3_5_description(description, cfg, exclude_pattern)
+    if errors:
+        raise ValueError("量化描述校验失败：\n" + "\n".join(errors[:20]))
+
+    print(
+        f"  profile: qwen3_5_moe (model_type={cfg['model_type']}, "
+        f"layers={cfg['num_hidden_layers']}, experts/layer={cfg['num_experts']})"
+    )
     print(f"  exclude_pattern: {exclude_pattern}")
-    out_path = Path(dst_dir) / QUANT_DESC_FILENAME
-    if not out_path.parent.exists():
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w") as f:
-        json.dump(description, f, indent=4, sort_keys=True)
-    print("  创建文件：quant_model_description.json ")
-    print(f"  量化项: {n_quant}（含合成专家键 {synthesized}），FLOAT 项: {n_float}"
-          f"（其中 exclude 覆盖 {n_excluded}）")
+    print(f"  量化项: {n_quant}（含合成专家键 {synthesized}），FLOAT 项: {n_float}（其中 exclude 覆盖 {n_excluded}）")
+    if dst_dir is not None:
+        _write_qwen3_5_description(dst_dir, description)
     return description, cfg
 
 
-def validate_qwen3_5_description(description, cfg):
+def _write_qwen3_5_description(dst_dir, description):
+    out_path = Path(dst_dir) / QUANT_DESC_FILENAME
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out_path.parent) as staging:
+        candidate = Path(staging) / QUANT_DESC_FILENAME
+        candidate.write_text(json.dumps(description, indent=4, sort_keys=True), encoding="utf-8")
+        candidate.replace(out_path)
+    print(f"  创建文件：{out_path}")
+
+
+def validate_qwen3_5_description(description, cfg, exclude_pattern=None):
     """模拟 vllm-ascend AscendModelSlimConfig 的查表，提前暴露缺键/分片不一致。
 
     复现引擎侧行为：先做 hf_to_vllm 前缀变换，再按 vLLM 模块前缀 +
@@ -401,11 +409,12 @@ def validate_qwen3_5_description(description, cfg):
         new_key = key
         for old, new in HF_TO_VLLM_PREFIX:
             if key.startswith(old):
-                new_key = new + key[len(old):]
+                new_key = new + key[len(old) :]
                 break
         mapped[new_key] = value
 
     errors = []
+    exclusions = [re.compile(pattern) for pattern in exclude_pattern or ()]
 
     def lookup(prefix):
         proj = prefix.rsplit(".", 1)[-1]
@@ -419,7 +428,7 @@ def validate_qwen3_5_description(description, cfg):
                     return None
                 values.append(mapped[shard_key])
             if len(set(values)) > 1:
-                errors.append(f"融合模块 {prefix} 分片取值不一致: {values}")
+                errors.append(f"融合模块 {prefix} 不支持混合量化: {dict(zip(shards, values, strict=True))}")
                 return None
             return values[0]
         key = f"{prefix}.weight"
@@ -445,6 +454,23 @@ def validate_qwen3_5_description(description, cfg):
         lookup(f"{prefix}.mlp.shared_expert.gate_up_proj")
         lookup(f"{prefix}.mlp.shared_expert.down_proj")
         lookup(f"{prefix}.mlp.experts")
+        hf_layer = f"model.language_model.layers.{i}"
+        for suffix, shards in FUSED_EXPERT_SHARDS.items():
+            fused = f"{hf_layer}.{suffix}"
+            for shard in shards:
+                template = f"{hf_layer}.mlp.experts.0.{shard}.weight"
+                if template not in description:
+                    continue  # lookup 已报告缺键。
+                kind = description[template]
+                if fused in description and description[fused] != kind:
+                    errors.append(f"融合权重 {fused}={description[fused]} 与查表键 {template}={kind} 不一致")
+                # vLLM 用 expert 0 为整层建权重，逐专家键或排除规则也必须与模板一致。
+                for expert in range(1, cfg.get("num_experts") or 0):
+                    key = f"{hf_layer}.mlp.experts.{expert}.{shard}.weight"
+                    other = "FLOAT" if any(p.match(key) for p in exclusions) else description.get(key, kind)
+                    if other != kind:
+                        errors.append(f"不支持同层专家混合量化: {key}={other}, {template}={kind}")
+                        break
 
     # 词表 / lm_head / 视觉塔（视觉保持 FLOAT，走 AscendUnquantizedLinearMethod）
     lookup("language_model.model.embed_tokens")
@@ -530,33 +556,32 @@ def main():
     except ValueError:
         parser.error(f"--threshold 无法解析: {args.threshold!r}（支持格式: 10M, 1G, 512K, 5242880）")
 
-    # 执行复制
+    description = None
+    if args.profile == "qwen3_5_moe":
+        try:
+            description, _ = create_qwen3_5_quant_model_description(
+                args.src,
+                exclude_pattern=args.exclude_pattern,
+                quant_config=args.quant_config,
+                quant_method=args.quant_method,
+                group_size=args.group_size if args.group_size is not None else 32,
+            )
+        except ValueError as exc:
+            parser.exit(1, f"{exc}\n")
+
     success = smart_copy_directory(
         args.src,
         args.dst,
         size_threshold=size_threshold,
         verbose=not args.quiet,
+        skip_quant_description=description is not None,
     )
     if not success:
         sys.exit(1)
 
-    if args.profile == "qwen3_5_moe":
-        description, cfg = create_qwen3_5_quant_model_description(
-            args.src,
-            args.dst,
-            exclude_pattern=args.exclude_pattern,
-            quant_config=args.quant_config,
-            quant_method=args.quant_method,
-            group_size=args.group_size if args.group_size is not None else 32,
-        )
-        errors = validate_qwen3_5_description(description, cfg)
-        if errors:
-            print("校验失败（模拟 vllm-ascend 查表）:")
-            for e in errors[:20]:
-                print(f"  {e}")
-            sys.exit(1)
-        print("校验通过：模拟 vllm-ascend 对全部 Linear/FusedMoE/Embedding 前缀"
-              "的查表无缺键、无融合分片取值冲突。")
+    if description is not None:
+        _write_qwen3_5_description(args.dst, description)
+        print("校验通过：模拟 vllm-ascend 对全部 Linear/FusedMoE/Embedding 前缀的查表无缺键、无融合分片取值冲突。")
     else:
         smart_create_quant_model_json(
             args.src,
