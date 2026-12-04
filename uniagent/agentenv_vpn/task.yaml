@@ -1,0 +1,33 @@
+# Native SWE-bench and SWE-rebench tasks share sandbox and Claude settings.
+- &swe_defaults
+  name: swe_bench
+  sandbox:
+    provider: e2b
+    runtime_timeout: 7200
+    sandbox_kwargs:
+      envs:
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  # Native ClaudeCodeAgent reads these turn and execution limits.
+  agent:
+    name: claude_code
+    max_turns: 200
+    run_timeout: 6000
+    # These variables are set inside the sandbox when Claude runs.
+    extra_env:
+      CLAUDE_CODE_MAX_OUTPUT_TOKENS: '32000'
+      CLAUDE_CODE_MAX_RETRIES: '3'
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: '90112'
+  # Evaluation has its own timeout after the agent finishes editing.
+  eval_timeout: 1200
+  # Task metadata supplies problem_statement for this prompt.
+  prompt_template:
+    - role: user
+      content: |-
+        Resolve the following issue in the current repository:
+        {problem_statement}
+
+        Make minimal correct changes and verify them. Do not modify tests or commit.
+
+# Select the native task matching each row's benchmark name.
+- <<: *swe_defaults
+  name: swe_rebench
