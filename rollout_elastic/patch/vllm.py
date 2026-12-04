@@ -43,6 +43,7 @@ from torch.multiprocessing.reductions import reduce_tensor
 
 from verl.utils.device import get_torch_device
 from verl.utils.tokenizer import normalize_token_ids
+from verl.workers.rollout.fault_tolerance.hccl_process import HcclProcessError
 from verl.workers.rollout.fault_tolerance.weight_sync import StaleWeightSyncAttempt, WeightSyncFence
 from verl.workers.rollout.replica import TokenOutput
 from verl.workers.rollout.utils import ensure_async_iterator, qwen2_5_vl_dedup_image_tokens
@@ -166,7 +167,12 @@ if ServerAdapter is not None:
             attempt_id=attempt_id,
             target_version=target_version,
         )
-        await sender.async_send_weights(weights)
+        try:
+            await sender.async_send_weights(weights)
+        except HcclProcessError:
+            if future is not None:
+                await future
+            raise
 
         if future is not None:
             await future
@@ -474,6 +480,16 @@ if BucketedWeightSender is not None:
             # send the last bucket
             get_torch_device().synchronize()
             self._send_bucket(bucket_meta, is_last=True)
+        except HcclProcessError:
+            # The receiver already imported our buffer. End its receive loop
+            # and wait for its acknowledgement before releasing the buffer.
+            self.socket.send_pyobj({
+                "attempt_id": self.attempt_id,
+                "target_version": self.target_version,
+                "aborted": True,
+            })
+            self.socket.recv()
+            raise
         finally:
             self._cleanup()
 
@@ -542,6 +558,11 @@ if BucketedWeightReceiver is not None:
                     context_matches = context_matches and attempt_validator(attempt_id, target_version)
                 if not context_matches:
                     stale_attempt = True
+                if metadata.get("aborted"):
+                    self.socket.send(b"")
+                    if stale_attempt:
+                        raise StaleWeightSyncAttempt(attempt_id, target_version)
+                    return False
 
                 weights, tensor = [], None
                 if not stale_attempt:
@@ -644,12 +665,14 @@ if vLLMColocateWorkerExtension is not None:
                 lambda: self._update_weights(weights, peft_config=peft_config, base_sync_done=base_sync_done),
             )
 
-        receiver.receive_weights(
+        received = receiver.receive_weights(
             on_bucket_received=on_bucket_received,
             attempt_id=attempt_id,
             target_version=target_version,
             attempt_validator=fence.is_current if fence is not None else None,
         )
+        if received is False:
+            return
 
         if self._is_qat_model:
             # QAT (compressed-tensors): call process_weights_after_loading AFTER all buckets are received

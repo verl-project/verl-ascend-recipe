@@ -7,12 +7,64 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from test_patch_native_dispatch import load_functions
 
 
 class TestTransferRecovery(unittest.TestCase):
+    def test_manager_drains_only_survivors_before_reset_and_retry(self):
+        class Failure(Exception):
+            trainer_failed = False
+            retryable = membership_changed = True
+            failures = ()
+
+        async def run():
+            ready = asyncio.Event()
+            events = []
+            def cancel():
+                events.append("cancel")
+                ready.set()
+
+            def wait(refs, **kwargs):
+                self.assertTrue(ready.is_set())
+                self.assertEqual(refs, ["trainer", "B"])
+                events.append("drain")
+                return refs, []
+
+            attempts = []
+            async def execute(attempt):
+                attempts.append((attempt.target_version, [member.replica_id for member in attempt.replicas]))
+                if len(attempts) == 1:
+                    raise Failure()
+
+            manager = Mock(
+                backend="nccl", _sync_lock=threading.Lock(), _dead_lock=threading.Lock(), membership_changed=False,
+                replicas=["A", "B"], _pending_replicas=[], _hccl_cancelled=asyncio.create_task(ready.wait()),
+                fault_tolerance=SimpleNamespace(max_weight_sync_retries=1, weight_sync_transfer_timeout_s=20),
+            )
+            manager._snapshot_replica.side_effect = lambda rid: SimpleNamespace(replica_id=rid)
+            manager._create_attempt.side_effect = lambda v, members: SimpleNamespace(target_version=v, replicas=members)
+            manager._execute_attempt = execute
+            manager._hccl_generation.cancel.remote = AsyncMock(side_effect=cancel)
+            manager._handle_stage_failure.side_effect = lambda attempt, failure: tuple(attempt.replicas[1:])
+            manager._hccl_transfers = [
+                SimpleNamespace(ref=ref, member=SimpleNamespace(side=side, replica_id=ref))
+                for ref, side in [("trainer", "trainer"), ("A", "rollout"), ("B", "rollout")]
+            ]
+            manager._reset_surviving_groups = AsyncMock(side_effect=lambda attempt: events.append("reset"))
+            manager._wake_and_resume = AsyncMock()
+            manager._publish_promoted_replicas = AsyncMock()
+            namespace = {"asyncio": asyncio, "ray": SimpleNamespace(wait=wait), "WeightSyncStageFailure": Failure}
+            load_functions("checkpoint.py", {"_mgr_update_weights"}, namespace)
+            await namespace["_mgr_update_weights"](manager, global_steps=8)
+            self.assertEqual(events, ["cancel", "drain", "reset"])
+            self.assertEqual(attempts, [(8, ["A", "B"]), (8, ["B"])])
+            manager._commit_attempt.assert_called_once()
+            manager._wake_and_resume.assert_awaited_once()
+
+        asyncio.run(run())
+
     def test_isolated_rollout_errors_across_sync_stages(self):
         module = Path(__file__).parents[1] / "workers/rollout/fault_tolerance/weight_sync.py"
         exceptions = SimpleNamespace(is_transient_fault=lambda error: False)

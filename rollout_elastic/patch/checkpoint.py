@@ -38,6 +38,7 @@ import asyncio
 import inspect
 import logging
 import threading
+from functools import partial
 from typing import Any, Optional
 
 import ray
@@ -59,6 +60,12 @@ from verl.workers.rollout.fault_tolerance import (
     lenient_gather,
     wait_ray_stage,
     wait_replica_stage,
+)
+from verl.workers.rollout.fault_tolerance.hccl_process import (
+    HcclGeneration,
+    HcclProcess,
+    HcclProcessError,
+    cancellation_ready,
 )
 from verl.workers.rollout.replica import RolloutReplica
 
@@ -461,6 +468,13 @@ async def _ft_build_process_group(
     actor_wg_kwargs, rollout_kwargs = self.backend_cls.build_topology(
         actor_wg.world_size, rollout.world_size, list(metadata)
     )
+    if self.backend_cls.__name__ == "HCCLCheckpointEngine":
+        if getattr(self, "_hccl_generation", None) is None:
+            self._hccl_generation = HcclGeneration.remote()
+            self._hccl_cancelled = self._hccl_generation.wait.remote()
+        # Nest the ref so Ray does not resolve it before dispatching init.
+        for kwargs, size in ((actor_wg_kwargs, actor_wg.world_size), (rollout_kwargs, rollout.world_size)):
+            kwargs["cancel_signal"] = [(self._hccl_cancelled,)] * size
     for key, values in actor_wg_kwargs.items():
         assert len(values) == actor_wg.world_size, f"actor_wg_kwargs[{key}] must have length of {actor_wg.world_size}"
     for key, values in rollout_kwargs.items():
@@ -640,6 +654,8 @@ async def _execute_attempt(self, attempt: WeightSyncAttempt) -> None:
         target_version=attempt.target_version,
     )
     transfer_refs = trainer_refs + rollout_refs
+    if getattr(self, "_hccl_generation", None) is not None:
+        self._hccl_transfers = self._stage_refs(transfer_refs, attempt)
     transfer_result = await wait_ray_stage(
         self._stage_refs(transfer_refs, attempt),
         stage=WeightSyncStage.TRANSFER,
@@ -649,6 +665,7 @@ async def _execute_attempt(self, attempt: WeightSyncAttempt) -> None:
         attempt_valid=lambda: self._is_attempt_valid(attempt),
     )
     self._raise_stage_failure(attempt, WeightSyncStage.TRANSFER, transfer_result)
+    self._hccl_transfers = []
 
     finalize_kwargs = {}
     if self.backend_cls.__name__ in {"NCCLCheckpointEngine", "HCCLCheckpointEngine"}:
@@ -1071,6 +1088,10 @@ async def _mgr_update_weights(self, global_steps: int = None):
                 await self._execute_attempt(attempt)
                 self._commit_attempt(attempt)
             except WeightSyncStageFailure as failure:
+                if getattr(self, "_hccl_generation", None) is not None:
+                    await self._hccl_generation.cancel.remote()
+                    await self._hccl_cancelled
+                    self._hccl_generation = None
                 if failure.trainer_failed or not failure.retryable or retry_index >= max_retries:
                     raise
 
@@ -1087,6 +1108,22 @@ async def _mgr_update_weights(self, global_steps: int = None):
                         await self._remove_replicas_and_servers(failed_replicas)
                 if not retry_members:
                     raise
+
+                # The old IPC receiver and trainer export must finish unwinding
+                # before another attempt can reuse either one.
+                survivor_ids = {snapshot.replica_id for snapshot in retry_members}
+                survivors = [
+                    entry.ref for entry in getattr(self, "_hccl_transfers", ())
+                    if entry.member.side == "trainer" or entry.member.replica_id in survivor_ids
+                ]
+                if survivors:
+                    _, pending = await asyncio.to_thread(
+                        ray.wait, survivors, num_returns=len(survivors),
+                        timeout=self.fault_tolerance.weight_sync_transfer_timeout_s, fetch_local=False,
+                    )
+                    if pending:
+                        raise RuntimeError("surviving workers did not finish the cancelled HCCL transfer") from failure
+                self._hccl_transfers = []
 
                 # The next attempt owns reset and must receive every ACK
                 # before it can build a new communicator generation.
@@ -1333,6 +1370,65 @@ if NCCLCheckpointEngine is not None:
 # HCCLCheckpointEngine — communicator generation invalidation
 # ---------------------------------------------------------------------------
 if HCCLCheckpointEngine is not None:
+    from verl.checkpoint_engine.hccl_checkpoint_engine import BroadcastOperation
+
+    @wrap(BroadcastOperation, "__init__")
+    def init_broadcast(orig, self, rank, process_group, bucket, metadata, socket, topic):
+        if not isinstance(process_group, HcclProcess):
+            return orig(self, rank, process_group, bucket, metadata, socket, topic)
+        # Upstream v0.9 schedules _run on an executor; some Ascend builds
+        # call it inline. Keep the proxy and its ZMQ socket on the actor
+        # thread so a failed weight iterator cannot orphan an executor task.
+        self.rank = rank
+        self.pyhccl = process_group
+        self.bucket = bucket
+        self.metadata = metadata
+        self.socket = socket
+        self.topic = topic
+        if rank > 0:
+            while not socket.poll(250):
+                process_group.check_cancelled()
+        self._run()
+
+    @wrap(BroadcastOperation, "wait_for_complete")
+    async def wait_broadcast(orig, self):
+        if isinstance(self.pyhccl, HcclProcess):
+            return self.metadata
+        return await orig(self)
+
+    @wrap(HCCLCheckpointEngine, "init_process_group")
+    def init_hccl_group(orig, self, rank, world_size, master_metadata, cancel_signal=None):
+        if cancel_signal is None or rank < 0:
+            return orig(self, rank, world_size, master_metadata)
+        self.rank = rank
+        self.world_size = world_size
+        if self.pyhccl is None:
+            self.pyhccl = HcclProcess(
+                self.bucket_size, self.device, master_metadata, rank, world_size,
+                partial(cancellation_ready, cancel_signal[0]),
+            )
+            self.topic = f"bucket_metadata_{self._reset_count}"
+            if rank > 0:
+                self._connect_zmq_client(master_metadata)
+        elif self.pyhccl.rank != rank or self.pyhccl.world_size != world_size:
+            raise RuntimeError("HCCL membership changed before the previous group was reset")
+        self.pyhccl.command("barrier")
+
+    @wrap(HCCLCheckpointEngine, "send_weights")
+    async def send_hccl_weights(orig, self, weights, *args, **kwargs):
+        if not isinstance(self.pyhccl, HcclProcess):
+            return await orig(self, weights, *args, **kwargs)
+        from verl.workers.rollout.utils import ensure_async_iterator
+
+        # All trainer ranks participate in materializing weights. Drain the
+        # producer on rank zero too if the separate rollout collective aborts.
+        remaining = ensure_async_iterator(weights)
+        try:
+            return await orig(self, remaining, *args, **kwargs)
+        except HcclProcessError:
+            async for _ in remaining:
+                pass
+            raise
 
     @wrap(HCCLCheckpointEngine, "__init__")
     def hccl_engine_init(
@@ -1358,7 +1454,15 @@ if HCCLCheckpointEngine is not None:
             return True
         if self.rebuild_group:
             if getattr(self, "rank", None) is not None and self.rank >= 0 and self.pyhccl is not None:
-                self.pyhccl.destroyComm(self.pyhccl.comm)
+                if isinstance(self.pyhccl, HcclProcess):
+                    try:
+                        self.pyhccl.command("close")
+                    finally:
+                        self.pyhccl.stop()
+                    if self.rank > 0:
+                        self.socket.close(linger=0)
+                else:
+                    self.pyhccl.destroyComm(self.pyhccl.comm)
                 self.pyhccl = None
             self.rank = None
             self.world_size = None
@@ -1376,6 +1480,10 @@ if HCCLCheckpointEngine is not None:
         last_generation = getattr(self, "_reset_count", 0)
         if generation is not None and int(generation) <= last_generation:
             return True
+        if isinstance(self.pyhccl, HcclProcess):
+            self.pyhccl.stop()
+            if self.rank > 0 and getattr(self, "socket", None) is not None:
+                self.socket.close(linger=0)
         self.rank = None
         self.world_size = None
         if generation is not None:
