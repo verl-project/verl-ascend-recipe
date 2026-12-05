@@ -40,27 +40,101 @@ recipe, use the submodule checkout and the model-specific setup below.
 The completed runs above are historical. The paired commits have not been
 revalidated end to end on NPU as part of this recipe.
 
-## Launch
+## Launch end-to-end RL
 
-Run on Linux in a prepared Ascend container with CANN and ATB available. Use the
-model-specific dependency and device layout below.
+Use a prepared Linux Ascend container with CANN, ATB, and the model-specific
+dependencies. Activate the container's Python environment before running these
+commands. Use separate environments where dependency versions differ.
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+python -m pip install --no-deps --no-build-isolation -e "$VERL_TREE" -e "$ASCEND_TREE"
+```
+
+### Qwen3.5-35B-A3B GRPO on 16 NPUs
+
+Use one 16-NPU Ascend A3 node and the Megatron, MindSpeed-Bridge, Ascend GDN
+(`fla_npu`), and vLLM dependencies listed in the [base Qwen launcher](https://github.com/verl-project/verl-ascend-recipe/blob/17e744464dee57f191decbe0613148bad66711ce/examples/grpo_trainer/run_qwen3_5_35b_megatron.sh).
+Use the pinned vLLM Ascend submodule from this recipe. The command below uses
+the base launcher's GEO3K workload and enables the train/rollout arithmetic
+options from the Qwen numerical recipe. It runs generation, rule-based reward
+scoring, GRPO advantage computation, actor optimization, and rollout weight
+updates through `verl.trainer.main_ppo`.
+
+```bash
+cd "$VERL_TREE"
+export HF_MODEL_PATH=/mnt/weight/Qwen3.5-35B-A3B
+GEO3K_DIR="$PWD/data/geo3k"
+mkdir -p "$GEO3K_DIR"
+python examples/data_preprocess/geo3k.py --local_save_dir "$GEO3K_DIR"
+
+export DEVICE=npu NDEVICES_PER_NODE=16 TP=2 PP=2 CP=1 EP=8 ETP=1 GEN_TP=8
+export VERL_USE_UV=0 MTP_ENABLE=False VLLM_BATCH_INVARIANT=1
+export train_path="$GEO3K_DIR/train.parquet" test_path="$GEO3K_DIR/test.parquet"
+bash examples/grpo_trainer/run_qwen3_5_35b_megatron.sh   trainer.logger='[console]'   trainer.experiment_name=qwen35-grpo-aligned   trainer.total_training_steps=20   trainer.val_before_train=False trainer.test_freq=-1 trainer.save_freq=-1   actor_rollout_ref.actor.use_kl_loss=False   actor_rollout_ref.actor.ppo_epochs=1   actor_rollout_ref.rollout.expert_parallel_size=8   actor_rollout_ref.rollout.enforce_eager=True   actor_rollout_ref.rollout.enable_chunked_prefill=False   actor_rollout_ref.rollout.enable_prefix_caching=False   actor_rollout_ref.rollout.calculate_log_probs=True   actor_rollout_ref.rollout.logprobs_mode=raw_logprobs   actor_rollout_ref.rollout.temperature=1   actor_rollout_ref.rollout.top_p=1   actor_rollout_ref.rollout.top_k=-1   '~actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config'   ++actor_rollout_ref.rollout.engine_kwargs.vllm.async_scheduling=False   +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.rl_config.training_tensor_parallel_size=2   +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.rl_config.training_router_math=True   +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.rl_config.training_expert_math=True   +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.rl_config.training_attention_math=True   +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.rl_config.training_logprob_math=True   +actor_rollout_ref.actor.megatron.override_mcore_model_config.preserve_gdn_a_log_fp32=True   +actor_rollout_ref.actor.megatron.override_mcore_model_config.preserve_gdn_norm_export_fp32=True   +actor_rollout_ref.actor.megatron.override_mcore_model_config.npu_batch_invariant_matmul=True   +actor_rollout_ref.actor.megatron.override_mcore_model_config.npu_batch_invariant_reduction=True   algorithm.rollout_correction.bypass_mode=False
+```
+
+Monitor `training/rollout_probs_diff_valid` and
+`training/rollout_logprobs_mismatch_count` during training. A valid batch with
+zero mismatches indicates numerical equality for that batch's recomputed
+response log probabilities. The GEO3K GRPO command is an unverified integration
+configuration. The historical bitwise results below apply to the fixed DAPO
+prompt numerical probe, which also checks the gradient-enabled path.
+
+### DeepSeek V4 Top32 GRPO on 16 NPUs
+
+Use the 43-layer Top32 checkpoint at `/mnt/deepseekv4_top32`, the pinned vLLM
+Ascend tree with compiled custom operators at `/vllm-ascend`, and the vLLM
+checkout at `/vllm`. Mount the training submodule at `/home/w00848261/verl`
+for the historical launcher. Build the prepared environment with the pinned
+FSDPTurbo revision and [supplied nested-wrap patch](https://github.com/verl-project/verl-ascend-recipe/blob/17e744464dee57f191decbe0613148bad66711ce/examples/ascend_extras/deepseek_v4_diff0/VALIDATION.md#required-external-dependency).
+
+Create `/home/w00848261/verl/.deepseek_v4_diff0/env.sh` with these settings,
+using the installed FSDPTurbo source path for `FSDPTURBO_ROOT`:
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+export DIFF0_ROOT=/home/w00848261/verl/.deepseek_v4_diff0
+export FSDPTURBO_ROOT=/path/to/FSDPTurbo
+export PYTHONPATH="/home/w00848261/verl:/vllm:/vllm-ascend:${PYTHONPATH:-}"
+```
+
+Then prepare GSM8K parquet files and start the native GRPO trainer. It uses
+two TP1/PP8 vLLM replicas, GSM8K rewards with natural EOS, a 4096-token
+response cap, 16-rank FSDPTurbo actor training, and post-update weight sync.
+
+```bash
+cd /home/w00848261/verl
+source .deepseek_v4_diff0/env.sh
+example=examples/ascend_extras/deepseek_v4_diff0
+mkdir -p "$DIFF0_ROOT/data"
+python examples/data_preprocess/gsm8k.py --local_save_dir "$DIFF0_ROOT/data"
+export VERL_GRPO_DIFF0_DIR="$DIFF0_ROOT/runs/grpo-001/audit"
+bash "$example/run_grpo_4k_20steps.sh" trainer.resume_mode=disable
+python "$example/verify_grpo_receipts.py" "$VERL_GRPO_DIFF0_DIR"
+```
+
+Use a new audit directory for each run. The verifier requires all 20 real
+optimizer updates, nonzero GRPO advantages, and a final policy check. It writes
+`acceptance.json` alongside the audit directory. The published record covers
+two updates.
+
+## Reproduce the numerical acceptance runs
 
 ### Xing4.0-29B-A4B
 
 Use Python 3.12, torch 2.10.0, torch-npu 2.10.0.post7, and the dependency
 checkouts pinned in the [Xing4 setup](https://github.com/verl-project/verl-ascend-recipe/blob/17e744464dee57f191decbe0613148bad66711ce/examples/zero_mismatch/xing4/README.md).
-Reserve 16 NPU ranks. From the recipe shell above:
+The published runner uses fixed PPO advantages to verify real optimizer updates,
+resident IPC weight sync, and bitwise agreement on 16 NPU ranks. The published
+Xing4 recipe has no reward-driven end-to-end GRPO launcher.
 
 ```bash
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-source /usr/local/Ascend/nnal/atb/set_env.sh
 cd "$VERL_TREE"
-uv venv --python 3.12 --system-site-packages .venv-xing
-source .venv-xing/bin/activate
-uv pip install --no-deps -e "$VERL_TREE" -e "$ASCEND_TREE"
-uv pip install --no-deps 'git+https://github.com/XingChen-AGI/xing4-vllm-plugin.git@b087d14fb517a1000cd9458e7784fb6b910cedda'
-uv pip install --no-deps -e examples/zero_mismatch/xing4/plugin
-
+python -m pip install --no-deps 'git+https://github.com/XingChen-AGI/xing4-vllm-plugin.git@b087d14fb517a1000cd9458e7784fb6b910cedda'
+python -m pip install --no-deps -e examples/zero_mismatch/xing4/plugin
 export XING_MODEL_PATH=/path/to/Xing4.0-29B-A4B
 export XING_WORK_DIR=/path/to/short-work-dir
 bash examples/zero_mismatch/xing4/run_acceptance.sh smoke-001 1
@@ -69,19 +143,18 @@ bash examples/zero_mismatch/xing4/run_acceptance.sh full-001 30
 
 Include the `xing4_zero_mismatch` entry point if `VLLM_PLUGINS` is set.
 Choose unused run names. The launcher writes raw tensors, weight-sync receipts,
-and audit results under `$XING_WORK_DIR/runs/<run-name>`. The saved evidence can
-be checked on CPU with PyTorch and NumPy:
+and audit results under `$XING_WORK_DIR/runs/<run-name>`. Check the saved
+evidence on CPU with PyTorch and NumPy:
 
 ```bash
 python examples/zero_mismatch/xing4/verify_saved_evidence.py
 ```
 
-### Qwen3.5-35B-A3B
+### Qwen3.5-35B-A3B fixed-prompt acceptance
 
-The historical launcher lives in a separate pinned checkout. Reproduce in a
-prepared 16-NPU environment with the validated source stack in the
-[full-model configuration](https://github.com/wucong25/verl/blob/6b4e86ccc4d30996620bd694daa7c2cbbd7135bb/.zero_diff/review/full-v1.md).
-The launcher hard-codes `/home/w00848261/verl`, the checkpoint directory
+Use a separate checkout and a prepared 16-NPU environment with the source
+stack in the [full-model configuration](https://github.com/wucong25/verl/blob/6b4e86ccc4d30996620bd694daa7c2cbbd7135bb/.zero_diff/review/full-v1.md).
+The scripts expect `/home/w00848261/verl`, the checkpoint directory
 `/mnt/weight/Qwen3.5-35B-A3B`, and the input file
 `/mnt/share/datasets/dapo-math-17k/dapo-math-17k.parquet`. Match these paths
 inside a dedicated container or update the historical scripts together. Prepare
@@ -96,48 +169,23 @@ python .zero_diff/make_case_manifest_full.py
 bash .zero_diff/run_full_v1_002.sh
 ```
 
-Check `.zero_diff/runs/full-online-002/result.json` for `passed: true`. The
-integrated submodules expose the matching [opt-in engine settings](https://github.com/verl-project/verl-ascend-recipe/blob/17e744464dee57f191decbe0613148bad66711ce/examples/zero_mismatch/README.md).
-These include FP32 GDN and batch-invariant GEMM and reduction on the training
-side, and eager rollout with `rl_config.enabled`, training TP2, and the four
-`training_*_math` options on the rollout side. The historical recipe uses
-16 response tokens, no prefix cache, no chunked prefill, and no MTP.
+Check `.zero_diff/runs/full-online-002/result.json` for `passed: true`.
 
-### DeepSeek-V4-Flash-BF16
+### DeepSeek V4 four-layer NLL proxy
 
-Use the [prepared environment and data layout](https://github.com/verl-project/verl-ascend-recipe/blob/17e744464dee57f191decbe0613148bad66711ce/examples/ascend_extras/deepseek_v4_diff0/README.md).
-The experiment expects vLLM under `/vllm`, the vLLM Ascend submodule built with
-its custom operators under `/vllm-ascend`, and an environment file
-`$DIFF0_ROOT/env.sh` that activates the prepared Python environment and exports
-`DIFF0_ROOT` and `FSDPTURBO_ROOT`. Use the required FSDPTurbo revision and
-[apply the supplied patch](https://github.com/verl-project/verl-ascend-recipe/blob/17e744464dee57f191decbe0613148bad66711ce/examples/ascend_extras/deepseek_v4_diff0/VALIDATION.md)
-before installing that dependency. Preparation reads the original BF16 weight
-shards and GSM8K files from the documented `/mnt` paths.
+Use the same DeepSeek environment described above. Proxy preparation reads
+the original BF16 weight shards at `/mnt/weight/DeepSeek-V4-Flash-BF16` and
+the local GSM8K JSONL files from the
+[documented paths](https://github.com/verl-project/verl-ascend-recipe/blob/17e744464dee57f191decbe0613148bad66711ce/examples/ascend_extras/deepseek_v4_diff0/README.md#reproduction-on-the-configured-machine).
 
 ```bash
-cd "$VERL_TREE"
-export DIFF0_ROOT="$PWD/.deepseek_v4_diff0"
-source "$DIFF0_ROOT/env.sh"
+cd /home/w00848261/verl
+source .deepseek_v4_diff0/env.sh
 example=examples/ascend_extras/deepseek_v4_diff0
 python "$example/prepare.py"
 export TRAIN_DEVICES=0,1,2,3,4,5,6,7 ROLLOUT_DEVICE=9 DIFF0_RUN=proxy-001
 bash "$example/run.sh"
 python "$example/verify.py" "$DIFF0_ROOT/runs/$DIFF0_RUN"
-```
-
-For the experimental native GRPO run, use 16 NPUs and the Top32 checkpoint at
-`/mnt/deepseekv4_top32`. The published launcher expects the training checkout
-at `/home/w00848261/verl`, including the prepared GSM8K parquet files under
-`.deepseek_v4_diff0/data`. Use a fresh audit directory. The receipt verifier
-requires the complete 20-update run and the final policy check.
-
-```bash
-cd /home/w00848261/verl
-example=examples/ascend_extras/deepseek_v4_diff0
-export VERL_GRPO_DIFF0_DIR="$PWD/.deepseek_v4_diff0/runs/grpo-001/audit"
-bash "$example/run_grpo_4k_20steps.sh"
-source .deepseek_v4_diff0/env.sh
-python "$example/verify_grpo_receipts.py" "$VERL_GRPO_DIFF0_DIR"
 ```
 
 ## Changes and measured performance
