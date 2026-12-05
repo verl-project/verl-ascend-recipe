@@ -22,7 +22,7 @@ commits recorded in the parent tree.
 | Component | Source branch | Pinned commit |
 | --- | --- | --- |
 | vLLM Ascend rollout | `rl_zero_mismatch_vllm_ascend` | [`4836f5c7`](https://github.com/verl-project/verl-ascend-recipe/tree/4836f5c70e3c7120bfe794df47b89a86c2084321) |
-| verl training | `rl-zero-mismatch-verl` | [`ca0e453d`](https://github.com/verl-project/verl-ascend-recipe/tree/ca0e453da8d4ae7aeddeb11a4451fa15eab01ec1) |
+| verl training | `rl-zero-mismatch-verl` | [`e3c2e417`](https://github.com/verl-project/verl-ascend-recipe/tree/e3c2e417bcb119c8c078d4ff4338225c5b5cbba6) |
 
 ## Required verl version
 
@@ -33,18 +33,18 @@ recipe, use the submodule checkout and the model-specific setup below.
 
 | Model | Verified configuration and scope |
 | --- | --- |
-| Xing4.0-29B-A4B | Historical acceptance on the full 40-layer BF16 model. Megatron TP2/PP2/EP8/ETP1/CP1 on 16 NPU ranks and eager rollout TP8/EP8 on eight reused ranks. 30 real optimizer updates, 31 weight versions, and zero bit mismatches across 155 comparisons and 15,872 FP32 elements. [Raw tensors and audit](https://github.com/verl-project/verl-ascend-recipe/blob/ca0e453da8d4ae7aeddeb11a4451fa15eab01ec1/examples/zero_mismatch/xing4/evidence/README.md) |
-| Qwen3.5-35B-A3B | Historical acceptance on the full 40-layer BF16 model with the same training and rollout parallel sizes. Two native optimizer updates and three weight versions, with zero bit mismatches across decode/prefill, batching, native recompute, and gradient-enabled forward. The probe used fixed nonzero PPO advantages and DAPO prompt prefixes. [Independent audit](https://github.com/wucong25/verl/blob/6b4e86ccc4d30996620bd694daa7c2cbbd7135bb/.zero_diff/delivery/verification-summary.json) |
-| DeepSeek-V4-Flash-BF16 | Experimental. The four-layer proxy passed two controlled AdamW/NLL updates and checked 192 response tokens per path across three weight versions on all eight training ranks. For the 43-layer Top32 derivative, the published GRPO record covers two of the planned 20 updates with bitwise agreement on the reported paths. Final GRPO acceptance remains pending. [Experiment](https://github.com/verl-project/verl-ascend-recipe/blob/ca0e453da8d4ae7aeddeb11a4451fa15eab01ec1/examples/ascend_extras/deepseek_v4_diff0/README.md) and [publication status](https://github.com/verl-project/verl-ascend-recipe/blob/ca0e453da8d4ae7aeddeb11a4451fa15eab01ec1/examples/ascend_extras/deepseek_v4_diff0/VALIDATION.md) |
+| Xing4.0-29B-A4B | Historical acceptance on the full 40-layer BF16 model. Megatron TP2/PP2/EP8/ETP1/CP1 on 16 NPU ranks and eager rollout TP8/EP8 on eight reused ranks. 30 real optimizer updates, 31 weight versions, and zero bit mismatches across 155 comparisons and 15,872 FP32 elements. [Raw tensors and audit](https://github.com/verl-project/verl-ascend-recipe/blob/e3c2e417bcb119c8c078d4ff4338225c5b5cbba6/examples/zero_mismatch/xing4/evidence/README.md) |
+| Qwen3.5-35B-A3B | Historical acceptance on the full 40-layer BF16 model with the same training and rollout parallel sizes. Two native optimizer updates and three weight versions, with zero bit mismatches across decode/prefill, batching, native recompute, and gradient-enabled forward. The probe used fixed nonzero PPO advantages and DAPO prompt prefixes. [Historical acceptance summary](https://github.com/verl-project/verl-ascend-recipe/blob/e3c2e417bcb119c8c078d4ff4338225c5b5cbba6/examples/zero_mismatch/README.md#qwen35-historical-numerical-acceptance) |
+| DeepSeek-V4-Flash-BF16 | Experimental. The four-layer proxy passed two controlled AdamW/NLL updates and checked 192 response tokens per path across three weight versions on all eight training ranks. For the 43-layer Top32 derivative, the published GRPO record covers two of the planned 20 updates with bitwise agreement on the reported paths. Final GRPO acceptance remains pending. [Experiment](https://github.com/verl-project/verl-ascend-recipe/blob/e3c2e417bcb119c8c078d4ff4338225c5b5cbba6/examples/ascend_extras/deepseek_v4_diff0/README.md) and [publication status](https://github.com/verl-project/verl-ascend-recipe/blob/e3c2e417bcb119c8c078d4ff4338225c5b5cbba6/examples/ascend_extras/deepseek_v4_diff0/VALIDATION.md) |
 
 The completed runs above are historical. The paired commits have not been
 revalidated end to end on NPU as part of this recipe.
 
-## Launch end-to-end RL
+## Prepare the Ascend environment
 
-Use a prepared Linux Ascend container with CANN, ATB, and the model-specific
-dependencies. Activate the container's Python environment before running these
-commands. Use separate environments where dependency versions differ.
+Follow the [official verl Ascend quick start](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/get_start/quick_start.rst) for all models on this page. Its environment preparation section points to the [Ascend installation guide](https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/install_guidance.html) for the base container and runtime setup. Use the Megatron + vLLM Ascend path for Qwen3.5 and Xing4, and the FSDP + vLLM Ascend path as the base for DeepSeek V4. Apply the dependency revisions and model-specific additions listed below, including FSDPTurbo for DeepSeek V4.
+
+Use the upstream quick-start example to check that the base environment can run a GRPO step. In the same Python environment, load CANN and ATB and install the two pinned recipe submodules. Adjust the CANN and ATB paths if the installation guide used custom locations.
 
 ```bash
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
@@ -52,10 +52,12 @@ source /usr/local/Ascend/nnal/atb/set_env.sh
 python -m pip install --no-deps --no-build-isolation -e "$VERL_TREE" -e "$ASCEND_TREE"
 ```
 
+## Launch end-to-end RL
+
 ### Qwen3.5-35B-A3B GRPO on 16 NPUs
 
 Use one 16-NPU Ascend A3 node and the Megatron, MindSpeed-Bridge, Ascend GDN
-(`fla_npu`), and vLLM dependencies listed in the [base Qwen launcher](https://github.com/verl-project/verl-ascend-recipe/blob/ca0e453da8d4ae7aeddeb11a4451fa15eab01ec1/examples/grpo_trainer/run_qwen3_5_35b_megatron.sh).
+(`fla_npu`), and vLLM dependencies listed in the [base Qwen launcher](https://github.com/verl-project/verl-ascend-recipe/blob/e3c2e417bcb119c8c078d4ff4338225c5b5cbba6/examples/grpo_trainer/run_qwen3_5_35b_megatron.sh).
 Use the pinned vLLM Ascend submodule from this recipe. The command below uses
 the base launcher's GEO3K workload and enables the train/rollout arithmetic
 options from the Qwen numerical recipe. It runs generation, rule-based reward
@@ -86,7 +88,7 @@ prompt numerical probe, which also checks the gradient-enabled path.
 
 Use the 43-layer Top32 checkpoint and source trees for vLLM and vLLM Ascend
 with its compiled custom operators. Install the pinned FSDPTurbo revision
-with the [supplied nested-wrap patch](https://github.com/verl-project/verl-ascend-recipe/blob/ca0e453da8d4ae7aeddeb11a4451fa15eab01ec1/examples/ascend_extras/deepseek_v4_diff0/VALIDATION.md#required-external-dependency).
+with the [supplied nested-wrap patch](https://github.com/verl-project/verl-ascend-recipe/blob/e3c2e417bcb119c8c078d4ff4338225c5b5cbba6/examples/ascend_extras/deepseek_v4_diff0/VALIDATION.md#required-external-dependency).
 
 Set the paths for your machine in the launch shell:
 
@@ -134,7 +136,7 @@ two updates.
 ### Xing4.0-29B-A4B
 
 Use Python 3.12, torch 2.10.0, torch-npu 2.10.0.post7, and the dependency
-checkouts pinned in the [Xing4 setup](https://github.com/verl-project/verl-ascend-recipe/blob/ca0e453da8d4ae7aeddeb11a4451fa15eab01ec1/examples/zero_mismatch/xing4/README.md).
+checkouts pinned in the [Xing4 setup](https://github.com/verl-project/verl-ascend-recipe/blob/e3c2e417bcb119c8c078d4ff4338225c5b5cbba6/examples/zero_mismatch/xing4/README.md).
 The published runner uses fixed PPO advantages to verify real optimizer updates,
 resident IPC weight sync, and bitwise agreement on 16 NPU ranks. The published
 Xing4 recipe has no reward-driven end-to-end GRPO launcher.
@@ -181,8 +183,8 @@ python "$example/verify.py" "$DIFF0_ROOT/runs/$DIFF0_RUN"
 | --- | --- | --- |
 | Xing4 | Megatron bridge and FP32 export, batch-invariant GEMM and vocab reductions, resident IPC weight synchronization | Historical optimized native inference, training update, and combined timings below. Individual changes have no isolated baseline. |
 | Xing4 | Rollout mHC/Sinkhorn, attention, RoPE, row reduction, router and expert arithmetic. The Sinkhorn kernel fuses 20 iterations while preserving the original summation order. | The fused-Sinkhorn version cut batch-4 rollout time by 23.96% at 16 output tokens and 22.79% at 64 versus the previous aligned implementation. Residual overhead versus ordinary rollout was 19.67% and 14.38%, respectively. [Implementation](https://github.com/verl-project/verl-ascend-recipe/blob/4836f5c70e3c7120bfe794df47b89a86c2084321/docs/source/developer_guide/xing4_zero_mismatch.md) |
-| Qwen3.5 | FP32 GDN `A_log` and norm export, Ascend GDN with a 64-row zero guard for triangular solve, and short cached FA queries left-padded to 16. Aligned reductions, normalization, MoE routing/expert arithmetic, and FP32 log probabilities. | `full-online-002` measured 11.72–13.82 s for rollout diagnostics, 11.37–18.37 s for native training-side diagnostics across all versions, and 11.84–12.02 s for the two IPC updates. No matched BI-off baseline or per-change timing is published. [Change notes](https://github.com/wucong25/verl/blob/6b4e86ccc4d30996620bd694daa7c2cbbd7135bb/.zero_diff/review/full-v1.md) and [timing receipts](https://github.com/wucong25/verl/blob/6b4e86ccc4d30996620bd694daa7c2cbbd7135bb/.zero_diff/delivery/verification-summary.json) |
-| DeepSeek V4 | Matched mHC reduction order, attention/Compressor/RoPE, grouped projections, and MoE rounding. Deterministic KV page order and token-ordered C4/C128 compression. Mixed BF16/FP32 FSDPTurbo units, layer-specific expert counts, and HCCL weight restoration with FP32 router refresh. | The experiment reports overhead qualitatively. No matched numeric baseline or per-change latency is published. [Training and rollout changes](https://github.com/verl-project/verl-ascend-recipe/blob/ca0e453da8d4ae7aeddeb11a4451fa15eab01ec1/examples/ascend_extras/deepseek_v4_diff0/README.md) |
+| Qwen3.5 | FP32 GDN `A_log` and norm export, Ascend GDN with a 64-row zero guard for triangular solve, and short cached FA queries left-padded to 16. Aligned reductions, normalization, MoE routing/expert arithmetic, and FP32 log probabilities. | `full-online-002` measured 11.72–13.82 s for rollout diagnostics, 11.37–18.37 s for native training-side diagnostics across all versions, and 11.84–12.02 s for the two IPC updates. No matched BI-off baseline or per-change timing is published. [Configuration and historical timings](https://github.com/verl-project/verl-ascend-recipe/blob/e3c2e417bcb119c8c078d4ff4338225c5b5cbba6/examples/zero_mismatch/README.md) |
+| DeepSeek V4 | Matched mHC reduction order, attention/Compressor/RoPE, grouped projections, and MoE rounding. Deterministic KV page order and token-ordered C4/C128 compression. Mixed BF16/FP32 FSDPTurbo units, layer-specific expert counts, and HCCL weight restoration with FP32 router refresh. | The experiment reports overhead qualitatively. No matched numeric baseline or per-change latency is published. [Training and rollout changes](https://github.com/verl-project/verl-ascend-recipe/blob/e3c2e417bcb119c8c078d4ff4338225c5b5cbba6/examples/ascend_extras/deepseek_v4_diff0/README.md) |
 
 ### Xing4 historical timings
 
@@ -201,4 +203,4 @@ training and total timing differences do not isolate an effect of the kernel.
 
 The rollout benchmark used warmup and three measured repetitions, and the
 16-token record includes a 13.36 s outlier. The source also reports the original
-strict implementation. [Raw CSV](https://github.com/verl-project/verl-ascend-recipe/blob/ca0e453da8d4ae7aeddeb11a4451fa15eab01ec1/examples/zero_mismatch/xing4/evidence/full-opt20-30steps-001/performance.csv) · [Benchmark report](https://github.com/verl-project/verl-ascend-recipe/blob/ca0e453da8d4ae7aeddeb11a4451fa15eab01ec1/examples/zero_mismatch/xing4/evidence/full-opt20-30steps-001/performance-report.json)
+strict implementation. [Raw CSV](https://github.com/verl-project/verl-ascend-recipe/blob/e3c2e417bcb119c8c078d4ff4338225c5b5cbba6/examples/zero_mismatch/xing4/evidence/full-opt20-30steps-001/performance.csv) · [Benchmark report](https://github.com/verl-project/verl-ascend-recipe/blob/e3c2e417bcb119c8c078d4ff4338225c5b5cbba6/examples/zero_mismatch/xing4/evidence/full-opt20-30steps-001/performance-report.json)
