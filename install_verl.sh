@@ -273,7 +273,8 @@ install_via_git() {
 
     [[ -n "$R_COMMIT" ]] || die "MODE=$R_MODE has no commit to check out; use --method pip instead"
 
-    if [[ -d "$dest/.git" ]]; then
+    # Linked Git worktrees store .git as a file.
+    if [[ -e "$dest/.git" ]]; then
         run_cmd "cd '$dest' && git fetch --tags --depth=1 origin '$R_COMMIT' || git fetch --tags origin"
         run_cmd "cd '$dest' && git checkout '$R_COMMIT'"
     else
