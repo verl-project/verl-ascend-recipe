@@ -1,26 +1,28 @@
 #!/bin/bash
 set -eo pipefail
-cd /home/w00848261/verl
-source .deepseek_v4_diff0/env.sh
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
+cd "$repo_root"
+export DIFF0_ROOT=${DIFF0_ROOT:-"$repo_root/.deepseek_v4_diff0"}
+source "$DIFF0_ROOT/env.sh"
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
 export VLLM_BATCH_INVARIANT=1 OMP_NUM_THREADS=8 VLLM_LOGGING_LEVEL=INFO
 export VLLM_PP_LAYER_PARTITION=1,1,1,8,8,8,8,8
 export VERL_GRPO_DIFF0_DIR="${VERL_GRPO_DIFF0_DIR:-$DIFF0_ROOT/runs/native-grpo-4k-011/audit}"
-export ASCEND_CUSTOM_OPP_PATH=/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer:${ASCEND_CUSTOM_OPP_PATH:-}
+export ASCEND_CUSTOM_OPP_PATH="${VLLM_ASCEND_ROOT:-/vllm-ascend}/vllm_ascend/_cann_ops_custom/vendors/custom_transformer${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
 exec python -m verl.trainer.main_ppo \
   algorithm.adv_estimator=grpo \
   algorithm.use_kl_in_reward=False \
   algorithm.filter_groups.enable=True \
   algorithm.filter_groups.max_inflight_gen_batches=1 \
-  data.train_files=/home/w00848261/verl/.deepseek_v4_diff0/data/train.parquet \
-  data.val_files=/home/w00848261/verl/.deepseek_v4_diff0/data/test.parquet \
+  "data.train_files=$DIFF0_ROOT/data/train.parquet" \
+  "data.val_files=$DIFF0_ROOT/data/test.parquet" \
   data.train_batch_size=4 \
   data.max_prompt_length=1024 \
   data.max_response_length=4096 \
   data.filter_overlong_prompts=False \
   data.truncation=error \
   data.shuffle=True \
-  actor_rollout_ref.model.path=/mnt/deepseekv4_top32 \
+  "actor_rollout_ref.model.path=${GRPO_MODEL_PATH:-/mnt/deepseekv4_top32}" \
   actor_rollout_ref.model.trust_remote_code=True \
   actor_rollout_ref.model.use_remove_padding=True \
   actor_rollout_ref.model.enable_gradient_checkpointing=False \
@@ -89,9 +91,9 @@ exec python -m verl.trainer.main_ppo \
   trainer.val_before_train=False \
   trainer.save_freq=-1 \
   trainer.test_freq=-1 \
-  trainer.default_local_dir=/home/w00848261/verl/.deepseek_v4_diff0/grpo-checkpoints \
+  "trainer.default_local_dir=$DIFF0_ROOT/grpo-checkpoints" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_GRPO_DIFF0_DIR=$VERL_GRPO_DIFF0_DIR" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH=$PYTHONPATH" \
   "++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_PP_LAYER_PARTITION='1,1,1,8,8,8,8,8'" \
-  ++ray_kwargs.ray_init._temp_dir=/home/w00848261/verl/.ray \
+  "++ray_kwargs.ray_init._temp_dir=${DIFF0_RAY_TEMP_DIR:-$repo_root/.ray}" \
   "$@"

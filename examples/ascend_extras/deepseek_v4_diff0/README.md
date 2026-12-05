@@ -4,23 +4,24 @@ This opt-in experiment runs the native verl `FSDPTurboEngineWithLMHead` and a se
 
 ## Reproduction on the configured machine
 
-Run inside container `2b8f03b81e77`:
+Run inside a prepared Ascend container. Set `VERL_TREE` to the training checkout and create `$DIFF0_ROOT/env.sh` with the Python environment and dependency paths.
 
 ```bash
-cd /home/w00848261/verl
+cd "$VERL_TREE"
+export DIFF0_ROOT=${DIFF0_ROOT:-"$PWD/.deepseek_v4_diff0"}
 bash examples/ascend_extras/deepseek_v4_diff0/run.sh
 ```
 
-The launcher sources both CANN/ATB environment scripts and the prepared uv environment at `.deepseek_v4_diff0/env.sh`. It uses training devices `0,1,2,3,4,5,6,7` and rollout device `9`; `TRAIN_DEVICES` and `ROLLOUT_DEVICE` can select other idle devices with the same topology. `DIFF0_RUN` chooses a new result directory. Existing run directories are rejected so prior evidence is preserved.
+The launcher sources both CANN/ATB environment scripts and the prepared Python environment at `$DIFF0_ROOT/env.sh`. It uses training devices `0,1,2,3,4,5,6,7` and rollout device `9`; `TRAIN_DEVICES` and `ROLLOUT_DEVICE` can select other idle devices with the same topology. `DIFF0_RUN` chooses a new result directory. Existing run directories are rejected so prior evidence is preserved.
 
 Preparation, if needed, is separate:
 
 ```bash
-source .deepseek_v4_diff0/env.sh
+source "$DIFF0_ROOT/env.sh"
 python examples/ascend_extras/deepseek_v4_diff0/prepare.py
 ```
 
-Preparation writes a four-layer config and filtered index under `.deepseek_v4_diff0/proxy4`, linking the original read-only shards at `/mnt/weight/DeepSeek-V4-Flash-BF16`. It preserves hidden size, attention heads, and all 256 experts. Compression ratios are `[0,0,4,128]`; MTP is disabled. GSM8K comes from `/mnt/share/datasets/gsm8k`; preparation uses `test_old.jsonl` because this machine's `test.jsonl` is a fixture rather than the full test split.
+Preparation writes a four-layer config and filtered index under `$DIFF0_ROOT/proxy4`, linking the original read-only shards at `$DIFF0_PROXY_MODEL_PATH`. It preserves hidden size, attention heads, and all 256 experts. Compression ratios are `[0,0,4,128]`; MTP is disabled. GSM8K comes from `$GSM8K_JSONL_DIR`; preparation uses `test_old.jsonl` because this machine's `test.jsonl` is a fixture rather than the full test split.
 
 ## Acceptance
 
@@ -128,7 +129,7 @@ do not establish optimizer correctness or twenty-step acceptance.
 
 ## User-selected top32 checkpoint (2026-12-03)
 
-The active GRPO target is now `/mnt/deepseekv4_top32`, preserving all 43 layers.
+Set `GRPO_MODEL_PATH` to the Top32 checkpoint. It preserves all 43 layers.
 Its first three layers retain 256 experts, while later layers have 32. The
 checkpoint is read-only. `expert_config.layer_expert_config` creates independent
 per-layer training configurations; the Ascend loader uses matching per-layer

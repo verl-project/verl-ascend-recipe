@@ -60,7 +60,12 @@ def main():
         except importlib.metadata.PackageNotFoundError:
             manifest["packages"][name] = "unknown"
     manifest["repositories"] = {}
-    for checkout in (repo, Path("/vllm"), Path("/vllm-ascend"), Path(os.environ["FSDPTURBO_ROOT"])):
+    for checkout in (
+        repo,
+        Path(os.environ.get("VLLM_ROOT", "/vllm")),
+        Path(os.environ.get("VLLM_ASCEND_ROOT", "/vllm-ascend")),
+        Path(os.environ["FSDPTURBO_ROOT"]),
+    ):
         head = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
         diff = subprocess.check_output(["git", "-C", str(checkout), "diff", "--binary"])
         manifest["repositories"][str(checkout)] = {

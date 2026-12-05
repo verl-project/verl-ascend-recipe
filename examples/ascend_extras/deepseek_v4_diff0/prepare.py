@@ -8,10 +8,11 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-root = Path(os.environ.get("DIFF0_ROOT", "/home/w00848261/verl/.deepseek_v4_diff0"))
-source = Path("/mnt/weight/DeepSeek-V4-Flash-BF16")
+root = Path(os.environ.get("DIFF0_ROOT", Path(__file__).resolve().parents[3] / ".deepseek_v4_diff0"))
+source = Path(os.environ.get("DIFF0_PROXY_MODEL_PATH", "/mnt/weight/DeepSeek-V4-Flash-BF16"))
+dataset_root = Path(os.environ.get("GSM8K_JSONL_DIR", "/mnt/share/datasets/gsm8k"))
 proxy = root / "proxy4"
-proxy.mkdir(exist_ok=True)
+proxy.mkdir(parents=True, exist_ok=True)
 config = json.loads((source / "config.json").read_text())
 config["num_hidden_layers"] = 4
 config["num_nextn_predict_layers"] = 0
@@ -55,7 +56,7 @@ for path in source.iterdir():
 (root / "data").mkdir(exist_ok=True)
 report = {"proxy_keys": len(index["weight_map"]), "shards": len(set(index["weight_map"].values())), "splits": {}}
 for split in ("train", "test"):
-    path = Path("/mnt/share/datasets/gsm8k") / ("test_old.jsonl" if split == "test" else "train.jsonl")
+    path = dataset_root / ("test_old.jsonl" if split == "test" else "train.jsonl")
     rows = []
     for i, line in enumerate(path.read_text().splitlines()):
         item = json.loads(line)

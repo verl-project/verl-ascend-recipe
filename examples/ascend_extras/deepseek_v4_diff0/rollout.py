@@ -35,7 +35,8 @@ def main():
     meta = wait_json(run / "sync-metadata.json")
     print(engine.collective_rpc("setup_online_sync", args=(meta,)), flush=True)
     tok = engine.get_tokenizer()
-    items = [json.loads(line) for line in Path("/mnt/share/datasets/gsm8k/train.jsonl").read_text().splitlines()]
+    dataset_root = Path(os.environ.get("GSM8K_JSONL_DIR", "/mnt/share/datasets/gsm8k"))
+    items = [json.loads(line) for line in (dataset_root / "train.jsonl").read_text().splitlines()]
     lengths = config["lengths"]
     prompts = []
     for i, length in enumerate(lengths):
