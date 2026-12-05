@@ -289,11 +289,18 @@ main() {
     local recipe="" file="" method="pip" option="" dest="verl" show=0
     while (($#)); do
         case "$1" in
-            --recipe) recipe="${2:?}"; shift 2 ;;
-            --file)   file="${2:?}";   shift 2 ;;
-            --method) method="${2:?}"; shift 2 ;;
-            --option) option="${2:?}"; shift 2 ;;
-            --dest)   dest="${2:?}";   shift 2 ;;
+            --recipe|--file|--method|--option|--dest)
+                if [[ -z "${2:-}" || "$2" == --* || "$2" == -h || "$2" == -y ]]; then
+                    die "$1 requires a value (try --help)"
+                fi
+                ;;
+        esac
+        case "$1" in
+            --recipe) recipe="$2"; shift 2 ;;
+            --file)   file="$2";   shift 2 ;;
+            --method) method="$2"; shift 2 ;;
+            --option) option="$2"; shift 2 ;;
+            --dest)   dest="$2";   shift 2 ;;
             --show)   show=1; shift ;;
             --yes|-y) ASSUME_YES=1; shift ;;
             --list)   list_recipes; exit 0 ;;
