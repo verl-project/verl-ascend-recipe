@@ -4,7 +4,11 @@ This opt-in experiment runs the native verl `FSDPTurboEngineWithLMHead` and a se
 
 ## Reproduction on the configured machine
 
-Run inside a prepared Ascend container. Set `VERL_TREE` to the training checkout and create `$DIFF0_ROOT/env.sh` with the Python environment and dependency paths.
+Prepare the base environment using the
+[official verl Ascend quick start](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/get_start/quick_start.rst).
+Install the additional dependencies in [VALIDATION.md](VALIDATION.md#required-external-dependency).
+Set `VERL_TREE` to the training checkout and create `$DIFF0_ROOT/env.sh` with the
+Python environment and dependency paths.
 
 ```bash
 cd "$VERL_TREE"

@@ -40,15 +40,17 @@ different dependency image. The patch checks `CONFIG_MAPPING` before registratio
 apply it only when the pinned dependency otherwise fails on duplicate `qwen3_asr`
 registration. It is supplied separately and is not automatically applied.
 
-Install both recipe branches into the same environment, then install the original
-Xing model plugin and this opt-in entry point. Use `uv` for environment management:
+Prepare the base environment using the
+[official verl Ascend quick start](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/get_start/quick_start.rst).
+Activate that Python environment and install the paired recipe checkouts and
+Xing model plugins. Set `VERL_TREE` and `ASCEND_TREE` to the recipe submodules,
+then run from the verl checkout.
 
 ```bash
-uv venv --python 3.12 --system-site-packages .venv-xing
-source .venv-xing/bin/activate
-uv pip install --no-deps -e /path/to/verl-tree -e /path/to/vllm-ascend-tree
-uv pip install --no-deps 'git+https://github.com/XingChen-AGI/xing4-vllm-plugin.git@b087d14fb517a1000cd9458e7784fb6b910cedda'
-uv pip install --no-deps -e examples/zero_mismatch/xing4/plugin
+cd "$VERL_TREE"
+python -m pip install --no-deps --no-build-isolation -e "$VERL_TREE" -e "$ASCEND_TREE"
+python -m pip install --no-deps 'git+https://github.com/XingChen-AGI/xing4-vllm-plugin.git@b087d14fb517a1000cd9458e7784fb6b910cedda'
+python -m pip install --no-deps -e examples/zero_mismatch/xing4/plugin
 ```
 
 Source the CANN and ATB environment scripts appropriate for the machine before

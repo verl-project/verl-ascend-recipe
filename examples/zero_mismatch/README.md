@@ -28,10 +28,32 @@ override_transformer_config:
 The matching eager vLLM configuration uses `rl_config.enabled: true`,
 `training_tensor_parallel_size: 2`, and all four `training_router_math`,
 `training_expert_math`, `training_attention_math`, and `training_logprob_math`
-switches enabled. The historical complete runner is preserved in the source
-repository at `wucong25/verl@6b4e86ccc4d30996620bd694daa7c2cbbd7135bb`
-under `.zero_diff/full_online_002.py`. Intermediate trace/probe scripts and model
-weights are not runtime dependencies of this integration.
+switches enabled. Prepare the Ascend base environment using the
+[official verl Ascend quick start](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/get_start/quick_start.rst).
+
+### Qwen3.5 historical numerical acceptance
+
+The `full-online-002` run used the full 40-layer BF16 Qwen3.5-35B-A3B model,
+Megatron TP2/PP2/EP8/ETP1/CP1 on 16 NPU ranks and eager rollout TP8/EP8 on eight
+reused ranks. Four fixed DAPO prompt prefixes of 65, 257, 513, and 1024 tokens
+each produced 16 response tokens. The probe ran two native optimizer updates
+with fixed nonzero PPO advantages and synchronized weights to resident workers
+over device IPC after each update.
+
+The saved audit reported zero mismatches and finite FP32 log probabilities in
+all three weight versions. Each version compared 64 response tokens per
+decode/prefill and batching check, and 128 per training path, covering native
+recomputation and gradient-enabled forward.
+
+| Policy version | Rollout diagnostics (s) | Native diagnostics (s) | Device IPC sync after update (s) |
+| --- | ---: | ---: | ---: |
+| 0 | 13.82 | 18.37 | 12.02 |
+| 1 | 11.75 | 11.37 | 11.84 |
+| 2 | 11.72 | 13.00 | No further update |
+
+Rollout diagnostics include generation and batch and single-request prefill.
+Native diagnostics include recomputation, forward/backward, and the optimizer
+update for versions 0 and 1. This run has no matched BI-off baseline.
 
 These changes were organized with AI assistance. Historical acceptance evidence
 applies to the pinned numerical workload described in the recipe; it does not
