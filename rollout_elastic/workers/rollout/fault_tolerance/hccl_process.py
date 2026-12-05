@@ -10,6 +10,7 @@ import sys
 import traceback
 
 import ray
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,14 @@ class HcclGeneration:
 
     async def cancel(self):
         self.cancelled.set()
+
+
+def create_hccl_generation():
+    # The checkpoint manager must survive a rollout node failure to run recovery.
+    node_id = ray.get_runtime_context().get_node_id()
+    strategy = NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)
+    logger.info("Placing HcclGeneration on checkpoint manager node %s", node_id)
+    return HcclGeneration.options(scheduling_strategy=strategy).remote()
 
 
 def cancellation_ready(signal_ref):

@@ -102,6 +102,16 @@ class CommWorker:
 
 
 class TestHcclRecovery(unittest.TestCase):
+    def test_generation_is_pinned_to_manager_node(self):
+        with patch.object(ray, "get_runtime_context") as context, patch.object(hccl_process, "HcclGeneration") as actor:
+            node_id = ray.NodeID.from_random().hex()
+            context.return_value.get_node_id.return_value = node_id
+            generation = hccl_process.create_hccl_generation()
+            strategy = actor.options.call_args.kwargs["scheduling_strategy"]
+            self.assertEqual(strategy.node_id, node_id)
+            self.assertFalse(strategy.soft)
+            self.assertIs(generation, actor.options.return_value.remote.return_value)
+
     def test_isolated_broadcast_owns_completion_on_actor_thread(self):
         patches = load_patches("checkpoint", {"init_broadcast", "wait_broadcast"}, {"HcclProcess": hccl_process.HcclProcess})
         for isolated in (True, False):
@@ -215,7 +225,7 @@ class TestHcclRecovery(unittest.TestCase):
         try:
             worker = CommWorker.remote()
             original_pid = ray.get(worker.reset.remote(), timeout=60)
-            control = hccl_process.HcclGeneration.remote()
+            control = hccl_process.create_hccl_generation()
             with tempfile.TemporaryDirectory() as tmp:
                 marker = Path(tmp) / "broadcast"
                 transfer = worker.transfer.remote((control.wait.remote(),), str(marker), True)
@@ -232,7 +242,7 @@ class TestHcclRecovery(unittest.TestCase):
                     ray.get(transfer, timeout=10)
                 self.assertIn("generation cancelled", str(error.exception))
                 self.assertEqual(ray.get(queued, timeout=10), original_pid)
-                fresh = hccl_process.HcclGeneration.remote()
+                fresh = hccl_process.create_hccl_generation()
                 retry = worker.transfer.remote((fresh.wait.remote(),), str(marker), False)
                 self.assertEqual(ray.get(retry, timeout=60), [37] * 32)
         finally:

@@ -62,10 +62,10 @@ from verl.workers.rollout.fault_tolerance import (
     wait_replica_stage,
 )
 from verl.workers.rollout.fault_tolerance.hccl_process import (
-    HcclGeneration,
     HcclProcess,
     HcclProcessError,
     cancellation_ready,
+    create_hccl_generation,
 )
 from verl.workers.rollout.replica import RolloutReplica
 
@@ -470,7 +470,7 @@ async def _ft_build_process_group(
     )
     if self.backend_cls.__name__ == "HCCLCheckpointEngine":
         if getattr(self, "_hccl_generation", None) is None:
-            self._hccl_generation = HcclGeneration.remote()
+            self._hccl_generation = create_hccl_generation()
             self._hccl_cancelled = self._hccl_generation.wait.remote()
         # Nest the ref so Ray does not resolve it before dispatching init.
         for kwargs, size in ((actor_wg_kwargs, actor_wg.world_size), (rollout_kwargs, rollout.world_size)):
