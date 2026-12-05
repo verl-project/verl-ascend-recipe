@@ -383,7 +383,11 @@ class RayDAPOTrainer(RayPPOTrainer):
                     # Log rollout generations if enabled
                     rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
                     if rollout_data_dir:
-                        self._log_rollout_data(batch, reward_extra_infos_dict, timing_raw, rollout_data_dir)
+                        # Read reward extras in the final row order after filtering, concatenation and balancing.
+                        rollout_reward_extras = {
+                            key: batch.non_tensor_batch[key].tolist() for key in reward_extra_infos_dict
+                        }
+                        self._log_rollout_data(batch, rollout_reward_extras, timing_raw, rollout_data_dir)
 
                 # validate
                 if self.config.trainer.test_freq > 0 and (
