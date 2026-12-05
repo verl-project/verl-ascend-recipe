@@ -1,0 +1,4 @@
+UPSTREAM=https://github.com/verl-project/verl-ascend-recipe.git
+MODE=pinned_commit
+COMMIT=17e744464dee57f191decbe0613148bad66711ce
+PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl-ascend-recipe.git@17e744464dee57f191decbe0613148bad66711ce
