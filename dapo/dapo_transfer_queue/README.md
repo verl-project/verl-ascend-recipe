@@ -21,6 +21,7 @@ This recipe integrates [TransferQueue](https://github.com/TransferQueue/Transfer
 | `config/dapo_transfer_queue_trainer.yaml` | 主配置：继承 `ppo_trainer`，DAPO + TransferQueue 配置 / Main config: extends `ppo_trainer` with DAPO and TransferQueue options |
 | `config/dapo_transfer_queue_quickstart.yaml` | 快速开始：少量 step、仅 console 日志 / Quickstart: fewer steps, console-only logging |
 | `30B_megatron_dapo_npu.sh` | 示例脚本：30B Megatron + NPU 上 `ray job submit` 提交 DAPO+TQ / Example: submit DAPO+TQ via `ray job submit` (Megatron, NPU) |
+| `DESIGN.md` | 设计文档（架构、数据流、配置）/ Design document (architecture, data flow, config) |
 
 ---
 
@@ -102,7 +103,9 @@ Config inherits from **ppo_trainer** (see `defaults` in `config/dapo_transfer_qu
 **中文**
 - TransferQueue 在 verl 中的说明（BatchMeta、tqbridge）：`docs/data/transfer_queue.md`（若仓库中存在）。
 - DAPO 原版说明：[DAPO README](../README.md)。
+- 本特性设计文档：[DESIGN.md](./DESIGN.md)。
 
 **English**
 - TransferQueue in verl (BatchMeta, tqbridge): `docs/data/transfer_queue.md` (if present in your repo).
 - DAPO recipe: [DAPO README](../README.md).
+- This feature design: [DESIGN.md](./DESIGN.md).
