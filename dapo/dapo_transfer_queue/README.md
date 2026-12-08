@@ -102,10 +102,10 @@ Config inherits from **ppo_trainer** (see `defaults` in `config/dapo_transfer_qu
 
 **中文**
 - TransferQueue 在 verl 中的说明（BatchMeta、tqbridge）：`docs/data/transfer_queue.md`（若仓库中存在）。
-- DAPO 原版说明：[DAPO README](../README.md)。
+- DAPO 原版说明：[recipe/dapo/README.md](../README.md)。
 - 本特性设计文档：[DESIGN.md](./DESIGN.md)。
 
 **English**
 - TransferQueue in verl (BatchMeta, tqbridge): `docs/data/transfer_queue.md` (if present in your repo).
-- DAPO recipe: [DAPO README](../README.md).
+- DAPO recipe: [recipe/dapo/README.md](../README.md).
 - This feature design: [DESIGN.md](./DESIGN.md).
