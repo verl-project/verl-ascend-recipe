@@ -18,7 +18,8 @@ This recipe integrates [TransferQueue](https://github.com/TransferQueue/Transfer
 |-----------|------------------|
 | `main_dapo.py` | 入口：Hydra 加载 `dapo_transfer_queue_trainer`，设置 `TRANSFER_QUEUE_ENABLE=1`，创建 `RayDAPOTrainer` 并执行 `fit()` / Entry: Hydra loads `dapo_transfer_queue_trainer`, sets `TRANSFER_QUEUE_ENABLE=1`, creates `RayDAPOTrainer` and runs `fit()` |
 | `dapo_ray_trainer.py` | `RayDAPOTrainer` 实现：继承 `RayPPOTrainer`，重写 `compute_kl_related_metrics` 与 `fit()` / Implements `RayDAPOTrainer`: extends `RayPPOTrainer`, overrides `compute_kl_related_metrics` and `fit()` |
-| `config/dapo_transfer_queue_trainer.yaml` | 主配置：继承 `ppo_megatron_trainer`，DAPO + TransferQueue 配置 / Main config: extends `ppo_megatron_trainer` with DAPO and TransferQueue options |
+| `config/dapo_transfer_queue_trainer.yaml` | 主配置：继承 `ppo_trainer`，DAPO + TransferQueue 配置 / Main config: extends `ppo_trainer` with DAPO and TransferQueue options |
+| `config/dapo_transfer_queue_quickstart.yaml` | 快速开始：少量 step、仅 console 日志 / Quickstart: fewer steps, console-only logging |
 | `30B_megatron_dapo_npu.sh` | 示例脚本：30B Megatron + NPU 上 `ray job submit` 提交 DAPO+TQ / Example: submit DAPO+TQ via `ray job submit` (Megatron, NPU) |
 | `DESIGN.md` | 设计文档（架构、数据流、配置）/ Design document (architecture, data flow, config) |
 
@@ -38,21 +39,25 @@ This recipe integrates [TransferQueue](https://github.com/TransferQueue/Transfer
 
 ## 运行示例 / Run Examples
 
-以下命令采用 30B 脚本的目录布局。在兼容的 verl 检出中保留 `recipe/transfer_queue`，将本目录放在 `recipe/dapo/dapo_transfer_queue`，从 verl 根目录运行。先用 Hydra 查看合成配置。
-
-These commands follow the 30B launcher layout. Keep `recipe/transfer_queue` in the compatible verl checkout, place this directory at `recipe/dapo/dapo_transfer_queue`, and run from the verl root. Preview the composed Hydra configuration:
+**主配置 / Main config:**
 
 ```bash
-python3 -m recipe.dapo.dapo_transfer_queue.main_dapo --config-name=dapo_transfer_queue_trainer --cfg job
+python3 -m recipe.dapo.dapo_transfer_queue.main_dapo \
+  --config-name=dapo_transfer_queue_trainer \
+  data.train_files=... \
+  data.val_files=... \
+  actor_rollout_ref.model.path=... \
+  ...
 ```
 
-短跑使用同一配置。将以下两个覆盖项加入已配置好模型、数据和并行参数的训练命令，并替换已有的同名参数。
+**快速开始 / Quickstart (少量 step、仅 console / few steps, console only):**
 
-For a short run, use the same config. Add these overrides to your configured training command (including model, data and parallelism settings), replacing any existing values for these keys:
-
-```text
-trainer.total_training_steps=2
-trainer.logger='[console]'
+```bash
+python3 -m recipe.dapo.dapo_transfer_queue.main_dapo \
+  --config-name=dapo_transfer_queue_quickstart \
+  data.train_files=... \
+  data.val_files=... \
+  actor_rollout_ref.model.path=...
 ```
 
 **中文**  
@@ -70,13 +75,13 @@ For more arguments, see `30B_megatron_dapo_npu.sh` or `recipe/dapo/run_dapo_*.sh
 ## 与 DAPO / TransferQueue 的关系 / Relation to DAPO and TransferQueue
 
 **中文**
-- **基类**：`RayDAPOTrainer` 继承自 `recipe.transfer_queue.ray_trainer.RayPPOTrainer`（带 TransferQueue 的 PPO Trainer），具备 TQ 的初始化（Controller、Storage、tq_client）、BatchMeta 流转和 tqbridge 等能力。
+- **基类**：`RayDAPOTrainer` 继承自 `verl.trainer.ppo.ray_trainer.RayPPOTrainer`（带 TransferQueue 的 PPO Trainer），具备 TQ 的初始化（Controller、Storage、tq_client）、BatchMeta 流转和 tqbridge 等能力。
 - **覆盖逻辑**：
   - **compute_kl_related_metrics(batch_meta, metrics, timing_raw)**：基于 BatchMeta 和 tq_client 计算 response_mask、old_log_prob、ref_log_prob，返回更新后的 BatchMeta。
   - **fit()**：实现 DAPO 训练循环；每个 dataloader batch 先 put 到 TQ → generate → reward，按需做 KL 相关；若启用 filter_groups 则在 Driver 侧 get_data 后做过滤与累积，满足条件后将合并 batch 再 put 回 TQ 作为“更新用” batch_meta，再做 balance、values、advantage、update_critic、update_actor；步骤结束时对用过的 gen/update batch_meta 做 clear_samples。
 
 **English**
-- **Base class:** `RayDAPOTrainer` extends `recipe.transfer_queue.ray_trainer.RayPPOTrainer` (PPO Trainer with TransferQueue), so it gets TQ setup (Controller, Storage, tq_client), BatchMeta flow, and tqbridge.
+- **Base class:** `RayDAPOTrainer` extends `verl.trainer.ppo.ray_trainer.RayPPOTrainer` (PPO Trainer with TransferQueue), so it gets TQ setup (Controller, Storage, tq_client), BatchMeta flow, and tqbridge.
 - **Overrides:**
   - **compute_kl_related_metrics(batch_meta, metrics, timing_raw):** computes response_mask, old_log_prob, ref_log_prob from BatchMeta and tq_client; returns updated BatchMeta.
   - **fit():** DAPO training loop: each dataloader batch is put to TQ → generate → reward; KL-related steps when needed; if `filter_groups` is on, Driver does get_data → filter and accumulate → when enough, merge batch and put back to TQ as the “update” batch_meta → balance, values, advantage, update_critic, update_actor; at step end, clear_samples for used gen/update batch_metas.
@@ -86,10 +91,10 @@ For more arguments, see `30B_megatron_dapo_npu.sh` or `recipe/dapo/run_dapo_*.sh
 ## 配置 / Configuration
 
 **中文**  
-默认继承 **ppo_megatron_trainer**（见 `config/dapo_transfer_queue_trainer.yaml` 的 `defaults`），在此基础上增加/覆盖：DAPO 相关（如 `data.gen_batch_size`、`reward_model.reward_manager: dapo`、`algorithm.filter_groups`）；TransferQueue（`transfer_queue.enable: True`，以及 `num_global_batch`、`storage_backend`、`num_data_storage_units` 等，详见该 yaml）。
+默认继承 **ppo_trainer**（见 `config/dapo_transfer_queue_trainer.yaml` 的 `defaults`），在此基础上增加/覆盖：DAPO 相关（如 `data.gen_batch_size`、`reward_model.reward_manager: dapo`、`algorithm.filter_groups`）；TransferQueue（`transfer_queue.enable: True`，以及 `num_global_batch`、`storage_backend`、`num_data_storage_units` 等，详见该 yaml）。
 
 **English**  
-Config inherits from **ppo_megatron_trainer** (see `defaults` in `config/dapo_transfer_queue_trainer.yaml`), then adds/overrides: **DAPO** (e.g. `data.gen_batch_size`, `reward_model.reward_manager: dapo`, `algorithm.filter_groups`); **TransferQueue** (`transfer_queue.enable: True`, and optionally `num_global_batch`, `storage_backend`, `num_data_storage_units` — see that yaml).
+Config inherits from **ppo_trainer** (see `defaults` in `config/dapo_transfer_queue_trainer.yaml`), then adds/overrides: **DAPO** (e.g. `data.gen_batch_size`, `reward_model.reward_manager: dapo`, `algorithm.filter_groups`); **TransferQueue** (`transfer_queue.enable: True`, and optionally `num_global_batch`, `storage_backend`, `num_data_storage_units` — see that yaml).
 
 ---
 
