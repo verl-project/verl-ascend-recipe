@@ -6,7 +6,7 @@
 SELF_SCRIPT=$(readlink -f "$0") || exit 1
 
 # Disable transparent huge pages only for this process tree.
-# HP会尝试使用更大的内存页；禁用它通常是为了减少大页分配、整理造成的延迟波动。
+# THP会尝试使用更大的内存页；禁用它通常是为了减少大页分配、整理造成的延迟波动。
 if [[ "${_VERL_THP_DISABLED:-0}" != "1" ]]; then
     exec python3 - "$SELF_SCRIPT" "$@" <<'THP_PY'
 import ctypes
