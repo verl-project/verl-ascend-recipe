@@ -89,7 +89,6 @@ ulimit -n 65536 || exit 1
 
 NNODES=2
 NPUS_PER_NODE=8
-# Head: 177.42.21.1 (172.27.9.101); worker: 177.42.26.1 (172.27.9.106).
 MASTER_ADDR=""
 export RAY_ADDRESS="$MASTER_ADDR:6766"
 # 修改为当前节点的通信网卡
