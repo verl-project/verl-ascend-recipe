@@ -287,4 +287,4 @@ ENABLE_TRUE_ON_POLICY=0 ROLLOUT_PER_REQUEST_SEED=true \
 
 ## 参考
 
-- 精度 / 训推一致性排查：[transfer_to_npu_guide.md](../../docs/ascend_tutorial/dev_guide/model_dev/transfer_to_npu_guide.md)
+- 精度 / 训推一致性排查：[transfer_to_npu_guide.md](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/dev_guide/model_dev/transfer_to_npu_guide.md)
