@@ -1,6 +1,6 @@
 {
   "assembled_date_beijing": "2026-12-10",
-  "target_repository": "https://github.com/ke-working/verl-ascend-recipe",
+  "target_repository": "https://github.com/verl-project/verl-ascend-recipe",
   "recipe_base_commit": "6525bf129560bdbd785e9e7ead1aa8c2ce6f697c",
   "status": "reference recipe; Run120 native Graph RL evidence; TND experimental",
   "patches": [
