@@ -1,55 +1,104 @@
 # DeepSeek V4 Flash Vision on Ascend
 
-This recipe collects the four-node DeepSeek V4 Vision launch example, cross-repository patches, and numerical evidence in one place. It uses Megatron training, MindSpeed-Bridge, and vLLM-Ascend rollout on 64 logical NPUs: actor TP1/PP4/DP16/EP16 and rollout TP8/DP8/EP64. The model has 43 layers, 256 routed experts, and BF16 weights.
+更新日期：2026-12-10。
 
-**Validation:** the native V1 Graph path completed four full RL steps on four nodes / 64 logical NPUs in Run120, with aggregate Probability MAE below 0.01 in every step and actual replay after weight updates. [The original receipt and metric/log excerpts](docs/VALIDATION.md#run120-evidence-files) are included. Historical runs and the current token-processing adaptation use different source revisions. The TND variant has separate outstanding numerical and lifecycle checks.
+支持 **43 层、256 routed experts 的完整 BF16 DeepSeek V4 Flash Vision 模型**，使用 Megatron / MindSpeed-Bridge 训练、vLLM-Ascend Rollout，在四机、64 个逻辑 NPU 上运行 GRPO。
 
-## Contents
+## 支持的功能
 
-| Entry | Purpose |
+| 功能 | 内容 |
 | --- | --- |
-| [Required verl version](REQUIRED_VERL.txt) | Historical runtime base and separate current-verl adaptation base |
-| [Environment and preparation](docs/ENVIRONMENT.md) | Dependencies, data, processor, CANN, and launch prerequisites |
-| [Patch inventory](docs/PATCHES.md) | Component ownership, application boundaries, and remaining portability work |
-| [Validation](docs/VALIDATION.md) | Run09 Eager, Run111/120 Graph, Run143/144 TND, and CPU evidence |
-| [V1 Eager/Graph launch example](examples/run_deepseek_v4_flash_vision_megatron_eager.sh) | Run09 batch settings: BS64/n8/1024-token cap; configurable execution mode, three steps, normal EOS |
-| [Patch manifest](PATCH_MANIFEST.json) | Exact bases and SHA256 of every bundled patch |
-| [Data preparation](data/prepare_countbenchqa.py) | Normalize existing verl-format CountBenchQA rows; recover missing labels only from exact question/pixel matches |
-| [CountBenchQA reward](data/countbenchqa_reward.py) | Exact integer accuracy; missing labels raise an error |
+| 多模态 | Vision 模型、图片预处理、processor、图片占位符及 EOS 处理 |
+| 全量模型训练 | Actor TP1 / PP4 / DP16 / EP16，Rollout TP8 / DP8 / EP64 |
+| 训推一致性 | wo_b 的 FP32 TP 累加、projection 与 C4 metadata / indexer 对齐；保留数值和 nonfinite 断言 |
+| V1 Graph / Eager | 启动时选择；Graph 使用 FULL_DECODE_ONLY，捕获尺寸 `[2,4,8,16]`，5/6/7 优先选择 Graph8 |
+| RL 生命周期 | Rollout → sleep → logprob → Actor update → 权重同步 → wake → 更新后 Graph replay |
+| 内存管理 | CaMem 分块卸载、pageable CPU 参数备份、参数和优化器 offload |
 
-## Select a source version before applying patches
+完整模型的四机 Graph 路径已完成四个真实 RL step，每步整体 Probability MAE 均小于 0.01，并在前三次权重更新后的下一轮推理观察到真实 Graph replay。该结论针对整体响应 token；首响应 token 子集的数值差异仍需单独定位。
 
-- `patch/run144/` contains ten cumulative patches against their recorded historical bases. These preserve the exported runtime code, including diagnostic and optional TND paths. Do not stack earlier overlapping patches on top.
-- `patch/runtime-compat/verl.patch` is a required follow-up to the historical verl patch. It retains the numerical controls in both V1 Eager and Graph, makes capture/reuse checks conditional on Graph, and creates worker log directories. See the [application order](docs/PATCHES.md#required-runtime-compatibility-follow-up).
-- `patch/processor.patch` contains three checkpoint-side processor source files, as additions to an empty directory. A matching tokenizer and processor configuration are still required.
-- `patch/verl-main-token-processing.patch` contains the eight-file token-processing adaptation and its CPU tests for verl base `a49f53b0313fb8d14a30bdf8fdb374d924a6b2a8`. It is an alternative porting reference, **not an additional patch for the historical verl base**.
+脚本使用 **Native Actor Attention**。补丁保留可选 TND 源码，但 TND 的首 token 数值及更新后下一轮 decode 验收尚未完成，脚本默认关闭 TND。
 
-The existing text-only [DeepSeek-V4-Flash recipe](../DeepSeek-V4-Flash/readme.md) uses a different dependency stack. Its installation script does not install this Vision stack.
+## 文件与补丁
 
-## Select Eager or Graph
-
-Prepare the same source and binary dependencies on all four nodes, source the matching CANN environment, and start a dedicated four-node Ray cluster. Follow [environment preparation](docs/ENVIRONMENT.md) before running the example. Model, tokenizer/processor, parquet data, and reward paths must be visible to every worker.
-
-The example uses V1 for both modes because the bundled consistency hooks depend on V1 interfaces. Its filename is retained for compatibility. Edit the model/data paths and choose a writable log mount. From the prepared verl checkout:
-
-```bash
-# Eager (the default)
-DSV4_PERF_DIR=/logs/deepseek-v4-vision/my-eager-run ROLLOUT_ENFORCE_EAGER=True \
-  bash ../verl-ascend-recipe/DeepSeek-V4-Flash-Vision/examples/run_deepseek_v4_flash_vision_megatron_eager.sh
-
-# Graph: FULL_DECODE_ONLY, capture sizes [2,4,8,16]
-DSV4_PERF_DIR=/logs/deepseek-v4-vision/my-graph-run ROLLOUT_ENFORCE_EAGER=False \
-  bash ../verl-ascend-recipe/DeepSeek-V4-Flash-Vision/examples/run_deepseek_v4_flash_vision_megatron_eager.sh
+```text
+README.md
+run.sh
+patch/
+  deepseek-v4-vision.patch
+  manifest.json
 ```
 
-Choose the mode before engine initialization; do not change `enforce_eager` on a live engine. CLI overrides are forwarded, including `actor_rollout_ref.rollout.enforce_eager=False`. Graph retains the native capture/replay and minimum available capture-size selection; 5/6/7 requests are not forced to 16. Eager retains the same numerical fixes without requiring captured graphs.
+只应用 **一份补丁**，然后运行 **一个脚本**。[manifest](patch/manifest.json) 列出各仓库的基线 commit、修改文件数和功能，以及整份补丁的 SHA256。补丁已合并模型支持、训推一致性、Graph、权重同步和内存修复，不需要叠加其他补丁。
 
-`DSV4_PERF_DIR` defaults to `/logs/deepseek-v4-vision/<timestamp>-<pid>`. The launcher creates it and forwards the absolute path to Ray workers; workers create their own nested timing directory. All nodes need write access at that path. Use a separate directory for each run. No profiler, checkpoint saving, or validation run is enabled by this example.
+## 环境准备
 
-Historical Run09 used V2 Eager and profiler instrumentation. This V1 launcher reuses its batch settings, so those historical results do not establish numerical correctness or performance of the revised launcher or the assembled patches.
+以下为配套环境版本；源码以 manifest 中的 commit 为准。需提前准备匹配的依赖和编译扩展，补丁不包含容器镜像、二进制算子、模型权重和数据。
 
-## Acceptance boundaries
+| 组件 | 版本 / 要求 |
+| --- | --- |
+| 硬件 | Linux ARM64 / Atlas A3，四机，每机 16 个逻辑 NPU，每逻辑 NPU 64 GiB HBM |
+| Python / Driver | 3.12.16 / 26.2.rc1 |
+| CANN / ATB | 9.2.1 / 9.2.1 |
+| torch / torch_npu | 2.10.0+cpu / 2.10.0.post7 |
+| vLLM / vLLM-Ascend | 0.30.0 版本元数据；使用 manifest 中的源码基线 |
+| MindSpeed / MindSpeed-Bridge | 0.18.0 / 0.5.0 |
+| Megatron Core / Bridge | 0.18.0 / 0.5.0 |
+| TransformerEngine NPU | 2.17.1 版本元数据；使用 manifest 中的源码基线及匹配扩展 |
+| Transformers / Ray / TensorDict | 5.10.0 / 2.48.0 / 0.10.0 |
+| Triton Ascend / flash-linear-attention | 3.6.0.post2 / 0.5.2 |
 
-Run09 is **CountBenchQA**, V2 Eager, BS64 with eight responses per prompt. Its three probability MAEs were `0.0089003816`, `0.0086639086`, and `0.0094304429`. Run111/120 used V1 Graph and Geo3K; their results are reported separately. Current-verl token processing passed 215 CPU tests in its recorded environment. These are three different validation scopes.
+四台机器使用相同的源码、安装环境和绝对路径。按照 manifest 的 `directory` 在工作目录中准备各仓库，并 checkout 到对应的 `base_commit`，保持待修改文件干净。`base_commit=null` 的 `bootstrap` 和 `processor` 是补丁新增目录。
 
-Preserve the original numerical assertions and nonfinite checks. Before using an assembled stack for training, repeat fixed-trajectory numerical checks and the full weight-update/replay lifecycle for that exact stack. See [outstanding checks](docs/VALIDATION.md#outstanding-checks).
+使用源码安装的组件需对应这些目录；`run.sh` 会设置源码的 `PYTHONPATH`。C/C++ 扩展仍需在匹配环境中安装或构建。默认 Native 路径不启用 TND vendor；可选 TND 源码的构建和验收独立进行。
+
+## 应用补丁
+
+在每个节点上 source CANN，并从包含 manifest 所列目录的工作目录应用补丁。以下路径均为部署占位路径，请替换为实际位置：
+
+```bash
+source /usr/local/Ascend/cann-9.2.1/set_env.sh
+export DSV4_WORKSPACE=/workspace/dsv4-vision
+export RECIPE=/path/to/verl-ascend-recipe/DeepSeek-V4-Flash-Vision
+cd "$DSV4_WORKSPACE"
+git apply --check "$RECIPE/patch/deepseek-v4-vision.patch"
+git apply "$RECIPE/patch/deepseek-v4-vision.patch"
+```
+
+补丁按工作目录中的仓库名称定位文件，不是在 recipe 仓库内应用。共享源码只需应用一次；独立源码目录需逐节点应用。补丁包含 `processor/` 下三个 Python 文件，还需补齐 checkpoint 对应的 tokenizer 和 processor 配置，形成可加载的完整 processor 目录。
+
+准备完整 BF16 模型，以及 verl 格式的 CountBenchQA `train.parquet`、`val.parquet`，包含 `prompt`、`images`、`reward_model.ground_truth`。补丁包含 CountBenchQA 的整数答案 reward；缺少真实标签会报错，不会自动填充标签。
+
+## 启动四机 RL
+
+在启动 Ray 前，四台机器均需 source CANN，激活相同 Python 环境，并按网络设置 HCCL / Gloo 网卡。准备专用 Ray 集群：
+
+```bash
+# 头节点：HEAD_IP 替换为实际头节点 IP
+ray start --head --node-ip-address="$HEAD_IP" --port=6379 \
+  --num-gpus=0 --resources='{"NPU":16}'
+
+# 其余三个节点：NODE_IP 替换为各自 IP
+ray start --address="$HEAD_IP:6379" --node-ip-address="$NODE_IP" \
+  --num-gpus=0 --resources='{"NPU":16}'
+```
+
+然后在头节点运行：
+
+```bash
+export DSV4_WORKSPACE=/workspace/dsv4-vision
+export RECIPE=/path/to/verl-ascend-recipe/DeepSeek-V4-Flash-Vision
+export MODEL_PATH=/models/DeepSeek-V4-Flash-Vision-Exp-bf16
+export DSV4_PROCESSOR_DIR="$DSV4_WORKSPACE/processor"
+export DATA_DIR=/datasets/countbenchqa
+export DSV4_PERF_DIR=/logs/deepseek-v4-vision/my-run
+
+# Graph（默认）
+ROLLOUT_ENFORCE_EAGER=False bash "$RECIPE/run.sh"
+
+# 若需 Eager，另一次启动时设置 ROLLOUT_ENFORCE_EAGER=True
+```
+
+`DSV4_PERF_DIR` 是日志目录占位配置，脚本会创建目录并传给 Ray worker；该路径在每个节点上都必须可写，也可以使用共享日志挂载。其他模型、数据、processor 和源码路径必须在所有节点上可用。
+
+默认运行 3 step，`train_batch_size=64`、`rollout.n=8`，即每批 64 个 prompt、512 条采样轨迹；prompt / response 上限均为 1024，正常 EOS，不保存 checkpoint。可通过脚本末尾的配置覆盖，例如 `bash "$RECIPE/run.sh" trainer.total_training_steps=100`。Graph / Eager 模式必须在引擎初始化前选择，不支持在运行中的引擎上切换。

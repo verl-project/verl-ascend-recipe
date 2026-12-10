@@ -1,22 +1,25 @@
 #!/usr/bin/env bash
 # GRPO | DeepSeek-V4-Flash-Vision | Megatron training | vLLM V1 Eager/Graph | Ascend NPU
 # Four nodes, 16 NPUs per node; actor TP1/PP4/EP16, rollout TP8/DP8/EP64.
-# Run from a verl checkout after preparing CANN and the same dependencies on all nodes.
-# Requires matching Vision consistency patches across verl, MindSpeed-Bridge,
-# Megatron-Core, vLLM and vLLM-Ascend.
-# Start the four-node Ray cluster first; all model, processor and data paths must be shared.
-# Prepare CountBenchQA parquet data and its compute_score reward function under /datasets/countbenchqa.
+# Apply patch/deepseek-v4-vision.patch and prepare CANN/dependencies on all four nodes.
+# Start Ray first; use the same absolute source/model/data paths on every node.
 
 set -euo pipefail
 
+WORKSPACE="${DSV4_WORKSPACE:-/workspace/dsv4-vision}"
+MODEL_PATH="${MODEL_PATH:-/models/DeepSeek-V4-Flash-Vision-Exp-bf16}"
+DATA_DIR="${DATA_DIR:-/datasets/countbenchqa}"
+export DSV4_PROCESSOR_DIR="${DSV4_PROCESSOR_DIR:-$WORKSPACE/processor}"
+export PYTHONPATH="$WORKSPACE/bootstrap:$WORKSPACE/verl:$WORKSPACE/mindspeed-bridge:$WORKSPACE/megatron-lm:$WORKSPACE/megatron-bridge:$WORKSPACE/transformer-engine-npu:$WORKSPACE/vllm:$WORKSPACE/vllm-ascend:$WORKSPACE/transfer-queue${PYTHONPATH:+:$PYTHONPATH}"
+
 export OMP_NUM_THREADS=1 PYTHONHASHSEED=0
 export VERL_USE_MEGATRON_ADAPTOR=enabled MINDSPEED_BRIDGE_AUTOREG_MODE=on
-export DSV4_PROCESSOR_DIR=/models/DeepSeek-V4-Processor
 export VLLM_USE_V2_MODEL_RUNNER=0
+export DSV4_TND_TRAIN_OPP=0
 export TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT=600 TQ_NUM_THREADS=8
 
 # Select the execution mode before engine creation; do not toggle a live engine.
-ROLLOUT_ENFORCE_EAGER="${ROLLOUT_ENFORCE_EAGER:-True}"
+ROLLOUT_ENFORCE_EAGER="${ROLLOUT_ENFORCE_EAGER:-False}"
 case "$ROLLOUT_ENFORCE_EAGER" in
     True|False) ;;
     *) printf 'ROLLOUT_ENFORCE_EAGER must be True or False\n' >&2; exit 2 ;;
@@ -26,10 +29,11 @@ esac
 export DSV4_PERF_DIR="${DSV4_PERF_DIR:-/logs/deepseek-v4-vision/$(date +%Y%m%d-%H%M%S)-$$}"
 mkdir -p -- "$DSV4_PERF_DIR"
 export DSV4_PERF_DIR="$(cd -- "$DSV4_PERF_DIR" && pwd -P)"
+cd -- "$WORKSPACE/verl"
 
 DATA=(
-    data.train_files="/datasets/countbenchqa/train.parquet"
-    data.val_files="/datasets/countbenchqa/val.parquet"
+    data.train_files="$DATA_DIR/train.parquet"
+    data.val_files="$DATA_DIR/val.parquet"
     data.train_batch_size=64
     data.max_prompt_length=1024
     data.max_response_length=1024
@@ -39,7 +43,7 @@ DATA=(
 )
 
 MODEL=(
-    actor_rollout_ref.model.path="/models/DeepSeek-V4-Flash-Vision-Exp-bf16"
+    actor_rollout_ref.model.path="$MODEL_PATH"
     actor_rollout_ref.model.trust_remote_code=True
     actor_rollout_ref.model.use_remove_padding=False
     actor_rollout_ref.model.use_fused_kernels=False
@@ -160,8 +164,9 @@ RAY=(
     '++ray_kwargs.ray_init.runtime_env.env_vars.OMP_NUM_THREADS="1"'
     ++ray_kwargs.ray_init.runtime_env.env_vars.VERL_USE_MEGATRON_ADAPTOR=enabled
     '++ray_kwargs.ray_init.runtime_env.env_vars.MINDSPEED_BRIDGE_AUTOREG_MODE="on"'
-    ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_PROCESSOR_DIR=/models/DeepSeek-V4-Processor
+    "++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_PROCESSOR_DIR=\"${DSV4_PROCESSOR_DIR}\""
     '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_USE_V2_MODEL_RUNNER="0"'
+    '++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_TND_TRAIN_OPP="0"'
     '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_USE_V1="1"'
     '++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_DENSE_IMAGE_WINDOW="1"'
     ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ASCEND_V2_RATIO4=all
@@ -183,7 +188,7 @@ PYTHONUNBUFFERED=1 python3 -m verl.trainer.main_ppo \
     model_engine=megatron \
     algorithm.adv_estimator=grpo \
     algorithm.use_kl_in_reward=False \
-    reward.custom_reward_function.path=/datasets/countbenchqa/reward.py \
+    reward.custom_reward_function.path="$WORKSPACE/verl/countbenchqa_reward.py" \
     reward.custom_reward_function.name=compute_score \
     "${DATA[@]}" \
     "${MODEL[@]}" \

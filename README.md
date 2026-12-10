@@ -52,7 +52,7 @@ The script requires only `bash`, `git`, `awk`, and `pip`/`pip3` on `PATH`. It do
 | Recipe | `REQUIRED_VERL.txt` |
 | --- | --- |
 | [AdaptiveSpec usage and features](adaptive_spec/README.md) | [Required verl revision](adaptive_spec/REQUIRED_VERL.txt) |
-| [DeepSeek V4 Flash Vision: four-node recipe and validation boundaries](DeepSeek-V4-Flash-Vision/README.md) | [Required verl revision](DeepSeek-V4-Flash-Vision/REQUIRED_VERL.txt) |
+| [DeepSeek V4 Flash Vision: four-node full-model GRPO](DeepSeek-V4-Flash-Vision/README.md) | [Source revisions and patch manifest](DeepSeek-V4-Flash-Vision/patch/manifest.json) |
 | [Qwen3.8 Flash Next](Qwen3.8-Flash-Next/readme.md) | [`Qwen3.8-Flash-Next/REQUIRED_VERL.txt`](Qwen3.8-Flash-Next/REQUIRED_VERL.txt) |
 | opd | [`opd/REQUIRED_VERL.txt`](opd/REQUIRED_VERL.txt) |
 | dapo | [`recipe/dapo/REQUIRED_VERL.txt`](dapo/REQUIRED_VERL.txt) |
