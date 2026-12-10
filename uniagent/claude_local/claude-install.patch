@@ -1,0 +1,47 @@
+# Let private sandboxes download Claude from a guest-accessible HTTP URL.
+# Called by ClaudeCodeAgent.run before invoking Claude. A failed download or
+# an unset URL falls back to native installation; no binary validation is added.
+
+diff --git a/uni_agent/agents/claude_code/agent.py b/uni_agent/agents/claude_code/agent.py
+--- a/uni_agent/agents/claude_code/agent.py
++++ b/uni_agent/agents/claude_code/agent.py
+@@ -11,6 +11,8 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
++import shlex
+ import uuid
+ from typing import TYPE_CHECKING, Any
+ 
+@@ -155,6 +157,30 @@
+ 
+     # ----- helpers -----
+     async def _ensure_claude(self, sandbox: Sandbox) -> None:
++        # Try the guest-accessible binary URL before the public installer.
++        url = os.environ.get("CLAUDE_BINARY_URL")
++        if url:
++            # A failed download must not leave a partial executable on PATH.
++            command = f"""set -eu
++mkdir -p /usr/local/bin
++asset=$(mktemp /usr/local/bin/.claude.XXXXXX)
++trap 'rm -f "$asset"' EXIT
++if command -v curl >/dev/null 2>&1; then
++    curl --noproxy '*' -fsS --connect-timeout 10 --max-time 180 -o "$asset" {shlex.quote(url)}
++else
++    wget --no-proxy -q -T 180 -O "$asset" {shlex.quote(url)}
++fi
++chmod 755 "$asset"
++mv -f "$asset" /usr/local/bin/claude
++"""
++            try:
++                if (await sandbox.exec_shell(command, timeout=240)).exit_code == 0:
++                    return
++            except Exception:
++                # Transport failures and timeouts also fall back to native installation.
++                pass
++            logger.warning("claude_code: binary download failed; using native installation")
++
+         if (await sandbox.exec_shell("command -v claude >/dev/null 2>&1")).exit_code == 0:
+             logger.info("claude_code: found existing claude on PATH; skipping installation")
+             return
