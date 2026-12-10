@@ -1,6 +1,6 @@
 # verl-ascend-recipe
 
-`verl--ascend-recipe` hosts ascend specified recipes based on [verl](https://github.com/verl-project/verl) contributed by the community.
+`verl-ascend-recipe` hosts ascend specified recipes based on [verl](https://github.com/verl-project/verl) contributed by the community.
 
 ## Usage
 
@@ -83,7 +83,7 @@ verl@git+https://github.com/verl-project/verl.git@313dfdb2199124a37189e32e6d4a6c
 
 ### Code Linting and Formatting
 
-To maximize flexiblility but minimize meaningless changes, we apply `pre-commit` but only force code linting and formatting with `ruff`. Use it as follows:
+To maximize flexibility but minimize meaningless changes, we apply `pre-commit` but only force code linting and formatting with `ruff`. Use it as follows:
 
 ```bash
 pip install pre-commit
