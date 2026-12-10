@@ -1,0 +1,190 @@
+{
+  "assembled_date_beijing": "2026-12-10",
+  "target_repository": "https://github.com/ke-working/verl-ascend-recipe",
+  "recipe_base_commit": "6525bf129560bdbd785e9e7ead1aa8c2ce6f697c",
+  "status": "reference recipe; Run120 native Graph RL evidence; TND experimental",
+  "patches": [
+    {
+      "component": "ascend",
+      "base_commit": "c09d3e20b9c45c80b34ae3781440d90904a44023",
+      "empty_base": false,
+      "patch": "patch/run144/ascend.patch",
+      "sha256": "0b5f26cf1a992be177e3a35b1fdf40370d1976f87a2b2878422a927e3339de99",
+      "changed_source_files": 14,
+      "source_run": "geo3k-full256-tnd-lifecycle-1k-20261209-144"
+    },
+    {
+      "component": "vllm",
+      "base_commit": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
+      "empty_base": false,
+      "patch": "patch/run144/vllm.patch",
+      "sha256": "85a9d579e6542249b2b910339e1bd174f15a0158d3016f03970cb2be2c0faff5",
+      "changed_source_files": 7,
+      "source_run": "geo3k-full256-tnd-lifecycle-1k-20261209-144"
+    },
+    {
+      "component": "bridge",
+      "base_commit": "a9c71e9343cad479e600cefabb560ed23577bbbe",
+      "empty_base": false,
+      "patch": "patch/run144/bridge.patch",
+      "sha256": "c554c60fa3215843df302f2ecb29c7bc98f4e3ab1311616482f146fce77a6714",
+      "changed_source_files": 21,
+      "source_run": "geo3k-full256-tnd-lifecycle-1k-20261209-144"
+    },
+    {
+      "component": "megatron-lm",
+      "base_commit": "ba7b5ebce12af60627a80985792a1449ce45f46c",
+      "empty_base": false,
+      "patch": "patch/run144/megatron-lm.patch",
+      "sha256": "4ac4ee31dc463043e35d5a2faee052ad61c9c2fd80afa761fd25ccb041898fbb",
+      "changed_source_files": 6,
+      "source_run": "geo3k-full256-tnd-lifecycle-1k-20261209-144"
+    },
+    {
+      "component": "verl",
+      "base_commit": "b151d444f4a7ebd9ed54cdbf0242ff572b9d7424",
+      "empty_base": false,
+      "patch": "patch/run144/verl.patch",
+      "sha256": "3bd48f95e349f0fd467ca760891bd0ce23f4643bc65199a1902544a395cc3f80",
+      "changed_source_files": 30,
+      "source_run": "geo3k-full256-tnd-lifecycle-1k-20261209-144"
+    },
+    {
+      "component": "megatron-bridge",
+      "base_commit": "fcbb6031103d0ca845c1a54d4fee55ecfcca17b6",
+      "empty_base": false,
+      "patch": "patch/run144/megatron-bridge.patch",
+      "sha256": "c6ae386e7a0d3ee678cfccaa43ab6e9d1dc0ebc302bda28b4020c3ee347f42be",
+      "changed_source_files": 1,
+      "source_run": "geo3k-full256-tnd-lifecycle-1k-20261209-144"
+    },
+    {
+      "component": "transformer-engine-npu",
+      "base_commit": "3fa460a4065920e71ef482b6fe03de46003f36e6",
+      "empty_base": false,
+      "patch": "patch/run144/transformer-engine-npu.patch",
+      "sha256": "ac9b3f4b5bad0743c7beb8e191fb27f2722d2ab45668ff366edee84e37b9c063",
+      "changed_source_files": 1,
+      "source_run": "geo3k-full256-tnd-lifecycle-1k-20261209-144"
+    },
+    {
+      "component": "bootstrap",
+      "base_commit": null,
+      "empty_base": true,
+      "patch": "patch/run144/bootstrap.patch",
+      "sha256": "67da49ae25a4444f600ca95c33caa4b4738d057354decfaf56d0726b8155ace3",
+      "changed_source_files": 1,
+      "source_run": "geo3k-full256-tnd-lifecycle-1k-20261209-144"
+    },
+    {
+      "component": "ops-transformer",
+      "base_commit": "8fbf1ffea0cf0c401407fdf202743a75e0a427b7",
+      "empty_base": false,
+      "patch": "patch/run144/ops-transformer.patch",
+      "sha256": "7ab44fe8c8853064c91f2089e74863a9bcc30ded096aa5470ac1d9fc1d9674b8",
+      "changed_source_files": 20,
+      "source_run": "geo3k-full256-tnd-lifecycle-1k-20261209-144"
+    },
+    {
+      "component": "tq-wire",
+      "base_commit": "06ad9c9022d49bb4791289edb3b50951fe665e9f",
+      "empty_base": false,
+      "patch": "patch/run144/tq-wire.patch",
+      "sha256": "d3017b31fe2dfbc454ba294b673ddbf27a267dcb20c6bab02c3c00d81d5c4313",
+      "changed_source_files": 3,
+      "source_run": "geo3k-full256-tnd-lifecycle-1k-20261209-144"
+    },
+    {
+      "component": "verl",
+      "base_commit": "a49f53b0313fb8d14a30bdf8fdb374d924a6b2a8",
+      "commit": "d99b134f4bdf7b6ace227cf53ad2b295e9946895",
+      "patch": "patch/verl-main-token-processing.patch",
+      "sha256": "41b92936b19dff71f41eae852c9852e9cf8c529ae591bec2f1d857103a872c37",
+      "changed_source_files": 8,
+      "role": "alternative current-verl adaptation; do not stack with run144"
+    },
+    {
+      "component": "processor",
+      "empty_base": true,
+      "patch": "patch/processor.patch",
+      "sha256": "a96355eabbea0f418102f15aef9bbc8a9e8278493f4bce4455ac8d0b39d23ccc",
+      "files": [
+        {
+          "path": "encoding_dsv4.py",
+          "sha256": "b4bbb74bbb11a9c8ada04daa30cc7de7dba3abba08e9ade06d38b51a3d0d1701"
+        },
+        {
+          "path": "image_processor.py",
+          "sha256": "cac2ff6af15207ce53d0319dc52c6ed1fa5f4fed21f75795fe0fc014632e9086"
+        },
+        {
+          "path": "processing_deepseek_v4.py",
+          "sha256": "16d3b917082275f5f807f1dcf82431361b60c18ea13158c4725972398756bc2a"
+        }
+      ],
+      "role": "source only; checkpoint tokenizer/configuration not bundled"
+    },
+    {
+      "component": "verl",
+      "base_commit": "b151d444f4a7ebd9ed54cdbf0242ff572b9d7424",
+      "requires_patch": "patch/run144/verl.patch",
+      "patch": "patch/runtime-compat/verl.patch",
+      "sha256": "70c72128b674bba4df41113cb8cc34f2a534860692e6c54da5271469fa7ce9d8",
+      "changed_source_files": 2,
+      "files": [
+        {
+          "path": "dsv4_perf_timer.py",
+          "before_sha256": "b1f9774c3926e10d3abf281cb6067c1d61802a8291c77e489e58f2e227f87697",
+          "after_sha256": "2b75e8f0bddbbee8d6f1cd0d6b6724a8295b2eb5455359fd2b11fc312e66998a"
+        },
+        {
+          "path": "rollout_lifecycle112.py",
+          "before_sha256": "cc6f36cdef0b2776e55885484ae74d5e64f36b9739f2381c25545207f909da05",
+          "after_sha256": "331eba6fe8f9bc2b6f81bfbef93fe28b3d19c831d4a5fdf95285d3c18219680b"
+        }
+      ],
+      "role": "required follow-up: V1 Eager/Graph lifecycle compatibility and worker log-directory creation",
+      "validation": "9 CPU mode/lifecycle/logging contract tests; Run120 hardware evidence is recorded separately"
+    }
+  ],
+  "launch_example": {
+    "path": "examples/run_deepseek_v4_flash_vision_megatron_eager.sh",
+    "sha256": "ebc5189b42492a926516e7f27bf9be070d51cfddc0651e14a354f8a42422a4ff",
+    "source": "Run09 batch settings; V1 Eager/Graph selection and configurable logs; not a historical executed snapshot"
+  },
+  "data_utilities": {
+    "prepare_countbenchqa.py": {
+      "source_sha256": "31c1139ab8ceb6f8f56041a2174288546646b045ec14368a6046e925fbeabe44",
+      "source": "shared project source; exact Run09 identity unconfirmed",
+      "bundled_sha256": "27bb87358efa2d8d9e262b621495f2875d91f8d6c27bc886bc90b789908ee149",
+      "changes": "Ruff formatting/import ordering only; runtime behavior preserved"
+    },
+    "countbenchqa_reward.py": {
+      "source_sha256": "54697d56713abec7eb2f81b760ab8ae89a85638fa8a0765de04cabe1b6fa3f18",
+      "source": "shared project source; exact Run09 identity unconfirmed",
+      "bundled_sha256": "fd4c633c1f0032fc1ac4096843cc50c91b56c1addec82c8414e7a25e26aae967",
+      "changes": "Ruff formatting/import ordering only; runtime behavior preserved"
+    }
+  },
+  "not_bundled": [
+    "weights",
+    "dataset",
+    "tokenizer/configuration",
+    "TND binary vendor",
+    "full binary environment"
+  ],
+  "hardware_evidence": {
+    "run_id": "geo3k-four-v1-graph-sender-boundary-1k-20261209-120",
+    "files": [
+      {
+        "path": "docs/evidence/run120/FINAL_BASELINE_RECEIPT.json",
+        "sha256": "81b1b6c72edaa7c9977e18a94d71f10c1aa16c004ff5d48a42a6fba95f95e3ca"
+      },
+      {
+        "path": "docs/evidence/run120/METRICS_EXCERPT.json",
+        "sha256": "098bbcb4485b293d28a9dae2318d35f656684142a1b5ff227ff584f843197b38"
+      }
+    ],
+    "scope": "Overall response-mask Probability MAE <0.01, four complete native RL steps including three stable, actual replay after updates 1..3; no generation5 real rollout and no optimization feature accepted"
+  }
+}

@@ -1,0 +1,2175 @@
+diff --git a/mindspeed_bridge/data/deepseek_v4_flash_vision/collate.py b/mindspeed_bridge/data/deepseek_v4_flash_vision/collate.py
+--- a/mindspeed_bridge/data/deepseek_v4_flash_vision/collate.py
++++ b/mindspeed_bridge/data/deepseek_v4_flash_vision/collate.py
+@@ -422,8 +422,12 @@
+     # single memory location"). micro_batch=1 never exercised this.
+     # Fixed width: every row is exactly ``width``, so the ids are constant.
+     position_ids = torch.arange(width, dtype=torch.long).unsqueeze(0).expand(len(encoded), -1).contiguous()
++    # Prompts and image tokens also have zero loss; use encoded lengths.
++    lengths = torch.tensor([len(ids) for ids, _, _ in encoded]).unsqueeze(1)
++    attention_mask = torch.arange(width).unsqueeze(0) < lengths
+     return {
+         "input_ids": torch.stack(input_ids_list),
++        "attention_mask": attention_mask,
+         "position_ids": position_ids,
+         "labels": torch.stack(labels_list),
+         "loss_mask": torch.stack(loss_mask_list),
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/deepseek_v4_flash_provider.py b/mindspeed_bridge/models/deepseek_v4_flash/deepseek_v4_flash_provider.py
+--- a/mindspeed_bridge/models/deepseek_v4_flash/deepseek_v4_flash_provider.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/deepseek_v4_flash_provider.py
+@@ -168,12 +168,14 @@
+     # CLI: ``model.use_fused_split_mhc_pre=true``, or ``--use-fused-split-mhc-pre``
+     # together with ``--use-fused-mhc`` on the MindSpeed-style command line.
+     use_fused_split_mhc_pre: bool = False
+-    # Context parallelism algorithm.  "" keeps the historical behaviour
+-    # (context_parallel_size must be 1).  "kvallgather_cp_algo" enables the
+-    # prefix-KV scheme used by the vendored reference: every rank keeps its own
+-    # contiguous query shard, gathers the full KV and prefixes it with the rows
+-    # preceding the shard.
+-    context_parallel_algo: str = ""
++    # Context parallelism algorithm.  "kvallgather_cp_algo" is the prefix-KV
++    # scheme the DSv4 family uses everywhere: every rank keeps its own contiguous
++    # query shard, gathers the full KV and prefixes it with the rows preceding the
++    # shard (the attention derives the CP offset from cu_q != cu_kv).  Same
++    # provider default as kimi_k3/qwen35/glm52/glm5/glm53_flash; the algorithm is
++    # unused at the default context_parallel_size=1, so this keeps single-rank
++    # behaviour until ``++model.context_parallel_size=N`` shards.
++    context_parallel_algo: str = "kvallgather_cp_algo"
+ 
+     # Same switch family for the language-model kernels.  The names are the plain
+     # ones (no text/vision infix): one switch also covers the vision tower's call
+@@ -205,6 +207,9 @@
+     # the replaced block forward would otherwise skip.
+     # ------------------------------------------------------------------
+     moe_fb_overlap: bool = False
++    # Numerical experiments only: token-id expert choices and constant weights,
++    # invariant to CP partitioning. This intentionally changes the objective.
++    use_fixed_router: bool = False
+ 
+     def finalize(self) -> None:
+         # core_v0.18.0 predates the DSv4 config checks and the MLA derivation;
+@@ -363,7 +368,7 @@
+                 )
+ 
+     def _apply_text_fused_switches(self) -> None:
+-        """Push every text-side fusion switch into its kernel module.
++        """Push text fusion switches and the explicit experiment-router mode.
+ 
+         Idempotent; called from finalize() and provide(), before the layer spec is
+         built (the RMSNorm switch is read there).  The only writer of the flags.
+@@ -374,6 +379,13 @@
+             rope_fused,
+             swiglu_fused,
+         )
++        from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.router import (  # pylint: disable=import-outside-toplevel
++            set_fixed_routing_enabled,
++        )
++
++        if self.use_fixed_router and self.moe_router_force_load_balancing:
++            raise ValueError("model.use_fixed_router requires model.moe_router_force_load_balancing=false.")
++        set_fixed_routing_enabled(self.use_fixed_router)
+ 
+         cp_size = self.context_parallel_size or 1
+         csa_smla_fused.set_fused_enabled(self.use_fused_csa_smla)
+@@ -443,6 +455,7 @@
+         # (idempotent).
+         from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.hyper_connection_layer import (
+             activate_dsv4_mhc_block,
++            restore_dsv4_pipeline_shapes,
+         )
+         from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.mtp import (
+             activate_dsv4_mtp_support,
+@@ -450,6 +463,11 @@
+ 
+         activate_dsv4_mhc_block()
+         activate_dsv4_mtp_support()
++        # MindSpeed's mHC feature patches can land after finalize (they are
++        # installed during config validation); restore the 3-D DSv4 pipeline
++        # shape exchange again immediately before the model is built, otherwise
++        # a PP>1 receiver allocates [s, b, n*C, 0] and mHC/attention see 4-D.
++        restore_dsv4_pipeline_shapes()
+         self._apply_text_fused_switches()
+         return super().provide(
+             pre_process=pre_process,
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/deepseek_v4_flash_step.py b/mindspeed_bridge/models/deepseek_v4_flash/deepseek_v4_flash_step.py
+--- a/mindspeed_bridge/models/deepseek_v4_flash/deepseek_v4_flash_step.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/deepseek_v4_flash_step.py
+@@ -3,9 +3,9 @@
+ # Licensed under the Apache License, Version 2.0.
+ """Training step for DeepSeek-V4-Flash (text).
+ 
+-Batches are plain ``tokens/labels/loss_mask/position_ids``. The ``_step``
+-suffix auto-registers ``STEP_FUNCTIONS`` under
+-``--step_func deepseek_v4_flash_step``.
++Packed batches keep global logical and padded document boundaries while CP
++shards the physical token stream contiguously. The ``_step`` suffix registers
++``STEP_FUNCTIONS`` under ``--step_func deepseek_v4_flash_step``.
+ """
+ 
+ from __future__ import annotations
+@@ -14,32 +14,236 @@
+ from typing import Iterable
+ 
+ import torch
++from megatron.core.packed_seq_params import PackedSeqParams
+ from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
+ from megatron.core.utils import get_model_config
+ 
+ from megatron.bridge.training.losses import create_masked_next_token_loss_function
+ from megatron.bridge.training.state import GlobalState
+ from megatron.bridge.training.utils.pg_utils import get_pg_collection
+-from megatron.bridge.training.vlm_step import get_batch_from_iterator
++from megatron.bridge.training.vlm_step import get_batch_from_iterator, pack_batch_sequences
+ 
+ from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.router import (
+     stash_input_ids,
+ )
+ 
+ 
+-def _cp_shard(tensor, cp_rank, cp_size, dim=1):
++def _cp_shard(tensor, cp_rank, cp_size, dim=-1):
+     """Contiguous context-parallel shard: rank r keeps ``[r*L, (r+1)*L)``.
+ 
+     Contiguous (not zigzag) sharding is what the prefix-KV scheme assumes: the
+-    rows preceding a rank's shard are exactly the prefix it receives, so the
+-    kernel can derive its offset from ``cu_q != cu_kv``.  Slicing
+-    ``position_ids`` the same way keeps the *global* position of every local
+-    token, which is what the rotary table slice for this rank expects.
++    rows preceding a rank's shard are exactly the prefix it receives. Packed
++    boundaries stay global; position_ids retain their document-local values.
+     """
+-    if tensor is None or cp_size <= 1:
++    if cp_size < 1 or not 0 <= cp_rank < cp_size:
++        raise ValueError(f"Invalid CP coordinates: rank={cp_rank}, size={cp_size}.")
++    if tensor is None or cp_size == 1:
+         return tensor
+-    length = tensor.size(dim) // cp_size
++    total = tensor.size(dim)
++    if total == 0 or total % cp_size:
++        raise ValueError(f"DSv4 contiguous CP requires a positive token length divisible by CP: {total} / {cp_size}.")
++    length = total // cp_size
+     return tensor.narrow(dim, cp_rank * length, length).contiguous()
++
++
++def _cp_normalized_loss(output_tensor, loss_function, cp_size, global_loss_tokens):
++    """Normalize one logical microbatch consistently across its CP shards.
++
++    MCore's three-value loss contract divides by the returned token count;
++    DDP subsequently averages gradients over DP*CP. Using each shard's local
++    count would over-weight short/padding-heavy shards. The full mask was
++    available before CP slicing, so no extra collective is needed here.
++    Reporting retains local sums/counts for Bridge's DP*CP metric reduction.
++    Per-token-loss mode bypasses this wrapper: finalize_model_grads already
++    normalizes the summed gradients by the global supervised-token count.
++    """
++    loss, local_tokens, reporting = loss_function(output_tensor)
++    return loss * cp_size, global_loss_tokens.to(dtype=local_tokens.dtype), reporting
++
++
++def _boundary_rows(value, valid_counts, name):
++    """Read CPU collator metadata without treating argmin([0, ...]) as empty."""
++    value = torch.as_tensor(value)
++    if value.ndim == 1:
++        value = value.unsqueeze(0)
++    if value.ndim != 2 or value.is_floating_point() or value.dtype == torch.bool:
++        raise ValueError(f"{name} must be an integer [N] or [B, N] tensor.")
++    counts = None if valid_counts is None else torch.as_tensor(valid_counts).reshape(-1).tolist()
++    if counts is not None and len(counts) != value.size(0):
++        raise ValueError(f"{name} needs one valid boundary count per packed row.")
++    rows = []
++    for index, row in enumerate(value.tolist()):
++        end = next((i for i, item in enumerate(row) if item < 0), len(row))
++        if counts is not None:
++            count = int(counts[index])
++            if count < 0 or count > len(row):
++                raise ValueError(f"Invalid valid boundary count for {name}: {count}.")
++            # Online metadata has no -1 sentinel; a computed argmin is then 0.
++            if count > 0:
++                end = min(end, count)
++        row = row[:end]
++        if len(row) < 2 or row[0] != 0 or any(b < a for a, b in zip(row, row[1:])):
++            raise ValueError(f"{name} must start at zero and contain nondecreasing document boundaries.")
++        rows.append(row)
++    return rows
++
++
++def _prepare_packed_batch(batch):
++    """Merge physical packed rows, preserving separate logical token counts."""
++    tokens = batch["tokens"]
++    if tokens.ndim != 2:
++        raise ValueError("DSv4 packed tokens must have shape [B, S].")
++    batch_size, width = tokens.shape
++    padded_rows = _boundary_rows(batch["cu_seqlens"], batch.get("cu_seqlens_argmin"), "cu_seqlens")
++    if len(padded_rows) != batch_size:
++        raise ValueError("Packed metadata must contain one boundary row per physical token row.")
++    unpadded = batch.get("cu_seqlens_unpadded")
++    logical_rows = None
++    if unpadded is not None:
++        logical_rows = _boundary_rows(
++            unpadded, batch.get("cu_seqlens_unpadded_argmin"), "cu_seqlens_unpadded"
++        )
++        if len(logical_rows) != batch_size:
++            raise ValueError("Logical and padded packed metadata must have the same row count.")
++
++    padded, logical = [0], [0]
++    max_length = 0
++    positions, valid_masks = [], []
++    for index, physical in enumerate(padded_rows):
++        if width == 0 or physical[-1] != width:
++            raise ValueError("The final padded boundary must equal the physical row width; tails cannot be dropped.")
++        lengths = [b - a for a, b in zip(physical, physical[1:])]
++        max_length = max(max_length, max(lengths))
++        offset = padded[-1]
++        padded.extend(offset + end for end in physical[1:])
++        if logical_rows is not None:
++            real = logical_rows[index]
++            # pad_cu_seqlens can append duplicate physical endpoints for graphs.
++            if len(real) < len(physical) and all(end == physical[len(real) - 1] for end in physical[len(real) :]):
++                real = real + [real[-1]] * (len(physical) - len(real))
++            if len(real) != len(physical) or any(
++                b - a > capacity for a, b, capacity in zip(real, real[1:], lengths)
++            ):
++                raise ValueError("Each logical document length must fit its corresponding physical padded segment.")
++            offset = logical[-1]
++            logical.extend(offset + end for end in real[1:])
++        valid_lengths = lengths if logical_rows is None else [b - a for a, b in zip(real, real[1:])]
++        for capacity, valid_length in zip(lengths, valid_lengths):
++            valid = torch.arange(capacity, device=tokens.device) < valid_length
++            valid_masks.append(valid)
++            positions.append(torch.arange(capacity, device=tokens.device).masked_fill(~valid, 0))
++
++    for name in ("tokens", "labels", "loss_mask", "position_ids"):
++        value = batch.get(name)
++        if value is not None:
++            if value.ndim != 2 or tuple(value.shape) != (batch_size, width):
++                raise ValueError(f"Packed field {name!r} must match tokens [B, S].")
++            batch[name] = value.reshape(1, batch_size * width).contiguous()
++    # The boundary contract is authoritative, including for collators that
++    # supplied globally increasing position_ids or nonzero padding loss masks.
++    batch["position_ids"] = torch.cat(positions).unsqueeze(0)
++    if batch.get("loss_mask") is not None:
++        batch["loss_mask"] = batch["loss_mask"].masked_fill(~torch.cat(valid_masks).unsqueeze(0), 0)
++    attention_mask = batch.get("attention_mask")
++    if attention_mask is not None and attention_mask.ndim != 1:
++        raise ValueError("Pre-packed DSv4 uses document boundaries, not an explicit attention matrix.")
++    batch["attention_mask"] = None  # SFT collators may supply a one-dimensional placeholder.
++    batch["cu_seqlens"] = torch.tensor(padded, dtype=torch.int32, device=tokens.device)
++    batch["cu_seqlens_argmin"] = torch.tensor([len(padded)], dtype=torch.int64)
++    if logical_rows is not None:
++        batch["cu_seqlens_unpadded"] = torch.tensor(logical, dtype=torch.int32, device=tokens.device)
++        batch["cu_seqlens_unpadded_argmin"] = torch.tensor([len(logical)], dtype=torch.int64)
++    supplied_max = batch.get("max_seqlen")
++    if supplied_max is not None:
++        max_length = max(max_length, int(torch.as_tensor(supplied_max).max().item()))
++    batch["max_seqlen"] = torch.tensor([max_length], dtype=torch.int32)
++
++
++def _pack_text_batch(batch, cp_size):
++    """Pack ordinary text rows before loading them onto each pipeline stage."""
++    tokens = batch["tokens"]
++    padding_mask = batch.get("_padding_mask")
++    attention_mask = batch.get("attention_mask")
++    if padding_mask is None and attention_mask is not None and attention_mask.ndim == 2:
++        padding_mask = attention_mask
++    if padding_mask is None and batch.get("token_count") is not None:
++        # GPTSFTDataset's count includes the token removed when shifting labels.
++        counts = torch.as_tensor(batch["token_count"], device=tokens.device).reshape(-1)
++        if counts.numel() != tokens.size(0) or bool(counts.lt(1).any()):
++            raise ValueError("SFT token_count must contain one positive pre-shift length per row.")
++        lengths = (counts - 1).clamp(max=tokens.size(-1))
++        padding_mask = torch.arange(tokens.size(-1), device=tokens.device).unsqueeze(0) < lengths.unsqueeze(-1)
++    if padding_mask is None:
++        # Without an explicit length contract, keep all tokens, including EOS.
++        # loss_mask cannot identify padding: prompts also have zero loss.
++        padding_mask = torch.ones_like(tokens, dtype=torch.bool)
++    else:
++        padding_mask = padding_mask.to(device=tokens.device, dtype=torch.bool)
++    if padding_mask.shape != tokens.shape:
++        raise ValueError("Online text packing requires a right-padding mask matching tokens [B, S].")
++    lengths = padding_mask.sum(dim=-1)
++    expected_mask = torch.arange(tokens.size(-1), device=tokens.device).unsqueeze(0) < lengths.unsqueeze(-1)
++    if padding_mask.shape != tokens.shape or not torch.equal(padding_mask, expected_mask):
++        raise ValueError("Online text packing requires a right-padding mask matching tokens [B, S].")
++    if not bool(lengths.gt(0).any()):
++        raise ValueError("Cannot pack an empty DSv4 text batch.")
++    position_ids = batch.get("position_ids")
++    if position_ids is None:
++        position_ids = torch.arange(tokens.size(-1), device=tokens.device).expand_as(tokens)
++    (
++        batch["tokens"],
++        batch["labels"],
++        batch["loss_mask"],
++        batch["attention_mask"],
++        batch["position_ids"],
++        boundaries,
++        _,
++    ) = pack_batch_sequences(
++        tokens=tokens,
++        labels=batch.get("labels"),
++        loss_mask=batch.get("loss_mask"),
++        attention_mask=attention_mask,
++        position_ids=position_ids,
++        pad_token_id=0,
++        pad_to_multiple_of=1,
++        padding_mask=padding_mask,
++    )
++    batch["cu_seqlens_unpadded"] = boundaries.clone()
++    # Only the global physical stream needs CP alignment, not each document.
++    padding = (-batch["tokens"].size(-1)) % cp_size
++    if padding:
++        for name, fill in (("tokens", 0), ("labels", -100), ("loss_mask", 0), ("position_ids", 0)):
++            value = batch.get(name)
++            if value is not None:
++                batch[name] = torch.nn.functional.pad(value, (0, padding), value=fill)
++        boundaries = boundaries.clone()
++        boundaries[-1] += padding
++    batch["cu_seqlens"] = boundaries
++    batch["cu_seqlens_argmin"] = torch.tensor([boundaries.numel()], dtype=torch.int64)
++    batch["cu_seqlens_unpadded_argmin"] = torch.tensor([boundaries.numel()], dtype=torch.int64)
++    batch["max_seqlen"] = (boundaries[1:] - boundaries[:-1]).max().reshape(1).cpu()
++
++
++def _packed_seq_params(batch):
++    """Build the global THD/TND contract shared by text and vision steps."""
++    padded = batch.get("cu_seqlens")
++    if padded is None:
++        return None
++    logical = batch.get("cu_seqlens_unpadded")
++    if logical is None:
++        logical = padded
++    max_seqlen = int(batch["max_seqlen"].item())
++    # Keep GLOBAL boundaries under CP: attention intersects documents with
++    # the local query shard and gathers each document's causal KV prefix.
++    return PackedSeqParams(
++        qkv_format="thd",
++        cu_seqlens_q=logical,
++        cu_seqlens_kv=logical,
++        cu_seqlens_q_padded=padded,
++        cu_seqlens_kv_padded=padded,
++        max_seqlen_q=max_seqlen,
++        max_seqlen_kv=max_seqlen,
++    )
+ 
+ 
+ def forward_step(
+@@ -59,32 +263,50 @@
+ 
+     state.timers("batch-generator", log_level=2).start()
+     with state.straggler_timer(bdata=True):
++        raw_batch = dict(next(data_iterator))
++        if raw_batch.get("tokens") is None:
++            raw_batch["tokens"] = raw_batch.get("input_ids")
++        raw_batch.pop("input_ids", None)
++        if raw_batch.get("cu_seqlens") is None and getattr(state.cfg.dataset, "pack_sequences_in_batch", False):
++            _pack_text_batch(raw_batch, cp_size)
++        if raw_batch.get("cu_seqlens") is not None:
++            _prepare_packed_batch(raw_batch)
+         batch = get_batch_from_iterator(
+-            data_iterator,
++            iter((raw_batch,)),
+             (getattr(config, "mtp_num_layers", None) or 0) > 0,
+             getattr(state.cfg.dataset, "skip_getting_attention_mask_from_dataset", True),
+             is_first_pp_stage=is_pp_first_stage(pg_collection.pp),
+             is_last_pp_stage=is_pp_last_stage(pg_collection.pp),
+         )
++        # The VLM loader preserves tokens on every PP stage but filters out
++        # unpadded metadata. Restore it explicitly without changing that loader.
++        if raw_batch.get("cu_seqlens_unpadded") is not None:
++            batch["cu_seqlens_unpadded"] = raw_batch["cu_seqlens_unpadded"].to(
++                device=batch["tokens"].device, non_blocking=True
++            )
+     state.timers("batch-generator").stop()
+ 
+-    tokens = batch.get("tokens") if batch.get("tokens") is not None else batch.get("input_ids")
++    tokens = batch.get("tokens")
+     labels = batch.get("labels")
+     loss_mask = batch.get("loss_mask")
+     attention_mask = batch.get("attention_mask")
+     position_ids = batch.get("position_ids")
+-    cu_seqlens = batch.get("cu_seqlens")
+-
+-    if cu_seqlens is not None:
+-        raise NotImplementedError("DeepSeek-V4-Flash does not currently support packed sequences")
+-
++    packed_seq_params = _packed_seq_params(batch)
++
++    global_loss_tokens = None if loss_mask is None else loss_mask.sum().detach()
+     if cp_size > 1:
+         # Sequence-parallel style sharding of the batch; the attention gathers
+         # the full KV back (prefix-KV context parallelism).
+         tokens = _cp_shard(tokens, cp_rank, cp_size)
+         labels = _cp_shard(labels, cp_rank, cp_size)
+         loss_mask = _cp_shard(loss_mask, cp_rank, cp_size)
+-        attention_mask = _cp_shard(attention_mask, cp_rank, cp_size)
++        if attention_mask is not None:
++            if attention_mask.ndim >= 3:
++                # Explicit [B, ..., Q, K] masks shard Q, retaining prefix K.
++                attention_mask = _cp_shard(attention_mask, cp_rank, cp_size, dim=-2)
++                attention_mask = attention_mask[..., : (cp_rank + 1) * tokens.size(-1)].contiguous()
++            else:
++                attention_mask = _cp_shard(attention_mask, cp_rank, cp_size)
+         position_ids = _cp_shard(position_ids, cp_rank, cp_size)
+ 
+     forward_args = {
+@@ -93,6 +315,7 @@
+         "loss_mask": loss_mask,
+         "attention_mask": attention_mask,
+         "position_ids": position_ids,
++        "packed_seq_params": packed_seq_params,
+     }
+ 
+     with state.straggler_timer:
+@@ -107,6 +330,13 @@
+         state.cfg.rerun_state_machine.check_for_nan_in_loss,
+         state.cfg.rerun_state_machine.check_for_spiky_loss,
+     )
++    if cp_size > 1 and global_loss_tokens is not None and not getattr(config, "calculate_per_token_loss", False):
++        loss_function = partial(
++            _cp_normalized_loss,
++            loss_function=loss_function,
++            cp_size=cp_size,
++            global_loss_tokens=global_loss_tokens,
++        )
+     return output_tensor, loss_function
+ 
+ 
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py
+@@ -29,6 +29,10 @@
+ )
+ from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash import rmsnorm_fused
+ from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.ops import group_offload
++from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.packed_seq import (
++    get_local_position_ids,
++    get_packed_layout,
++)
+ from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.rope_utils import apply_rotary_pos_emb
+ 
+ 
+@@ -142,8 +146,8 @@
+                     f"{ratio_idx + 1} entries, got {len(self.config.csa_compress_ratios)}."
+                 )
+             compress_ratio = self.config.csa_compress_ratios[ratio_idx]
+-        use_compressed_yarn = compress_ratio > 1
+-        rope_base = self.config.csa_compress_rotary_base if use_compressed_yarn else self.config.rotary_base
++        use_compressed_yarn = compress_ratio > 1 or (compress_ratio <= 1 and __import__("os").environ.get("DSV4_UNCOMPRESSED_YARN_ALIGNMENT") == "1")
++        rope_base = self.config.csa_compress_rotary_base if compress_ratio > 1 else self.config.rotary_base
+         self._dsv4_compress_ratio = compress_ratio
+         self._dsv4_rope_base = rope_base
+         self._dsv4_uses_yarn_rope = use_compressed_yarn
+@@ -231,6 +235,22 @@
+             # linear_proj to save the original input tensors to avoid the extra memory usage of
+             # the quantized tensor.
+             set_save_original_input(self.linear_proj)
++
++    def _local_rotary_embedding(self, local_seq_len, device, packed_seq_params=None):
++        """Use one position convention for Q, KV and the inverse output rotation."""
++        cp_size = self.pg_collection.cp.size()
++        cp_rank = self.pg_collection.cp.rank()
++        if packed_seq_params is None:
++            table_len = local_seq_len * cp_size
++            result = self.rotary_pos_emb(table_len, packed_seq=True)
++            table = result[0] if isinstance(result, tuple) else result
++            return table.narrow(0, cp_rank * local_seq_len, local_seq_len)
++        layout = get_packed_layout(packed_seq_params, local_seq_len * cp_size)
++        table_len = max(1, max((end - start for start, end, _ in layout.segments), default=0))
++        result = self.rotary_pos_emb(table_len, packed_seq=True)
++        table = result[0] if isinstance(result, tuple) else result
++        positions = get_local_position_ids(packed_seq_params, local_seq_len, self.pg_collection.cp, device)
++        return table.index_select(0, positions)
+ 
+     def forward(
+         self,
+@@ -257,7 +277,8 @@
+         assert inference_context is None and inference_params is None, (
+             "Inference is not supported for DSv4HybridAttention."
+         )
+-        assert packed_seq_params is None, "Packed sequence is not supported for DSv4HybridAttention."
++        if packed_seq_params is not None and hidden_states.size(1) != 1:
++            raise ValueError("DSv4 packed attention expects hidden states [T_local, 1, H].")
+ 
+         # =====================
+         # Query, Key, and Value
+@@ -265,7 +286,7 @@
+         # Get the query, key and value tensors based on the type of attention -
+         # self or cross attn.
+         query, key, value, q_compressed, kv_compressed = self.get_query_key_value_tensors(
+-            hidden_states, key_value_states, position_ids, None, inference_context=inference_context
++            hidden_states, key_value_states, position_ids, packed_seq_params, inference_context=inference_context
+         )
+ 
+         # NOTE: TE can only accept contiguous tensors for MLA
+@@ -284,7 +305,7 @@
+                 key,
+                 value,
+                 attention_mask,
+-                packed_seq_params=None,
++                packed_seq_params=packed_seq_params,
+                 x=hidden_states,
+                 qr=q_compressed,
+             )
+@@ -300,25 +321,11 @@
+         n_heads = self.num_attention_heads_per_partition
+         pos_dim = self.config.qk_pos_emb_head_dim
+         core_attn_out = core_attn_out.view(seq_len, core_attn_out.size(1), n_heads, -1)
+-        # RoPE table.  Under context parallelism the table must cover the GLOBAL
+-        # sequence (this rank's tokens sit at global positions r*L .. (r+1)*L-1)
+-        # and be sliced CONTIGUOUSLY — mcore's own CP slice is zigzag (it pairs
+-        # the head and tail chunks), which does not match the prefix-KV CP
+-        # layout.  ``packed_seq=True`` suppresses mcore's slice so we can take
+-        # the contiguous one ourselves; with cp_size==1 nothing changes.
+-        cp_size = self.pg_collection.cp.size()
+-        cp_rank = self.pg_collection.cp.rank()
+-        rope_seqlen = seq_len * cp_size
+         # DSv4 reference (DS-Inf) RoPE is pure rotation (norm-preserving). Yarn's
+         # concentration factor (mscale) is NOT part of the DSv4 model contract --
+         # the model relies on Q/KV RMS-norm + unit-magnitude rotation. Force 1.0.
+         mscale = 1.0
+-        if self._dsv4_uses_yarn_rope:
+-            rotary_pos_emb, _ = self.rotary_pos_emb(rope_seqlen, packed_seq=True)
+-        else:
+-            rotary_pos_emb = self.rotary_pos_emb(rope_seqlen, packed_seq=True)
+-        if cp_size > 1:
+-            rotary_pos_emb = rotary_pos_emb.narrow(0, cp_rank * seq_len, seq_len)
++        rotary_pos_emb = self._local_rotary_embedding(seq_len, core_attn_out.device, packed_seq_params)
+         content_part, rot_part = torch.split(core_attn_out, [core_attn_out.size(-1) - pos_dim, pos_dim], dim=-1)
+         rot_part = apply_rotary_pos_emb(
+             rot_part,
+@@ -468,7 +475,8 @@
+         # s = sequence length, b = batch size, h = hidden size, n = num attention heads
+         # Attention heads [s, b, n*h]
+         assert hidden_states.ndim == 3, f"hidden_states should be 3D, [s, b, n*h], got {hidden_states.ndim}D"
+-        assert packed_seq_params is None, "Packed sequence is not supported for DSv4HybridAttention."
++        if packed_seq_params is not None and hidden_states.size(1) != 1:
++            raise ValueError("DSv4 packed attention expects hidden states [T_local, 1, H].")
+ 
+         assert inference_context is None and inference_params is None, (
+             "Inference is not supported for DSv4HybridSelfAttention."
+@@ -477,29 +485,14 @@
+         # =========================================
+         # Prepare RoPE and seqlen related params
+         # =========================================
+-        rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
+-            inference_context, None, hidden_states, self.config, None
+-        )
+-
+         # rotary_pos_emb:[s, b, 1, 64]
+         # DSv4 reference (DS-Inf) RoPE is pure rotation (norm-preserving). Yarn's
+         # concentration factor (mscale) is NOT part of the DSv4 model contract --
+         # the model relies on Q/KV RMS-norm + unit-magnitude rotation. Force 1.0.
+         mscale = 1.0
+-        # ``get_rotary_seq_len`` already scales by cp (the table spans the GLOBAL
+-        # sequence); take this rank's CONTIGUOUS slice rather than mcore's zigzag
+-        # one — the prefix-KV CP layout assumes rank r owns rows [r*L, (r+1)*L).
+-        cp_size = self.pg_collection.cp.size()
+-        cp_rank = self.pg_collection.cp.rank()
+-        local_seq_len = hidden_states.size(0)
+-        if self._dsv4_uses_yarn_rope:
+-            rotary_pos_emb, _ = self.rotary_pos_emb(rotary_seq_len, packed_seq=True)
+-            if cp_size > 1:
+-                rotary_pos_emb = rotary_pos_emb.narrow(0, cp_rank * local_seq_len, local_seq_len)
+-        else:
+-            rotary_pos_emb = self.rotary_pos_emb(rotary_seq_len, packed_seq=True)
+-            if cp_size > 1:
+-                rotary_pos_emb = rotary_pos_emb.narrow(0, cp_rank * local_seq_len, local_seq_len)
++        rotary_pos_emb = self._local_rotary_embedding(
++            hidden_states.size(0), hidden_states.device, packed_seq_params
++        )
+ 
+         # =========================================
+         # QKV down projection and layernorm
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
+@@ -6,6 +6,8 @@
+ # design (they share the CSA dataclasses); the module length is intentional.
+ # pylint: disable=too-many-lines
+ import copy
++import os
++import torch.nn.functional as F
+ from dataclasses import dataclass
+ from functools import lru_cache
+ from typing import Optional, Protocol, Tuple, Union
+@@ -23,6 +25,7 @@
+ from megatron.core.typed_torch import apply_module, not_none
+ from megatron.core.utils import nvtx_range_pop, nvtx_range_push
+ from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash import csa_smla_fused
++from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.csa_kvallgather_context_parallel import forward_csa_kvallgather
+ from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.dsa import (
+     DSAIndexerLossAutoScaler,
+     DSAIndexerLossLoggingHelper,
+@@ -35,6 +38,7 @@
+     mark_keep_in_fp32,
+ )
+ from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.rope_utils import apply_rotary_pos_emb
++from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.packed_seq import get_packed_layout
+ 
+ #: Bit-exact determinism status for the eager CSA operations introduced here.
+ #: The operations use CUDA reductions and indexed accumulation, but bit-exact
+@@ -419,7 +423,10 @@
+             ws = torch.arange(window, device=g.device)[None, :]
+             tri = ws <= qs + q0  # valid slot w<=p -> position w
+             contrib = (g[:, :qmax, :window, :] * tri[None, ..., None].to(g.dtype)).sum(dim=1)
+-            dw[:, : min(qmax, window)] += contrib[:, : min(qmax, window)]
++            # Local query row q has document position q0+q. Its compacted
++            # window therefore reaches key q0+qmax-1, not just qmax-1.
++            prefix_keys = min(q0 + qmax, window)
++            dw[:, :prefix_keys] += contrib[:, :prefix_keys]
+         out = dw
+         if n_cmp > 0:
+             # compressed rows attend every causally valid query; masked slots
+@@ -530,6 +537,29 @@
+     return output.reshape(sq, b, np_ * hn)
+ 
+ 
++def _flash_rounding_attention(query, kv_full, attn_sink, topk_indices, softmax_scale, ori_len=None):
++    # Flash MLA stores unnormalized exponentials in BF16 before its FP32 PV reduction.
++    if query.dtype != torch.bfloat16 or kv_full.dtype != torch.bfloat16:
++        raise ValueError("Flash attention alignment requires BF16 Q/KV")
++    sq, batch, heads, dim = query.shape
++    ori_len = sq if ori_len is None else ori_len
++    if ori_len != sq:
++        raise ValueError("Flash attention alignment currently requires CP1")
++    width = topk_indices.shape[-1]
++    values = _StructuredKVGather.apply(kv_full.float(), topk_indices, ori_len)
++    q = query.float().permute(1, 0, 3, 2).contiguous().reshape(batch * sq, dim, heads)
++    scores = torch.bmm(values.reshape(batch * sq, width, dim), q).reshape(batch, sq, width, heads)
++    scores = (scores * softmax_scale).masked_fill((topk_indices < 0).unsqueeze(-1), -float("inf"))
++    maximum = scores.amax(dim=2, keepdim=True)
++    exponential = (scores - maximum).exp()
++    sink = attn_sink.float().view(1, 1, 1, heads)
++    denominator = exponential.sum(dim=2) + (sink - maximum).exp().squeeze(2)
++    weights = exponential.to(torch.bfloat16).float().reshape(batch * sq, width, heads).transpose(1, 2).contiguous()
++    numerator = torch.bmm(weights, values.reshape(batch * sq, width, dim)).reshape(batch, sq, heads, dim)
++    output = numerator / denominator.unsqueeze(-1)
++    return output.permute(1, 0, 2, 3).reshape(sq, batch, heads * dim).to(query.dtype)
++
++
+ def unfused_compressed_sparse_attn(
+     query: torch.Tensor,
+     kv_full: torch.Tensor,
+@@ -562,6 +592,8 @@
+     Returns:
+         output:       [sq, b, np * hn]
+     """
++    if os.environ.get("DSV4_ATTENTION_FLASH_ALIGNMENT") == "1":
++        return _flash_rounding_attention(query, kv_full, attn_sink, topk_indices, softmax_scale, ori_len)
+     sq, b, np_, hn = query.size()
+     if attn_sink.ndim != 1 or attn_sink.numel() != np_:
+         raise ValueError(
+@@ -841,6 +873,12 @@
+     def _project(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+         """Project compressor values and gates outside any enclosing FP8 context."""
+         with get_fp8_disabled_context(self.config):
++            if os.environ.get("DSV4_COMPRESSOR_FP32_ALIGNMENT") == "1":
++                if x.dtype != torch.bfloat16 or self.config.context_parallel_size != 1:
++                    raise ValueError("Compressor FP32 alignment requires BF16 CP1 input")
++                # Keep the projection result through pooling, norm and RoPE in FP32.
++                return (F.linear(x.float(), self.linear_wkv.weight.float()),
++                        F.linear(x.float(), self.linear_wgate.weight.float()))
+             kv, _ = self.linear_wkv(x)
+             score, _ = self.linear_wgate(x)
+         return kv, score
+@@ -870,7 +908,8 @@
+             kv = self._overlap_transform(kv, fill_value=0)
+             score = self._overlap_transform(score, fill_value=float("-inf"))
+ 
+-        return _pool_compressor_values(kv, score, x.dtype)  # [n_compressed, b, head_dim]
++        output_dtype = torch.float32 if os.environ.get("DSV4_COMPRESSOR_FP32_ALIGNMENT") == "1" else x.dtype
++        return _pool_compressor_values(kv, score, output_dtype)  # [n_compressed, b, head_dim]
+ 
+     def forward(self, x: torch.Tensor) -> Optional[torch.Tensor]:
+         """Compress hidden states into shorter KV sequence.
+@@ -908,6 +947,9 @@
+             ratio=ratio,
+             cp_group=self.pg_collection.cp,
+         )
++
++        if os.environ.get("DSV4_COMPRESSOR_FP32_ALIGNMENT") == "1":
++            kv = kv.to(x.dtype)
+ 
+         if self.rotate:
+             kv = rotate_activation(kv)
+@@ -1115,7 +1157,22 @@
+         q, k, weights = self.forward_before_topk(x, qr, x_cp_prefix, q_offset)
+         nvtx_range_push("indexer_qk_topk")
+         effective_topk = min(self.index_topk, k.size(0))
+-        _, topk_indices = fused_qk_topk_naive(q, k, weights, effective_topk, mask, scores_required=False)
++        # Under CP the fused indexer arm is covered only for a query shard that
++        # starts at the document's first token: the op has no query-offset input, so
++        # a shard beginning mid-document stays eager (see csa_indexer_fused).
++        cp_size = self.pg_collection.cp.size()
++        indexer_ratio = getattr(self, "compress_ratio", 0)
++        explicit_cp = cp_size > 1 and q_offset == 0 and indexer_ratio > 1
++        _, topk_indices = fused_qk_topk_naive(
++            q,
++            k,
++            weights,
++            effective_topk,
++            mask,
++            scores_required=False,
++            compression_ratio=indexer_ratio if explicit_cp else None,
++            q_offset=0,
++        )
+         nvtx_range_pop("indexer_qk_topk")
+         nvtx_range_pop("indexer")
+         return None, topk_indices
+@@ -1302,10 +1359,15 @@
+         Returns:
+             output: [sq, b, np * v_head_dim]
+         """
+-        if attention_mask is not None:
++        dense_vision_bounds = (
++            attention_mask is not None and attention_mask.dtype == torch.int32
++            and attention_mask.shape == (query.size(1), query.size(0), 2)
++            and packed_seq_params is None and self.pg_collection.cp.size() == 1
++        )
++        if attention_mask is not None and not dense_vision_bounds:
+             raise ValueError(
+                 "CompressedSparseAttention supports only an implicit causal mask in the "
+-                "native SBHD slice; padding and document-boundary masks are not supported."
++                "native SBHD slice; use PackedSeqParams for padding and document boundaries."
+             )
+         if query.ndim != 4:
+             raise ValueError(
+@@ -1317,36 +1379,36 @@
+                 "attention sink slice "
+                 f"({self.num_attention_heads_per_partition}), got {query.size(2)}."
+             )
++        # context_parallel_size > 1 enables CP; packing also uses document dispatch.
++        if self.pg_collection.cp.size() > 1 or packed_seq_params is not None:
++            return forward_csa_kvallgather(self, query, key, x, qr, packed_seq_params)
++
++        x_prefix = not_none(x) if self.compress_ratio > 1 else None
++        vision_window = None
++        if dense_vision_bounds:
++            start, end = attention_mask.unbind(-1)
++            rows = torch.arange(query.size(0), dtype=torch.int32, device=query.device)
++            causal_left = (rows - self.window_size + 1).clamp_min(0)
++            left = torch.where(start >= 0, torch.minimum(causal_left, start), causal_left)
++            right = torch.maximum(rows, end)
++            width = int((right - left + 1).max().item())
++            offsets = torch.arange(width, dtype=torch.int32, device=query.device)
++            keys = left.unsqueeze(-1) + offsets
++            vision_window = keys.masked_fill(keys > right.unsqueeze(-1), -1).contiguous()
++        return self._forward_sequence(query, key.squeeze(-2), x, qr, x_prefix, vision_window=vision_window)
++
++    def _forward_sequence(self, query, kv, x, qr, x_prefix, loss_weight=1.0, vision_window=None):
++        """One document's local queries and complete causal prefix; no collectives.
++
++        Global packed boundaries are consumed by _forward_packed. These buffers
++        now contain just one document: the compressor starts at document offset
++        zero, and the SMLA adapter builds cu_q=[0, sq], cu_ori=[0, ori_len],
++        cu_cmp=[0, floor(ori_len / ratio)]. Their difference is the query's
++        document-relative start, including cuts inside a compression window.
++        """
+         nvtx_range_push("compressed_sparse_attn")
+-        assert packed_seq_params is None, "Packed sequence not supported for CompressedSparseAttention"
+-
+         sq, b, np, hn = query.size()
+-
+-        # Context parallelism (prefix-KV): rank r owns the contiguous query shard
+-        # [r*L, (r+1)*L) and attends to the KV of the whole prefix [0, (r+1)*L) —
+-        # the smla kernel derives the CP offset from cu_q != cu_kv.  The shards are
+-        # contiguous, so an all-gather concatenates them in global order and the
+-        # prefix is simply the first (r+1)*L rows.
+-        cp_size = self.pg_collection.cp.size()
+-        cp_rank = self.pg_collection.cp.rank()
+-        ori_len = sq * (cp_rank + 1) if cp_size > 1 else sq
+-
+-        # --- Step 1: Prepare single-head KV (squeeze singleton head dim) ---
+-        kv = key.squeeze(-2)  # [sq, b, 1, v_head_dim] -> [sq, b, v_head_dim]
+-        if cp_size > 1:
+-            kv = gather_from_sequence_parallel_region(kv, group=self.pg_collection.cp)[:ori_len]
+-
+-        # --- Step 2: Compression ---
+-        # The gathered prefix hidden state is needed twice (attention compressor
+-        # and indexer compressor), so gather once. Dense (ratio<=1) layers have
+-        # neither, and must not pay the gather.
+-        x_prefix = None
+-        if self.compress_ratio > 1:
+-            x_prefix = not_none(x)
+-            if cp_size > 1:
+-                # The compressed rows must cover the whole prefix, so the
+-                # compressors run on the gathered prefix, not on the local shard.
+-                x_prefix = gather_from_sequence_parallel_region(x_prefix, group=self.pg_collection.cp)[:ori_len]
++        ori_len = kv.size(0)
+         if self.compressor is not None and self.compress_ratio > 1:
+             compressed_kv = apply_module(self.compressor)(x_prefix)  # [n_compressed, b, v_head_dim]
+             if compressed_kv is not None:
+@@ -1364,10 +1426,18 @@
+         # shard is the tail of this rank's prefix, so every index table below
+         # (window band, compressed causal thresholds) is built in the global
+         # position space; CP=1 gives q_offset = 0, i.e. the historical tables.
+-        q_offset = ori_len - sq if cp_size > 1 else 0
++        q_offset = ori_len - sq
++        # Context parallelism: the fused indexer top-k is covered only when this
++        # shard starts at the document's first token.  A shard that begins
++        # mid-document (at most one document per CP rank) stays eager -- the op has
++        # no query-offset input, so its compressed-causal mask would be wrong.
++        cp_size = self.pg_collection.cp.size()
++        explicit_indexer_cp = cp_size > 1 and q_offset == 0 and self.compress_ratio > 1
+ 
+         # --- Step 3: Window indices ---
+-        window_idxs = get_window_topk_idxs(self.window_size, b, sq, query.device, q_offset)
++        window_idxs = vision_window
++        if window_idxs is None:
++            window_idxs = get_window_topk_idxs(self.window_size, b, sq, query.device, q_offset)
+ 
+         # --- Step 4: Compressed indices ---
+         indexer_loss = None
+@@ -1419,7 +1489,13 @@
+                         self.config.calculate_per_token_loss,
+                         True,
+                         non_compressed_lse,
++                        self.compress_ratio if explicit_indexer_cp else None,
++                        0,
+                     )
++                    # The provider's zero-coefficient skip returns no auxiliary
++                    # loss. Keep its discrete top-k without attaching a loss.
++                    if indexer_loss is not None:
++                        indexer_loss = indexer_loss * loss_weight
+                     if indexer_loss_coeff > 0:
+                         DSAIndexerLossLoggingHelper.save_loss_to_tracker(
+                             loss=indexer_loss,
+@@ -1469,7 +1545,7 @@
+             self.attn_sink.float(),
+             topk_idxs,
+             self.softmax_scale,
+-            ori_len if cp_size > 1 else None,
++            ori_len if ori_len != sq else None,
+         )
+         nvtx_range_pop("sparse_attn_kernel")
+ 
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_indexer_fused.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_indexer_fused.py
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_indexer_fused.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_indexer_fused.py
+@@ -86,12 +86,15 @@
+     return _ops() is not None
+ 
+ 
+-def _geometry_ok(q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor) -> bool:
++def _geometry_ok(q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor, explicit_prefix: bool = False) -> bool:
+     """The op's hard shape/dtype constraints; anything else stays on the eager path."""
+     return bool(
+-        # Under CP the compressed K spans the whole prefix while q covers the local
+-        # shard only, so the op's cmp_ratio inference would mis-mask.
+-        _CP_SIZE <= 1
++        # Context parallelism needs the caller's explicit compression geometry: the
++        # compressed K spans the whole document prefix while q covers the local query
++        # shard only, so the cmp_ratio this op would infer from ``sq // sk`` is wrong.
++        # With ``compression_ratio``/``q_offset`` passed (explicit_prefix=True) the
++        # same op shape is covered for a query shard that starts at the document head.
++        (_CP_SIZE <= 1 or explicit_prefix)
+         and q.dim() == 4
+         and k.dim() == 3
+         and weights.dim() == 3
+@@ -142,6 +145,8 @@
+     key_positions: Optional[torch.Tensor] = None,
+     use_relu: bool = True,
+     scores_required: bool = True,
++    compression_ratio: int | None = None,
++    q_offset: int = 0,
+ ) -> Optional[Tuple[Optional[torch.Tensor], torch.Tensor]]:
+     """Fused counterpart of ``dsa.fused_qk_topk_naive`` -- same signature, same pair.
+ 
+@@ -162,8 +167,9 @@
+     ops = _ops()
+     if ops is None:
+         return None
+-    # The op hard-codes the ReLU; without it the fused indices would silently differ.
+-    if not use_relu or not _geometry_ok(q, k, weights):
++    # The op hard-codes the ReLU; without it the fused indices would silently
++    # differ from the eager ones, so that call shape is not covered.
++    if not use_relu or not _geometry_ok(q, k, weights, compression_ratio is not None):
+         return None
+     lightning_indexer, lightning_indexer_metadata = ops
+ 
+@@ -181,9 +187,25 @@
+ 
+     # cmp_ratio is only used with mask_mode == 3 (compressed causal mask).
+     use_causal = mask is not None
+-    cmp_ratio = 1 if sk == sq else max(1, sq // sk) if sq % sk == 0 else 1
++    if compression_ratio is not None:
++        # Context parallelism: the caller passes the layer's compression ratio for a
++        # query shard that starts at the document's first token.  The op has **no
++        # query-position-offset input**: mask_mode=3 derives the compressed-causal
++        # threshold from the query row index inside the sequence, so a shard that
++        # begins mid-document would be masked as if it began at position 0.  Those
++        # calls stay eager (at most one document per CP rank); do not try to encode
++        # the offset in cmp_residual_k, which is only the incomplete tail window.
++        cmp_ratio = int(compression_ratio)
++        if int(q_offset) != 0:
++            return None
++        if not 1 <= cmp_ratio <= 128 or sk != sq // cmp_ratio:
++            return None
++        residual = sq % cmp_ratio
++    else:
++        cmp_ratio = 1 if sk == sq else max(1, sq // sk) if sq % sk == 0 else 1
++        residual = 0
+     mask_mode = 3 if use_causal and cmp_ratio > 1 else 0
+-    if mask_mode == 3 and sq % cmp_ratio != 0:
++    if compression_ratio is None and mask_mode == 3 and sq % cmp_ratio != 0:
+         return None
+ 
+     # Layout conversion to the op's BSND contract.  k must be a *packed* buffer:
+@@ -195,13 +217,14 @@
+     w4 = weights.permute(1, 0, 2).contiguous().float()  # [b, sq, nh]
+     # The op prototype wants q/k BF16 with weights FP32 (EZ1009 otherwise).
+ 
+-    key = (bsz, sq, sk, nh, topk, mask_mode, cmp_ratio)
++    key = (bsz, sq, sk, nh, topk, mask_mode, cmp_ratio, residual)
+     metadata = _META_CACHE.get(key)
+     cmp_residual_k = None
+     if mask_mode == 3 and cmp_ratio > 1:
+-        # Op-required per-batch remainder of the compressed-KV length (0 when
+-        # sq % cmp_ratio == 0, which the guard above ensures).
+-        cmp_residual_k = torch.zeros(bsz, dtype=torch.int32, device=q.device)
++        # Op-required per-batch remainder of the compressed-KV length: zero when
++        # the document prefix divides evenly (the inference path guarantees it),
++        # and the real remainder when the caller passed the explicit geometry.
++        cmp_residual_k = torch.full((bsz,), residual, dtype=torch.int32, device=q.device)
+     if metadata is None:
+         metadata = lightning_indexer_metadata(
+             nh,
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_kvallgather_context_parallel.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_kvallgather_context_parallel.py
+new file mode 100644
+--- /dev/null
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_kvallgather_context_parallel.py
+@@ -0,0 +1,140 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++# Copyright (c) 2026, HUAWEI CORPORATION. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0.
++"""Contiguous KV-allgather and packed-document dispatch for DSv4 CSA."""
++
++import torch
++
++from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
++from megatron.core.typed_torch import not_none
++from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.packed_seq import get_packed_layout
++
++
++def forward_csa_kvallgather(attention, query, key, x, qr, packed_seq_params=None):
++    """Gather causal prefixes; leave single-document CSA computation to attention."""
++    if packed_seq_params is not None:
++        return _forward_packed(attention, query, key, x, qr, packed_seq_params)
++
++    sq, b, np, hn = query.size()
++
++    # Context parallelism (prefix-KV): rank r owns the contiguous query shard
++    # [r*L, (r+1)*L) and attends to the KV of the whole prefix [0, (r+1)*L) —
++    # the smla kernel derives the CP offset from cu_q != cu_kv.  The shards are
++    # contiguous, so an all-gather concatenates them in global order and the
++    # prefix is simply the first (r+1)*L rows.
++    cp_size = attention.pg_collection.cp.size()
++    cp_rank = attention.pg_collection.cp.rank()
++    ori_len = sq * (cp_rank + 1) if cp_size > 1 else sq
++
++    # --- Step 1: Prepare single-head KV (squeeze singleton head dim) ---
++    kv = key.squeeze(-2)  # [sq, b, 1, v_head_dim] -> [sq, b, v_head_dim]
++    if cp_size > 1:
++        kv = gather_from_sequence_parallel_region(kv, group=attention.pg_collection.cp)[:ori_len]
++
++    # --- Step 2: Compression ---
++    # The gathered prefix hidden state is needed twice (attention compressor
++    # and indexer compressor), so gather once. Dense (ratio<=1) layers have
++    # neither, and must not pay the gather.
++    x_prefix = None
++    if attention.compress_ratio > 1:
++        x_prefix = not_none(x)
++        if cp_size > 1:
++            # The compressed rows must cover the whole prefix, so the
++            # compressors run on the gathered prefix, not on the local shard.
++            x_prefix = gather_from_sequence_parallel_region(x_prefix, group=attention.pg_collection.cp)[:ori_len]
++    return attention._forward_sequence(query, kv, x, qr, x_prefix)
++
++
++def _layer0_image_window(spans, start, end, window, device):
++    local = [(a - start, b - start) for a, b in spans if a < end and b > start]
++    if not local:
++        return None
++    length = end - start
++    rows = torch.arange(length, device=device)
++    left, right = (rows - (window - 1)).clamp_min(0), rows.clone()
++    for a, b in local:
++        if not 0 <= a < b <= length:
++            raise ValueError("Vision attention span crosses a packed document boundary")
++        left[a:b] = left[a:b].clamp_max(a)
++        right[a:b] = b - 1
++    width = min(length, window + max(b - a for a, b in local) - 1)
++    keys = left[:, None] + torch.arange(width, device=device)
++    return torch.where(keys <= right[:, None], keys, -1).int().unsqueeze(0).contiguous()
++
++
++def _forward_packed(attention, query, key, x, qr, packed_seq_params):
++    """Execute document-local attention over contiguous global CP shards.
++
++    A document may cross any CP boundary, including inside a compression
++    window. Its compressor always starts at the document's first token;
++    only queries belonging to this rank are evaluated. One combined gather
++    gives every rank the same collective order in backward, even when a
++    rank has no real queries or no completed compression window.
++    """
++    sq, batch, heads, head_dim = query.shape
++    if batch != 1:
++        raise ValueError("Packed CSA expects [T_local, 1, heads, dim].")
++    cp_size = attention.pg_collection.cp.size()
++    cp_rank = attention.pg_collection.cp.rank()
++    layout = get_packed_layout(packed_seq_params, sq * cp_size)
++    lo, hi = cp_rank * sq, (cp_rank + 1) * sq
++
++    gathered = key.squeeze(-2)
++    if attention.compress_ratio > 1:
++        gathered = torch.cat([gathered, not_none(x)], dim=-1)
++    if cp_size > 1:
++        # The opt-in CPU range encloses the real CP collective. NPU
++        # traces also show its autograd reduce-scatter in backward.
++        region = torch.profiler.record_function(
++            f"dsv4_cp_kv_all_gather/cp={cp_size}/rank={cp_rank}/local_tokens={sq}"
++        )
++        with region:
++            gathered = gather_from_sequence_parallel_region(
++                gathered, tensor_parallel_output_grad=True, group=attention.pg_collection.cp
++            )
++    kv_global = gathered[..., :head_dim]
++    x_global = gathered[..., head_dim:] if attention.compress_ratio > 1 else None
++    # Empty reductions create zero-valued dependencies without reading
++    # padding values (0 * NaN would still be NaN). Keep the gather's
++    # reduce-scatter in every rank's backward, including padding-only ranks.
++    zero = gathered.reshape(-1)[:0].sum() + query.reshape(-1)[:0].sum()
++    output = query.new_zeros((sq, 1, heads * head_dim)) + zero
++    used_compressor = False
++    spans = ()
++    if cp_size == 1:
++        spans = getattr(packed_seq_params, "dsv4_layer0_image_spans", ())
++    for start, valid_end, _ in layout.segments:
++        begin, end = max(start, lo), min(valid_end, hi)
++        if begin >= end:
++            continue
++        local = slice(begin - lo, end - lo)
++        prefix = slice(start, end)
++        used_compressor |= attention.compress_ratio > 1 and end - start >= attention.compress_ratio
++        # The unfused indexer loss averages query rows. Weight each segment
++        # by its share of global real tokens; CP gradient averaging then
++        # reproduces the CP=1 objective despite uneven document/padding cuts.
++        loss_weight = (
++            1.0 if attention.config.calculate_per_token_loss
++            else (end - begin) * cp_size / max(layout.valid_tokens, 1)
++        )
++        output[local] = attention._forward_sequence(
++            query[local], kv_global[prefix],
++            None if x is None else x[local],
++            None if qr is None else qr[local],
++            None if x_global is None else x_global[prefix],
++            loss_weight=loss_weight,
++            vision_window=_layer0_image_window(spans, start, end, attention.window_size, query.device) if spans else None,
++        )
++    if torch.is_grad_enabled():
++        # Short documents/padding-only ranks can skip entire modules. Keep
++        # their trainable parameters in the graph for distributed reducers.
++        unused = [attention.attn_sink] if not any(max(s, lo) < min(e, hi) for s, e, _ in layout.segments) else []
++        if not used_compressor:
++            for module in (attention.compressor, attention.indexer):
++                if module is not None:
++                    unused.extend(module.parameters())
++        for parameter in unused:
++            if parameter.requires_grad:
++                output = output + parameter.reshape(-1)[:0].sum().to(output.dtype)
++    return output
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_explicit.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_explicit.py
+new file mode 100644
+--- /dev/null
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_explicit.py
+@@ -0,0 +1,86 @@
++# Copyright (c) 2026, HUAWEI CORPORATION. All rights reserved.
++# Licensed under the Apache License, Version 2.0.
++"""TND attention over the caller's actual original/compressed KV indices."""
++import torch
++
++CALL_COUNTS = {}
++
++
++def pack_indices(indices):
++    """Move invalid entries to the end while preserving every valid entry's order."""
++    width = indices.size(-1)
++    valid = indices >= 0
++    ordinal = torch.arange(width, dtype=torch.int32, device=indices.device)
++    order = torch.argsort(torch.where(valid, ordinal, ordinal + width), dim=-1)
++    packed = torch.gather(indices, -1, order).to(torch.int32).contiguous()
++    lengths = valid.sum(-1, dtype=torch.int32).reshape(-1, 1).contiguous()
++    return packed.reshape(-1, 1, width), lengths
++
++
++class _ExplicitSparseAttention(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, query, kv_full, attn_sink, indices, scale):
++        from cann_ops_transformer import ops
++
++        sq, batch, heads, dim = query.shape
++        nkv = kv_full.size(0)
++        q = query.permute(1, 0, 2, 3).contiguous().reshape(batch * sq, heads, dim)
++        kv = kv_full.permute(1, 0, 2).contiguous().reshape(batch * nkv, 1, dim)
++        topk, lengths = pack_indices(indices)
++        cuq = torch.arange(batch + 1, device=q.device, dtype=torch.int32) * sq
++        cukv = torch.arange(batch + 1, device=q.device, dtype=torch.int32) * nkv
++        meta_args = dict(num_heads_q=heads, num_heads_kv=1, head_dim=dim,
++                         cu_seqlens_q=cuq, cu_seqlens_ori_kv=cukv, ori_topk_length=lengths,
++                         batch_size=batch, max_seqlen_q=sq, max_seqlen_ori_kv=nkv,
++                         max_seqlen_cmp_kv=0, ori_topk=topk.size(-1), cmp_topk=0,
++                         cmp_ratio=1, ori_mask_mode=0, cmp_mask_mode=3,
++                         ori_win_left=127, ori_win_right=0, layout_q='TND',
++                         layout_kv='TND', has_ori_kv=True, has_cmp_kv=False)
++        args = dict(ori_sparse_indices=topk, ori_topk_length=lengths,
++                    cu_seqlens_q=cuq, cu_seqlens_ori_kv=cukv,
++                    softmax_scale=scale, cmp_ratio=1, ori_mask_mode=0,
++                    cmp_mask_mode=3, ori_win_left=127, ori_win_right=0,
++                    layout_q='TND', layout_kv='TND')
++        metadata = ops.sparse_flash_mla_metadata(**meta_args)
++        output, lse = ops.sparse_flash_mla(q, ori_kv=kv, sinks=attn_sink,
++                                         **args, metadata=metadata, return_softmax_lse=True)
++        key = f"forward:s{sq}:b{batch}:kv{nkv}:k{topk.size(-1)}"
++        CALL_COUNTS[key] = CALL_COUNTS.get(key, 0) + 1
++        ctx.grad_metadata = ops.sparse_flash_mla_grad_metadata(**meta_args)
++        ctx.save_for_backward(q, kv, attn_sink, topk, lengths, cuq, cukv, output, lse)
++        ctx.scale = scale
++        ctx.shape = sq, batch, heads, dim, nkv
++        return output.reshape(batch, sq, heads * dim).permute(1, 0, 2)
++
++    @staticmethod
++    def backward(ctx, grad_output):
++        from cann_ops_transformer import ops
++
++        q, kv, sink, indices, lengths, cuq, cukv, output, lse = ctx.saved_tensors
++        sq, batch, heads, dim, nkv = ctx.shape
++        dout = grad_output.reshape(sq, batch, heads, dim).permute(1, 0, 2, 3).contiguous()
++        dq, dkv, _, dsink, _, _ = ops.sparse_flash_mla_grad(
++            q, dout.reshape(batch * sq, heads, dim), output, lse, ori_kv=kv,
++            ori_sparse_indices=indices, ori_topk_length=lengths, cu_seqlens_q=cuq,
++            cu_seqlens_ori_kv=cukv, sinks=sink, metadata=ctx.grad_metadata,
++            softmax_scale=ctx.scale, cmp_ratio=1, ori_mask_mode=0, cmp_mask_mode=3,
++            ori_win_left=127, ori_win_right=0, layout_q='TND', layout_kv='TND')
++        key = f"backward:s{sq}:b{batch}:kv{nkv}:k{indices.size(-1)}"
++        CALL_COUNTS[key] = CALL_COUNTS.get(key, 0) + 1
++        dq = dq.reshape(batch, sq, heads, dim).permute(1, 0, 2, 3)
++        dkv = dkv.reshape(batch, nkv, dim).permute(1, 0, 2)
++        return dq, dkv, dsink, None, None
++
++
++def explicit_compressed_sparse_attn(query, kv_full, attn_sink, indices, scale, ori_len=None):
++    """Preserve absolute KV indices, including vision and compressed positions."""
++    sq, batch, heads, dim = query.shape
++    if query.dtype != torch.bfloat16 or kv_full.dtype != query.dtype:
++        raise ValueError('The explicit TND path requires BF16 Q and KV.')
++    if dim != 512 or heads != 64 or attn_sink.shape != (heads,):
++        raise ValueError('The accepted explicit TND geometry is 64 query heads of dimension 512.')
++    if indices.shape[:2] != (batch, sq) or kv_full.shape[1:] != (batch, dim):
++        raise ValueError('Query, KV and index batch dimensions do not match.')
++    if indices.dtype not in (torch.int32, torch.int64) or not 0 < indices.size(-1) <= 2048:
++        raise ValueError('Explicit TND indices must be integer tensors with width in [1, 2048].')
++    return _ExplicitSparseAttention.apply(query, kv_full, attn_sink, indices, scale)
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_fused.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_fused.py
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_fused.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_fused.py
+@@ -60,6 +60,8 @@
+ def set_cp_size(size: int) -> None:
+     """Set the context-parallel size used by the prefix-shard legality gate."""
+     global _CP_SIZE
++    if int(size) < 1:
++        raise ValueError("Context-parallel size must be positive.")
+     _CP_SIZE = int(size)
+ 
+ 
+@@ -97,6 +99,11 @@
+ 
+ def _prefix_geometry_ok(sq: int, ori: int) -> bool:
+     """True when ``(sq, ori)`` is a reachable prefix-shard pair (``ori == sq`` at CP=1)."""
++    if sq <= 0 or ori < sq:
++        return False
++    # A packed document can start inside a shard, so its prefix/query pair
++    # need not lie on the equal-shard lattice. Such calls use the eager arm;
++    # do not round boundaries to make an unsupported kernel shape fit.
+     if _CP_SIZE <= 1:
+         return True
+     return ori % sq == 0 and ori // sq <= _CP_SIZE
+@@ -316,12 +323,10 @@
+         # per-batch int32 residual count; DSV4 HCA layers carry no residual
+         # semantics -> zeros.
+         resid = torch.zeros(b, dtype=torch.int32, device=kv_full.device)
++        # TND boundaries must include the physical padding. Causality hides
++        # it from real queries, and padded output gradients are zero.
+         cu_q = torch.arange(b + 1, device=kv_full.device, dtype=torch.int32) * sq_p
+-        if pad:
+-            cu_q[1:] += sq - sq_p  # real-length boundary at i*sq_p + sq
+         cu_ori = torch.arange(b + 1, device=kv_full.device, dtype=torch.int32) * ori_p
+-        if pad:
+-            cu_ori[1:] += ori - ori_p
+         cu_cmp = torch.arange(b + 1, device=kv_full.device, dtype=torch.int32) * n_cmp_p
+         if pad:
+             metadata = sparse_flash_mla_metadata(
+@@ -370,8 +375,7 @@
+             layout_kv="TND",
+             return_softmax_lse=True,
+         )  # out [b*sq_p, np, hn]
+-        # Backward metadata. The padded arm carries adjusted cu_seqlens, so it
+-        # mirrors the inline build above instead of the shape-keyed cache.
++        # Backward metadata uses the same aligned boundaries as forward.
+         if pad:
+             from cann_ops_transformer.ops import sparse_flash_mla_grad_metadata
+ 
+@@ -422,12 +426,8 @@
+         dout = dout.permute(1, 0, 2, 3).contiguous().reshape(b * (sq + pad), np_, hn)
+         resid = torch.zeros(b, dtype=torch.int32, device=q.device)
+         cu_q = torch.arange(b + 1, device=q.device, dtype=torch.int32) * (sq + pad)
+-        if pad:
+-            cu_q[1:] += sq - (sq + pad)
+         ori_p = ori + pad
+         cu_ori = torch.arange(b + 1, device=q.device, dtype=torch.int32) * ori_p
+-        if pad:
+-            cu_ori[1:] += ori - ori_p
+         cu_cmp = torch.arange(b + 1, device=q.device, dtype=torch.int32) * cmp_kv.shape[0] // b
+         dq, dori, dcmp, dsink, _, _ = sparse_flash_mla_grad(
+             q,
+@@ -757,6 +757,11 @@
+     shape outside the three kernel scenes falls through to it.  The switch is
+     checked here once, for all three scenes.
+     """
++    if _FUSED_ENABLED and __import__("os").environ.get("DSV4_SMLA_EXPLICIT_INDICES") == "1":
++        if _CP_SIZE != 1:
++            raise RuntimeError("Explicit TND CP>1 is not accepted yet")
++        from .csa_smla_explicit import explicit_compressed_sparse_attn
++        return explicit_compressed_sparse_attn(query, kv_full, attn_sink, topk_indices, softmax_scale, ori_len)
+     if _FUSED_ENABLED and fused_available():
+         sq = query.size(0)
+         n_kv = kv_full.size(0)
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/dsa.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/dsa.py
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/dsa.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/dsa.py
+@@ -50,12 +50,12 @@
+         https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/blob/main/inference/model.py#L424-L428
+ 
+     Args:
+-        x: Input tensor (must be bfloat16).
++        x: Input tensor (bfloat16, or float32 for mathematical reference runs).
+ 
+     Returns:
+         Rotated tensor.
+     """
+-    assert x.dtype == torch.bfloat16, f"rotate_activation only support bf16 input, but got {x.dtype}"
++    assert x.dtype in (torch.bfloat16, torch.float32), f"rotate_activation requires bf16/fp32 input, got {x.dtype}"
+     hidden_size = x.size(-1)
+     return hadamard_transform(x, scale=hidden_size**-0.5)
+ 
+@@ -464,6 +464,8 @@
+     key_positions: Optional[torch.Tensor] = None,
+     use_relu: bool = True,
+     scores_required: bool = True,
++    compression_ratio: int | None = None,
++    q_offset: int = 0,
+ ):
+     """Naive implementation of QK Topk.
+ 
+@@ -472,6 +474,13 @@
+     topk_indices)`` then.  The eager path computes the scores regardless -- the
+     flag only exists for the fused arm, whose kernel already selected the top-k
+     without materialising the dense matrix.
++
++    ``compression_ratio``/``q_offset`` describe the document prefix a context-
++    parallel query shard belongs to: the shard starts ``q_offset`` rows into the
++    document and K covers the whole prefix.  Passing them lets the fused arm
++    build the right compressed-causal mask instead of falling back to eager; a
++    contiguous CP=1 call leaves both at their defaults and the op infers the same
++    geometry from the shapes.
+     """
+     # Fused arm: the CANN lightning-indexer v2 kernel selects the top-k
+     # (model.use_fused_csa_indexer).  ``None`` means "the eager code below owns
+@@ -487,6 +496,8 @@
+         key_positions=key_positions,
+         use_relu=use_relu,
+         scores_required=scores_required,
++        compression_ratio=compression_ratio,
++        q_offset=q_offset,
+     )
+     if fused is not None:
+         return fused
+@@ -548,6 +559,8 @@
+     calculate_per_token_loss: bool = False,
+     use_relu: bool = True,
+     non_compressed_lse: torch.Tensor | None = None,
++    compression_ratio: int | None = None,
++    q_offset: int = 0,
+ ):
+     """Naive implementation of forward pass for indexer loss."""
+     # Fused indexer-loss arm (model.use_fused_dsa_indexer_loss): at coefficient 0
+@@ -565,6 +578,8 @@
+         key_positions=key_positions,
+         use_relu=use_relu,
+         scores_required=scores_required,
++        compression_ratio=compression_ratio,
++        q_offset=q_offset,
+     )
+ 
+     if not scores_required:
+@@ -811,6 +826,8 @@
+     "calculate_per_token_loss",
+     "use_relu",
+     "non_compressed_lse",
++    "compression_ratio",
++    "q_offset",
+ )
+ 
+ 
+@@ -838,6 +855,8 @@
+         calculate_per_token_loss: bool = False,
+         use_relu: bool = True,
+         non_compressed_lse: torch.Tensor | None = None,
++        compression_ratio: int | None = None,
++        q_offset: int = 0,
+     ):
+         """
+         Fused forward: index_scores never materialized in full.
+@@ -861,6 +880,8 @@
+             calculate_per_token_loss=calculate_per_token_loss,
+             use_relu=use_relu,
+             non_compressed_lse=non_compressed_lse,
++            compression_ratio=compression_ratio,
++            q_offset=q_offset,
+         )
+ 
+         # Save for backward (recomputation strategy)
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/gmm_fused.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/gmm_fused.py
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/gmm_fused.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/gmm_fused.py
+@@ -18,6 +18,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
+ from typing import Optional
+ 
+ import torch
+@@ -155,6 +156,19 @@
+         return torch.stack([getattr(expert, linear_name).weight.t() for expert in self.local_experts], dim=0)
+ 
+     def forward(self, permuted_local_hidden_states, tokens_per_expert, permuted_probs, *args, **kwargs):
++        if os.environ.get("DSV4_MOE_OUTPUT_ALIGNMENT") == "1":
++            if permuted_local_hidden_states.dtype != torch.bfloat16:
++                raise ValueError("MoE output alignment requires actual BF16 expert inputs")
++            if args or kwargs or _FUSED_ENABLED:
++                raise ValueError("MoE output alignment requires the unfused SequentialMLP call")
++            # Unit weights preserve the existing activation, clamp and expert GEMMs.
++            output, bias = super().forward(
++                permuted_local_hidden_states, tokens_per_expert, torch.ones_like(permuted_probs)
++            )
++            if bias is not None:
++                raise ValueError("MoE output alignment requires bias-free experts")
++            return output.float() * permuted_probs.float().unsqueeze(-1), None
++
+         x = permuted_local_hidden_states
+         usable = _FUSED_ENABLED and x.size(0) != 0 and self._gmm_supported()
+         if args or kwargs or not usable:
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/hyper_connection.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/hyper_connection.py
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/hyper_connection.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/hyper_connection.py
+@@ -5,6 +5,7 @@
+ """Hyper-connection (mHC) module: mappings, Sinkhorn projection and stream merge."""
+ 
+ import math
++import os
+ from functools import partial
+ from typing import Optional, Tuple
+ 
+@@ -85,6 +86,32 @@
+         bias_expanded = h_post.unsqueeze(-1) * bias.view(1, 1, 1, C)
+         return x_expanded + bias_expanded + mixed
+     return x_expanded + mixed
++
++
++
++def aligned_h_aggregate(x: Tensor, h_pre: Tensor) -> Tensor:
++    """Keep the gate and products in FP32 until the collapsed stream is stored."""
++    streams = x.float()
++    weights = h_pre.float()
++    out = streams[:, :, 0] * weights[:, :, 0, None]
++    for k in range(1, x.shape[2]):
++        out = torch.addcmul(out, streams[:, :, k], weights[:, :, k, None])
++    return out.to(x.dtype)
++
++
++def aligned_h_post_bda(
++    h_res: Tensor, original_residual: Tensor, h_post: Tensor, x: Tensor, bias: Optional[Tensor]
++) -> Tensor:
++    """Match Ascend 910 HC post: branch first, then residual streams in order."""
++    post = h_post.float().unsqueeze(-1)
++    out = post * x.float().unsqueeze(2)
++    if bias is not None:
++        out = out + post * bias.float().view(1, 1, 1, -1)
++    residual = original_residual.float()
++    comb = h_res.float()
++    for k in range(original_residual.shape[2]):
++        out = out + residual[:, :, k, None, :] * comb[:, :, k, :, None]
++    return out.to(original_residual.dtype)
+ 
+ 
+ def native_proj_rms(x: Tensor, weight: Tensor, eps: float = 1e-6) -> Tuple[Tensor, Tensor]:
+@@ -408,7 +435,7 @@
+         # The mixing weights are bounded (sigmoid outputs / doubly stochastic
+         # matrix), so after the FP32 computation they are safe to apply to the
+         # streams in the activation dtype.
+-        dtype = x.dtype
++        dtype = getattr(self, "_mixing_dtype", x.dtype)
+         return h_pre.to(dtype), h_post.to(dtype), h_res.to(dtype)
+ 
+     def _apply_h_post(self, x: Tensor, h_post: Tensor) -> Tensor:
+@@ -935,6 +962,14 @@
+         if self._ascend_fused_mhc:
+             self._h_post_bda_op = partial(mhc_fused.fused_h_post_bda, native=native_h_post_bda)
+ 
++        # A/B gate while fixed-batch end-to-end acceptance is pending.
++        if os.environ.get("DSV4_HC_FP32_ALIGNMENT") == "1":
++            if self._ascend_fused_mhc:
++                raise ValueError("HC FP32 alignment requires the unfused training mHC path")
++            self._mixing_dtype = torch.float32
++            self._h_aggregate_op = aligned_h_aggregate
++            self._h_post_bda_op = aligned_h_post_bda
++
+         if self.config.perform_initialization:
+             nn.init.xavier_uniform_(self.fn)
+         if self.config.sequence_parallel:
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/moe_output_alignment.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/moe_output_alignment.py
+new file mode 100644
+--- /dev/null
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/moe_output_alignment.py
+@@ -0,0 +1,42 @@
++"""Scoped DSv4 routed-output rounding; no changes to other models."""
++import torch
++from megatron.core.transformer.moe.moe_layer import MoELayer
++from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher, unpermute
++
++
++class DSv4OutputWeightedMoELayer(MoELayer):
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        cfg = self.config
++        unsupported = (
++            getattr(cfg, "tensor_model_parallel_size", 1) != 1
++            or (getattr(cfg, "expert_tensor_parallel_size", None) or cfg.tensor_model_parallel_size) != 1
++            or getattr(cfg, "context_parallel_size", 1) != 1
++            or getattr(cfg, "fp8", None) or getattr(cfg, "fp4", None)
++            or getattr(cfg, "moe_apply_probs_on_input", False)
++            or getattr(cfg, "add_bias_linear", False)
++            or getattr(cfg, "moe_latent_size", None)
++            or not isinstance(self.token_dispatcher, MoEAlltoAllTokenDispatcher)
++        )
++        if unsupported:
++            details = {key: getattr(cfg, key, None) for key in ["params_dtype", "tensor_model_parallel_size", "expert_tensor_parallel_size", "context_parallel_size", "fp8", "fp4", "moe_apply_probs_on_input", "add_bias_linear", "moe_latent_size", "moe_shared_expert_overlap"]}
++            details["dispatcher"] = str(type(self.token_dispatcher))
++            raise ValueError(f"Unsupported MoE output alignment configuration: {details}")
++
++    def postprocess(self, output, shared_expert_output):
++        # FP32 unpermute must finish before storing the routed branch in BF16.
++        dispatcher = self.token_dispatcher
++        # Same reconstruction as this checkout's AlltoAll dispatcher; cast the
++        # routed branch before its overlap shared output is added.
++        output = unpermute(
++            output, dispatcher.reversed_local_input_permutation_mapping,
++            restore_shape=dispatcher.hidden_shape_before_permute,
++            routing_map=dispatcher.routing_map,
++            fused=dispatcher.config.moe_permute_fusion,
++            drop_and_pad=dispatcher.drop_and_pad,
++        ).view(dispatcher.hidden_shape).to(torch.bfloat16)
++        if dispatcher.shared_experts is not None:
++            output = output + dispatcher.shared_experts.get_output()
++        if shared_expert_output is not None:
++            output = output + shared_expert_output
++        return output
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/packed_seq.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/packed_seq.py
+new file mode 100644
+--- /dev/null
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/packed_seq.py
+@@ -0,0 +1,93 @@
++# Copyright (c) 2026, HUAWEI CORPORATION. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0.
++"""Document boundaries for DSv4's contiguous CP / packed-token layout.
++
++Megatron calls the layout THD; CANN calls the same token/head/dim layout TND.
++The model keeps a singleton batch axis, [T, 1, H], between attention layers.
++Metadata always describes the global buffer, before contiguous CP sharding.
++"""
++
++from dataclasses import dataclass
++
++import torch
++
++
++@dataclass(frozen=True)
++class PackedLayout:
++    """Physical start, valid end and padded end of each document."""
++
++    segments: tuple[tuple[int, int, int], ...]
++    total_tokens: int
++    valid_tokens: int
++
++
++def _metadata_key(tensor):
++    if tensor is None:
++        return None
++    try:
++        version = tensor._version  # pylint: disable=protected-access
++    except RuntimeError:  # inference tensors have no version counter
++        version = None
++    return id(tensor), version
++
++
++def _boundaries(tensor, name):
++    if tensor is None or tensor.ndim != 1 or tensor.dtype not in (torch.int32, torch.int64):
++        raise ValueError(f"{name} must be a one-dimensional int32/int64 cumulative-length tensor.")
++    values = tuple(tensor.detach().cpu().tolist())
++    if len(values) < 2 or values[0] != 0 or any(b < a for a, b in zip(values, values[1:])):
++        raise ValueError(f"{name} must start at zero and contain nondecreasing document boundaries.")
++    return values
++
++
++def get_packed_layout(params, total_tokens: int) -> PackedLayout:
++    """Read padded storage offsets separately from valid sequence lengths.
++
++    Cache on the batch's metadata object so layers/recomputation do not repeat
++    device-to-host metadata copies. Tensor mutation invalidates the cache.
++    """
++    if str(getattr(params, "qkv_format", "")).lower() not in ("thd", "tnd"):
++        raise ValueError("DSv4 packed attention requires qkv_format='thd' (CANN TND).")
++    q = params.cu_seqlens_q
++    k = params.cu_seqlens_kv
++    qp = getattr(params, "cu_seqlens_q_padded", None)
++    kp = getattr(params, "cu_seqlens_kv_padded", None)
++    cache_key = (total_tokens, *(_metadata_key(t) for t in (q, k, qp, kp)))
++    cached = getattr(params, "_dsv4_layout_cache", None)
++    if cached is not None and cached[0] == cache_key:
++        return cached[1]
++
++    logical = _boundaries(q, "cu_seqlens_q")
++    if _boundaries(k, "cu_seqlens_kv") != logical:
++        raise ValueError("DSv4 packed self-attention requires identical Q and KV document lengths.")
++    if (qp is None) != (kp is None):
++        raise ValueError("Padded Q and KV boundaries must be supplied together.")
++    physical = logical if qp is None else _boundaries(qp, "cu_seqlens_q_padded")
++    if kp is not None and _boundaries(kp, "cu_seqlens_kv_padded") != physical:
++        raise ValueError("DSv4 packed self-attention requires identical padded Q and KV offsets.")
++    if len(physical) != len(logical) or physical[-1] > total_tokens:
++        raise ValueError("Packed document offsets do not fit the global token buffer.")
++    segments = []
++    for index, (start, end) in enumerate(zip(physical, physical[1:])):
++        length = logical[index + 1] - logical[index]
++        if length > end - start:
++            raise ValueError("A packed document's valid length exceeds its padded storage span.")
++        segments.append((start, start + length, end))
++    layout = PackedLayout(tuple(segments), total_tokens, logical[-1])
++    params._dsv4_layout_cache = (cache_key, layout)
++    return layout
++
++
++def get_local_position_ids(params, local_tokens: int, cp_group, device) -> torch.Tensor:
++    """Document-relative positions for this rank's contiguous token slice."""
++    cp_size = cp_group.size() if cp_group is not None else 1
++    cp_rank = cp_group.rank() if cp_group is not None else 0
++    layout = get_packed_layout(params, local_tokens * cp_size)
++    positions = torch.zeros(local_tokens, dtype=torch.long, device=device)
++    lo, hi = cp_rank * local_tokens, (cp_rank + 1) * local_tokens
++    for start, valid_end, _ in layout.segments:
++        begin, end = max(start, lo), min(valid_end, hi)
++        if begin < end:
++            positions[begin - lo : end - lo] = torch.arange(begin - start, end - start, device=device)
++    return positions
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/rmsnorm_fused.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/rmsnorm_fused.py
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/rmsnorm_fused.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/rmsnorm_fused.py
+@@ -55,6 +55,8 @@
+ 
+ def fused_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+     """RMSNorm through ``npu_rms_norm`` (normalises in fp32 inside the kernel)."""
++    if x.dtype == torch.float32:
++        weight = weight.float()
+     return _torch_npu().npu_rms_norm(x, weight, epsilon=eps)[0].to(x.dtype)
+ 
+ 
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
+@@ -8,16 +8,17 @@
+ those routers do not score, they look up the expert ids of each token in a
+ static table.  mcore's ``TopKRouter`` has no such mode, so this module
+ subclasses it — the MoE spec in ``spec.py`` points the router slot here — and
+-overrides ``routing`` to serve the table layers.  The token ids are stashed
+-thread-locally by the training step (``stash_input_ids``) right before the
+-model forward; only layers whose table was actually loaded route by table.
++overrides ``routing`` to serve the table layers. The training step stashes
++token ids before the model forward. Keep them process-local so autograd's
++checkpoint recomputation can read them from a different thread. This stash
++assumes one active microbatch per process (the current PP=1 experiment);
++interleaved pipeline microbatches require a forward-bound context instead.
+ """
+ 
+ from __future__ import annotations
+ 
+ import logging
+ import os
+-import threading
+ 
+ import torch
+ import torch.nn.functional as F
+@@ -26,19 +27,54 @@
+ 
+ logger = logging.getLogger(__name__)
+ 
+-_tls = threading.local()
++_STASHED_INPUT_IDS: torch.Tensor | None = None
+ 
+ # None = auto-detect from the loaded tid2eid table; 0 = disabled; N = explicit.
+ _NUM_HASH_LAYERS = None
++_FIXED_ROUTING_ENABLED = False
++
++
++def set_fixed_routing_enabled(enabled: bool) -> None:
++    """Set the numerical-experiment router (single writer: DSv4 provider)."""
++    global _FIXED_ROUTING_ENABLED
++    _FIXED_ROUTING_ENABLED = bool(enabled)
++
++
++def _fixed_token_routing(logits, input_ids, topk, scaling_factor):
++    """Route each token id to fixed experts with fixed, normalized weights.
++
++    Local row number, rank and RNG state are deliberately absent. Flatten ids
++    in the same sequence/batch order as logits so contiguous CP and packed rows
++    produce exactly the same expert ids and probabilities as CP=1.
++    This is an experiment mode; it changes the training objective.
++    """
++    if input_ids is None or input_ids.ndim != 2:
++        raise ValueError("Fixed DSv4 routing requires stashed input_ids [batch, sequence].")
++    experts = logits.size(-1)
++    if not 1 <= topk <= experts:
++        raise ValueError(f"Fixed DSv4 routing requires 1 <= topk <= experts, got {topk}/{experts}.")
++    flat = logits.reshape(-1, experts)
++    ids = input_ids.transpose(0, 1).reshape(-1).to(device=logits.device, dtype=torch.long)
++    if ids.numel() != flat.size(0):
++        raise ValueError("Fixed DSv4 routing token ids must match all local router rows exactly.")
++    indices = (ids.unsqueeze(1) + torch.arange(topk, device=ids.device)) % experts
++    mapping = torch.zeros_like(flat, dtype=torch.bool).scatter_(1, indices, True)
++    scale = 1.0 if scaling_factor is None else float(scaling_factor)
++    probabilities = torch.zeros_like(flat).scatter_(1, indices, scale / topk)
++    # Router parameters still participate in distributed backward with zero
++    # gradients; do not evaluate 0 * logits (which would propagate NaNs).
++    probabilities = probabilities + flat.reshape(-1)[:0].sum()
++    return probabilities, mapping
+ 
+ 
+ def stash_input_ids(input_ids: torch.Tensor) -> None:
+-    """Stash the batch token ids for the hash routers of this forward."""
+-    _tls.input_ids = input_ids.detach()
++    """Retain this microbatch's ids through both forward and recomputation."""
++    global _STASHED_INPUT_IDS
++    _STASHED_INPUT_IDS = input_ids.detach()
+ 
+ 
+ def _get_input_ids() -> torch.Tensor | None:
+-    return getattr(_tls, "input_ids", None)
++    return _STASHED_INPUT_IDS
+ 
+ 
+ def _topk_probs_with_indices(logits, topk, indices, use_pre_softmax, score_function, scaling_factor):
+@@ -116,15 +152,45 @@
+ 
+     def __init__(self, config, pg_collection=None, is_mtp_layer=False):
+         super().__init__(config, pg_collection=pg_collection, is_mtp_layer=is_mtp_layer)
++        vision = getattr(config, "vision_config", None)
++        self._dsv4_vision_routing = vision is not None and getattr(vision, "vision_n_layers", 0) > 0
++        if self._dsv4_vision_routing:
++            self.register_buffer("bias_vl", torch.zeros(config.num_moe_experts, dtype=torch.float32))
+         if not hasattr(self, "tid2eid"):
+             self.register_buffer("tid2eid", torch.zeros(config.vocab_size, self.topk, dtype=torch.long))
+ 
++    def _apply(self, fn, recurse=True):
++        # Float16Module converts buffers before HF loading; retain bias precision.
++        bias = getattr(self, "bias_vl", None)
++        result = super()._apply(fn, recurse=recurse)
++        if bias is not None:
++            self.bias_vl = bias.to(device=self.bias_vl.device, dtype=torch.float32)
++        return result
++
++    def _maintain_float32_expert_bias(self):
++        super()._maintain_float32_expert_bias()
++        if hasattr(self, "bias_vl") and self.bias_vl.dtype != torch.float32:
++            self.bias_vl.data = self.bias_vl.data.float()
++
++    def forward(self, input, padding_mask=None):
++        """Use token-id fixed routing only for explicit numerical experiments."""
++        if not _FIXED_ROUTING_ENABLED:
++            return super().forward(input, padding_mask=padding_mask)
++        if self.config.moe_router_force_load_balancing:
++            raise ValueError("use_fixed_router conflicts with random-logit moe_router_force_load_balancing.")
++        return _fixed_token_routing(
++            self.gating(input), _get_input_ids(), self.topk,
++            self.config.moe_router_topk_scaling_factor,
++        )
++
+     def routing(self, logits, padding_mask=None):
+-        if not _is_hash_layer(self):
++        is_hash = _is_hash_layer(self)
++        vision = getattr(self, "_dsv4_vision_routing", False)
++        if not is_hash and not vision:
+             return super().routing(logits, padding_mask)
+         input_ids = _get_input_ids()
+         if input_ids is None:
+-            return super().routing(logits, padding_mask)
++            raise RuntimeError("DSV4 table/vision routing requires forward input_ids")
+         # Entered with [seq, bs, E]; flatten as the original routing does
+         # (row i = (s=i//bs, b=i%bs)).
+         seq, bsz = logits.shape[:2]
+@@ -133,7 +199,34 @@
+         # input_ids is [bs, seq] — transpose and flatten so row i matches;
+         # sentinel image-block ids (vocab_size + type) are out of the table
+         # range, so mask them to 0 like the official VL router does.
+-        ids = input_ids.t().reshape(-1)[:T]
++        ids = input_ids.t().reshape(-1)
++        if ids.numel() != T:
++            raise ValueError(f"DSV4 routing ids/logits mismatch: {ids.numel()} != {T}")
++        if vision:
++            if self.config.moe_expert_capacity_factor is not None or self.is_aux_loss_enabled():
++                raise ValueError("DSV4 vision routing requires dropless dispatch and no auxiliary balancing loss")
++            if self.score_function != "sqrtsoftplus":
++                raise ValueError("DSV4 vision routing requires sqrtsoftplus scoring")
++            logits = self.apply_z_loss(logits, padding_mask=None if padding_mask is None else padding_mask.reshape(-1))
++            scores = F.softplus(logits.float()).sqrt()
++            # The processor uses five in-vocabulary image sentinels.
++            image_mask = ((ids >= 129257) & (ids < 129262)) | (ids >= self.tid2eid.size(0))
++            text_bias = self.expert_bias if self.expert_bias is not None else torch.zeros_like(self.bias_vl)
++            bias = torch.where(image_mask[:, None], self.bias_vl[None, :], text_bias[None, :])
++            dynamic = (scores + bias).topk(self.topk, dim=-1).indices
++            if is_hash:
++                lookup = self.tid2eid[torch.where(image_mask, 0, ids).long()].long()
++                indices = torch.where(image_mask[:, None], dynamic, lookup)
++            else:
++                indices = dynamic
++            per_slot_probs, _ = _topk_probs_with_indices(
++                logits, self.topk, indices, self.config.moe_router_pre_softmax,
++                self.score_function, self.config.moe_router_topk_scaling_factor,
++            )
++            result = self._routing_map_from_slots(logits, indices, per_slot_probs)
++            if not is_hash:
++                self._apply_expert_bias(result[1], padding_mask=None if padding_mask is None else padding_mask.reshape(-1))
++            return result
+         if ids.numel() and bool((ids >= self.tid2eid.size(0)).any()):
+             ids = torch.where(ids >= self.tid2eid.size(0), torch.zeros_like(ids), ids)
+         indices = self.tid2eid[ids.long()].long()  # [T, topk]
+@@ -146,6 +239,10 @@
+             scaling_factor=self.config.moe_router_topk_scaling_factor,
+         )
+ 
++        return self._routing_map_from_slots(logits, indices, per_slot_probs)
++
++    def _routing_map_from_slots(self, logits, indices, per_slot_probs):
++        T = logits.shape[0]
+         # The official table allows the SAME expert twice in a token's top-k;
+         # duplicate slots would collapse in the (token, expert) routing map and
+         # break the all_to_all split (T*topk rows vs fewer map entries), so
+@@ -256,4 +353,4 @@
+     return True
+ 
+ 
+-__all__ = ["Dsv4HashRouter", "install_expert_load_logging", "stash_input_ids"]
++__all__ = ["Dsv4HashRouter", "install_expert_load_logging", "set_fixed_routing_enabled", "stash_input_ids"]
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/spec.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/spec.py
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/spec.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/spec.py
+@@ -14,6 +14,7 @@
+ from __future__ import annotations
+ 
+ from functools import partial
++import os
+ from typing import Optional, Protocol, cast
+ 
+ from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
+@@ -192,6 +193,9 @@
+         # Routed experts: SequentialMLP layout with a grouped-matmul forward
+         # (model.use_fused_gmm).
+         _use_grouped_experts(moe_layer_spec)
++        if os.environ.get("DSV4_MOE_OUTPUT_ALIGNMENT") == "1":
++            from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.moe_output_alignment import DSv4OutputWeightedMoELayer
++            moe_layer_spec = partial(DSv4OutputWeightedMoELayer, **moe_layer_spec.keywords)
+     else:
+         moe_layer_spec, fuse_layernorm_pre_moe = None, False
+ 
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py
+--- a/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py
+@@ -241,6 +241,8 @@
+     top-level image_* params.
+     """
+     return [
++        ReplicatedMapping("language_model.decoder.layers.*.mlp.router.bias_vl",
++                          "layers.*.ffn.gate.bias_vl"),
+         # Whole tower (patch_embed / blocks / norm), 1:1 key shapes. Patterns
+         # must stay narrow: the registry resolves FIRST match, so a broad
+         # ``vision_tower.**`` would swallow the aligner mappings (whose
+@@ -277,6 +279,12 @@
+     def provider_bridge(self, hf_pretrained: PreTrainedCausalLM) -> MLAModelProvider:
+         provider = _apply_text_provider_defaults(super().provider_bridge(hf_pretrained), hf_pretrained)
+         full_config = hf_pretrained.config
++        provider.hash_n_routed_experts = getattr(full_config, "hash_n_routed_experts", provider.num_moe_experts)
++        # Transformers folds legacy num_hash_layers into mlp_layer_types.
++        layer_types = full_config.mlp_layer_types
++        provider.num_hash_layers = sum(kind == "hash_moe" for kind in layer_types)
++        if layer_types[:provider.num_hash_layers] != ["hash_moe"] * provider.num_hash_layers:
++            raise ValueError("Mixed experts require contiguous leading hash_moe layers")
+ 
+         vision_config = SimpleNamespace()
+         for name, caster, default in _VISION_FIELDS:
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/attn_fused.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/attn_fused.py
+--- a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/attn_fused.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/attn_fused.py
+@@ -44,28 +44,14 @@
+ 
+ 
+ def fused_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, n_heads: int, scale: float) -> torch.Tensor:
+-    """Bidirectional attention over one image block (TND layout, no mask).
+-
+-    ``q``/``k``/``v`` are ``[n, heads, head_dim]`` with a single sequence;
+-    ``sparse_mode=0`` and no mask = full bidirectional attention, which is what
+-    the official ``scaled_dot_product_attention`` call computes.
+-    """
+-    seq_lens = [q.size(0)]
+-    return _torch_npu().npu_fusion_attention(
+-        q.contiguous(),
+-        k.contiguous(),
+-        v.contiguous(),
+-        head_num=n_heads,
+-        input_layout="TND",
+-        atten_mask=None,
+-        scale=scale,
+-        keep_prob=1.0,
+-        pre_tockens=2147483647,
+-        next_tockens=2147483647,
+-        actual_seq_qlen=seq_lens,
+-        actual_seq_kvlen=seq_lens,
+-        sparse_mode=0,
+-    )[0]
++    """Match the native inference BSND v3 result on real image grids."""
++    return torch.ops.npu.npu_fusion_attention_v3(
++        q.contiguous().unsqueeze(0),
++        k.contiguous().unsqueeze(0),
++        v.contiguous().unsqueeze(0),
++        n_heads, "BSND", None, None, None, scale, 1.0,
++        2147483647, 2147483647, 0, None, None, None, 0, True, False,
++    )[0].squeeze(0)
+ 
+ 
+ __all__ = ["fused_attention", "fused_enabled", "set_fused_enabled"]
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
+--- a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
+@@ -76,8 +76,8 @@
+     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+         n = x.size(0)
+         q, k, v = (t.view(n, self.n_heads, self.head_dim) for t in self.wqkv(x).chunk(3, dim=-1))
+-        q = _apply_rotary(q, cos, sin)
+-        k = _apply_rotary(k, cos, sin)
++        q = rope_fused.fused_rotary_mul(q, cos, sin)
++        k = rope_fused.fused_rotary_mul(k, cos, sin)
+         if attn_fused.fused_enabled():
+             # Fused arm: one npu_fusion_attention kernel per image block (TND,
+             # no mask = bidirectional; model.use_fused_vision_attn).
+@@ -109,10 +109,7 @@
+         gate_up = self.w1(x)
+         # Fused arm: npu_swiglu splits the concatenated gate/up projection
+         # itself (model.use_fused_swiglu; eager chunk below).
+-        if swiglu_fused.fused_enabled():
+-            return self.w2(swiglu_fused.fused_swiglu(gate_up))
+-        a, b = gate_up.chunk(2, dim=-1)
+-        return self.w2(F.silu(a) * b)
++        return self.w2(swiglu_fused.fused_swiglu(gate_up))
+ 
+ 
+ class DeepSeekViTBlock(nn.Module):
+@@ -207,6 +204,57 @@
+         x = F.unfold(x.unsqueeze(0), r, stride=r).squeeze(0).transpose(0, 1)
+         return self.w2(F.gelu(self.w1(x)))
+ 
++
++
++def _split_packed_vl_cp_inputs(embeddings, input_ids, attention_mask, params, cp_group):
++    """Insert full image blocks first, then shard all token-aligned inputs together."""
++    if params is not None and attention_mask is not None:
++        if attention_mask.shape != input_ids.shape:
++            raise ValueError("DSV4 VL packed input expects a token-validity mask")
++        # The dense VLM builder may add alignment beyond the packed THD extent.
++        # Only discard those extra rows when the validity mask marks them padding.
++        boundaries = getattr(params, "cu_seqlens_q_padded", None)
++        if boundaries is None:
++            boundaries = params.cu_seqlens_q
++        total = int(boundaries[-1].item())
++        if input_ids.shape[0] == 1 and input_ids.shape[1] > total:
++            if embeddings.shape[0] != input_ids.shape[1] or attention_mask[:, total:].any().item():
++                raise ValueError("DSV4 VL extra dense rows are not masked padding")
++            input_ids = input_ids[:, :total].contiguous()
++            embeddings = embeddings[:total].contiguous()
++        # CSA uses packed logical lengths and physical offsets for causal/padding masks.
++        attention_mask = None
++    if cp_group.size() == 1:
++        return embeddings, input_ids, attention_mask
++    if params is None:
++        raise ValueError("DSV4 VL CP repair requires THD metadata; enable model.use_remove_padding")
++    if str(params.qkv_format).lower() not in ("thd", "tnd"):
++        raise ValueError("DSV4 VL CP repair requires packed THD inputs")
++    if input_ids.shape[0] != 1 or embeddings.shape[1] != 1:
++        raise ValueError("DSV4 VL CP repair requires microbatch size 1")
++    boundaries = getattr(params, "cu_seqlens_q_padded", None)
++    if boundaries is None:
++        boundaries = params.cu_seqlens_q
++    total = int(boundaries[-1].item())
++    cp_size, cp_rank = cp_group.size(), cp_group.rank()
++    # The VLM path retains unpadded tokens until images have been inserted.
++    valid_total = int(params.cu_seqlens_q[-1].item())
++    if input_ids.shape[1] == embeddings.shape[0] == valid_total and total > valid_total:
++        if params.cu_seqlens_q.numel() != 2 or total - valid_total >= cp_size:
++            raise ValueError("Unsupported packed vision padding layout")
++        padding = total - valid_total
++        input_ids = F.pad(input_ids, (0, padding))
++        embeddings = F.pad(embeddings, (0, 0, 0, 0, 0, padding))
++    if total != input_ids.shape[1] or total != embeddings.shape[0] or total % cp_size:
++        raise ValueError(f"DSV4 VL dense token buffer mismatch: total={total}, valid={valid_total}, ids={tuple(input_ids.shape)}, embeddings={tuple(embeddings.shape)}, cp_size={cp_size}, rank={cp_rank}, q={params.cu_seqlens_q.tolist()}, padded={params.cu_seqlens_q_padded.tolist()}")
++    local = total // cp_size
++    start = cp_rank * local
++    if attention_mask is not None:
++        if attention_mask.shape != input_ids.shape:
++            raise ValueError("DSV4 VL CP repair expects a token-validity mask")
++        attention_mask = attention_mask[:, start:start + local].contiguous()
++    return (embeddings[start:start + local].contiguous(),
++            input_ids[:, start:start + local].contiguous(), attention_mask)
+ 
+ class DeepSeekV4FlashVisionModel(MegatronModule):
+     """Official DeepSeek vision tower + aligner + DeepSeek-V4-Flash text backbone."""
+@@ -303,6 +351,10 @@
+         images: list | None = None,
+         **kwargs,
+     ):
++        # Both verl and the standalone recipe must pass ids to hash routing.
++        # PP=1 keeps this microbatch alive through activation recomputation.
++        from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.router import stash_input_ids
++        stash_input_ids(input_ids)
+         if self.pre_process:
+             # Embedding zero-masks out-of-range ids (image blocks are
+             # vocab_size + type); overwritten with the encoded blocks below.
+@@ -359,6 +411,46 @@
+                     decoder_input,
+                     group=self.language_model.pg_collection.tp,
+                 ).contiguous()
++        import os
++        if os.environ.get("DSV4_VL_CP_INPUT_FIX") == "1" and self.pre_process:
++            decoder_input, input_ids, attention_mask = _split_packed_vl_cp_inputs(
++                decoder_input, input_ids, attention_mask, packed_seq_params,
++                self.language_model.pg_collection.cp,
++            )
++            stash_input_ids(input_ids)
++        if packed_seq_params is not None and self.language_model.pg_collection.cp.size() == 1:
++            spans = []
++            if images and any(images):
++                if input_ids.shape[0] != 1 or len(images) != 1:
++                    raise ValueError("Packed Vision image records must index a single packed token buffer")
++                for image in images[0]:
++                    types = image["types"]
++                    starts = (types == IMAGE_START).nonzero().flatten().tolist()
++                    ends = (types == IMAGE_END).nonzero().flatten().tolist()
++                    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
++                        raise ValueError("Packed Vision attention requires one complete span per image")
++                    spans.append((int(image["start"]) + starts[0], int(image["start"]) + ends[0] + 1))
++            packed_seq_params.dsv4_layer0_image_spans = tuple(spans)
++        if (os.environ.get("DSV4_DENSE_IMAGE_WINDOW") == "1"
++                and packed_seq_params is None and images and any(images)
++                and self.language_model.pg_collection.cp.size() == 1):
++            if attention_mask is not None or len(images) != input_ids.size(0):
++                raise ValueError("Dense Vision probe requires unmasked, batch-aligned image records")
++            bounds = torch.full((*input_ids.shape, 2), -1, dtype=torch.int32)
++            for row, records in enumerate(images):
++                for image in records:
++                    types = image["types"]
++                    starts = (types == IMAGE_START).nonzero().flatten().tolist()
++                    ends = (types == IMAGE_END).nonzero().flatten().tolist()
++                    if len(starts) != 1 or len(ends) != 1:
++                        raise ValueError("Dense Vision probe requires one complete span per image")
++                    start = int(image["start"]) + starts[0]
++                    end = int(image["start"]) + ends[0] + 1
++                    if not 0 <= start < end <= input_ids.size(1):
++                        raise ValueError("Dense Vision image span is outside the token buffer")
++                    bounds[row, start:end, 0] = start
++                    bounds[row, start:end, 1] = end - 1
++            attention_mask = bounds.to(input_ids.device)
+         out = self.language_model(
+             # decoder_input bypasses the embedding, but raw input_ids must
+             # still flow through — the MTP stack expands next-token embeddings
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_step.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_step.py
+--- a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_step.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_step.py
+@@ -1,18 +1,17 @@
+ # Copyright (c) 2026, HUAWEI CORPORATION. All rights reserved.
+ #
+ # Licensed under the Apache License, Version 2.0.
+-"""Training step for DeepSeek-V4-Flash-Vision (official collate flow).
+-
+-Batches are fixed-length (image placeholders pre-expanded into ``vocab_size
+-+ type`` blocks), so this step only re-slices ``visual_inputs`` into the
+-per-sample per-image dicts the model forward consumes. The text side of the
+-batch handling (CP sharding, loss function) is shared with the text family —
+-``_cp_shard`` is imported, not copied. The ``_step`` suffix auto-registers
+-``STEP_FUNCTIONS`` under ``--step_func deepseek_v4_flash_vision_step``.
++"""VL training with contiguous CP and packed THD (CANN TND) sequences.
++
++Image placeholders are already expanded by the official collator. Packing
++rebases their storage coordinates while preserving each complete ViT input.
++The language backbone uses causal document attention; bidirectional attention
++runs inside the replicated, per-image ViT before CP slices the encoded block.
+ """
+ 
+ from __future__ import annotations
+ 
++from dataclasses import replace
+ from functools import partial
+ from typing import Any, Iterable
+ 
+@@ -25,7 +24,14 @@
+ from megatron.bridge.training.utils.pg_utils import get_pg_collection
+ from megatron.bridge.training.vlm_step import get_batch_from_iterator
+ 
+-from mindspeed_bridge.models.deepseek_v4_flash.deepseek_v4_flash_step import _cp_shard
++from mindspeed_bridge.models.deepseek_v4_flash.deepseek_v4_flash_step import (
++    _cp_normalized_loss,
++    _cp_shard,
++    _pack_text_batch,
++    _packed_seq_params,
++    _prepare_packed_batch,
++)
++from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.packed_seq import get_packed_layout
+ from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.router import stash_input_ids
+ 
+ 
+@@ -61,6 +67,40 @@
+         ti += block_len
+         ai += perm_len
+     return images
++
++
++def _prepare_vision_batch(batch, cp_size, pack_sequences):
++    """Pack on the host before PP filters fields or moves visual inputs."""
++    if batch.get("tokens") is None:
++        batch["tokens"] = batch.get("input_ids")
++    batch.pop("input_ids", None)
++    tokens = batch["tokens"]
++    if batch.get("cu_seqlens") is None:
++        if not pack_sequences:
++            return
++        padding_mask = batch.get("attention_mask")
++        if padding_mask is None:
++            raise ValueError("Online VL packing requires the collator's explicit right-padding mask.")
++        lengths = padding_mask.to(dtype=torch.bool).sum(-1)
++        offsets = lengths.cumsum(0) - lengths
++        _pack_text_batch(batch, cp_size)
++    else:
++        offsets = torch.arange(tokens.size(0), device=tokens.device) * tokens.size(1)
++    visual_inputs = batch.get("visual_inputs")
++    if visual_inputs is not None:
++        batch["visual_inputs"] = replace(
++            visual_inputs,
++            starts=visual_inputs.starts + offsets.to(visual_inputs.starts.device)[visual_inputs.sample_ids],
++            sample_ids=torch.zeros_like(visual_inputs.sample_ids),
++        )
++    _prepare_packed_batch(batch)
++    if visual_inputs is not None:
++        # CP may split a block; packing must keep it within one document.
++        layout = get_packed_layout(_packed_seq_params(batch), batch["tokens"].numel())
++        starts = batch["visual_inputs"].starts.tolist()
++        for start, length in zip(starts, visual_inputs.block_lengths.tolist()):
++            if not any(lo <= start and start + length <= valid_end for lo, valid_end, _ in layout.segments):
++                raise ValueError("A packed VL image block must fit within one document's valid tokens.")
+ 
+ 
+ def _remap_images_for_cp(images, cp_rank, cp_size, seq_length):
+@@ -107,7 +147,7 @@
+     model,
+     return_schedule_plan: bool = False,
+ ) -> tuple[torch.Tensor, partial]:
+-    """Run DeepSeek-V4-Flash-Vision forward on the official fixed-length batch."""
++    """Run a fixed-width, online-packed or pre-packed VL microbatch."""
+     if return_schedule_plan:
+         raise NotImplementedError("DeepSeek-V4-Flash-Vision multimodal schedule-plan overlap is not supported")
+ 
+@@ -118,13 +158,20 @@
+ 
+     state.timers("batch-generator", log_level=2).start()
+     with state.straggler_timer(bdata=True):
++        raw_batch = dict(next(data_iterator))
++        _prepare_vision_batch(raw_batch, cp_size, getattr(state.cfg.dataset, "pack_sequences_in_batch", False))
+         batch = get_batch_from_iterator(
+-            data_iterator,
++            iter((raw_batch,)),
+             (getattr(config, "mtp_num_layers", None) or 0) > 0,
+             getattr(state.cfg.dataset, "skip_getting_attention_mask_from_dataset", True),
+             is_first_pp_stage=is_pp_first_stage(pg_collection.pp),
+             is_last_pp_stage=is_pp_last_stage(pg_collection.pp),
+         )
++        # The generic VLM loader filters out logical (unpadded) boundaries.
++        if raw_batch.get("cu_seqlens_unpadded") is not None:
++            batch["cu_seqlens_unpadded"] = raw_batch["cu_seqlens_unpadded"].to(
++                device=batch["tokens"].device, non_blocking=True
++            )
+     state.timers("batch-generator").stop()
+ 
+     tokens = batch.get("tokens") if batch.get("tokens") is not None else batch.get("input_ids")
+@@ -132,12 +179,11 @@
+     loss_mask = batch.get("loss_mask")
+     attention_mask = batch.get("attention_mask")
+     position_ids = batch.get("position_ids")
+-    cu_seqlens = batch.get("cu_seqlens")
+-
+-    if cu_seqlens is not None:
+-        raise NotImplementedError("DeepSeek-V4-Flash-Vision does not currently support packed sequences")
++    packed_seq_params = _packed_seq_params(batch)
+ 
+     images = _images_from_visual_inputs(batch.get("visual_inputs"), tokens.shape[0])
++    global_seq_length = tokens.size(-1)
++    global_loss_tokens = None if loss_mask is None else loss_mask.sum().detach()
+     if cp_size > 1:
+         # Sequence-parallel style sharding of the batch; the attention gathers
+         # the full KV back (prefix-KV context parallelism).
+@@ -146,9 +192,7 @@
+         loss_mask = _cp_shard(loss_mask, cp_rank, cp_size)
+         attention_mask = _cp_shard(attention_mask, cp_rank, cp_size)
+         position_ids = _cp_shard(position_ids, cp_rank, cp_size)
+-        images = _remap_images_for_cp(
+-            images, cp_rank, cp_size, int(getattr(config, "seq_length", tokens.size(1) * cp_size))
+-        )
++        images = _remap_images_for_cp(images, cp_rank, cp_size, global_seq_length)
+ 
+     forward_args = {
+         "input_ids": tokens,
+@@ -156,6 +200,7 @@
+         "loss_mask": loss_mask,
+         "attention_mask": attention_mask,
+         "position_ids": position_ids,
++        "packed_seq_params": packed_seq_params,
+     }
+     if images is not None:
+         forward_args["images"] = images
+@@ -176,6 +221,13 @@
+         state.cfg.rerun_state_machine.check_for_nan_in_loss,
+         state.cfg.rerun_state_machine.check_for_spiky_loss,
+     )
++    if cp_size > 1 and global_loss_tokens is not None and not getattr(config, "calculate_per_token_loss", False):
++        loss_function = partial(
++            _cp_normalized_loss,
++            loss_function=loss_function,
++            cp_size=cp_size,
++            global_loss_tokens=global_loss_tokens,
++        )
+     return output_tensor, loss_function
+ 
+ 

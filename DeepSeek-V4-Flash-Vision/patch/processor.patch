@@ -1,0 +1,1520 @@
+diff --git a/encoding_dsv4.py b/encoding_dsv4.py
+new file mode 100644
+--- /dev/null
++++ b/encoding_dsv4.py
+@@ -0,0 +1,957 @@
++"""
++DeepSeek-V4 Text and Vision Encoding
++
++A self-contained implementation for encoding/decoding DeepSeek-V4 chat messages
++with tool calling, thinking mode, quick instruction tasks, and image content blocks.
++"""
++
++from typing import Any, Dict, List, Union, Optional, Tuple
++import copy
++import json
++import re
++
++# ============================================================
++# Special Tokens
++# ============================================================
++
++bos_token: str = "<｜begin▁of▁sentence｜>"
++eos_token: str = "<｜end▁of▁sentence｜>"
++thinking_start_token: str = "<think>"
++thinking_end_token: str = "</think>"
++dsml_token: str = "｜DSML｜"
++
++USER_SP_TOKEN = "<｜User｜>"
++ASSISTANT_SP_TOKEN = "<｜Assistant｜>"
++LATEST_REMINDER_SP_TOKEN = "<｜latest_reminder｜>"
++IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
++IMAGE_TAG_PATTERN = re.compile(r"<image>(.*?)</image>", re.DOTALL)
++
++# Task special tokens for internal classification tasks
++DS_TASK_SP_TOKENS = {
++    "action": "<｜action｜>",
++    "query": "<｜query｜>",
++    "authority": "<｜authority｜>",
++    "domain": "<｜domain｜>",
++    "title": "<｜title｜>",
++    "read_url": "<｜read_url｜>",
++}
++VALID_TASKS = set(DS_TASK_SP_TOKENS.keys())
++
++# ============================================================
++# Templates
++# ============================================================
++
++system_msg_template: str = "{content}"
++user_msg_template: str = "{content}"
++latest_reminder_msg_template: str = "{content}"
++assistant_msg_template: str = "{reasoning}{content}{tool_calls}" + eos_token
++assistant_msg_wo_eos_template: str = "{reasoning}{content}{tool_calls}"
++thinking_template: str = "{reasoning_content}"
++
++response_format_template: str = (
++    "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{schema}"
++)
++tool_call_template: str = (
++    "<{dsml_token}invoke name=\"{name}\">\n{arguments}\n</{dsml_token}invoke>"
++)
++tool_calls_template = (
++    "<{dsml_token}{tc_block_name}>\n{tool_calls}\n</{dsml_token}{tc_block_name}>"
++)
++tool_calls_block_name: str = "tool_calls"
++
++tool_output_template: str = (
++    "<tool_result>{content}</tool_result>"
++)
++
++# Reasoning effort levels. In thinking mode, the prompt for the selected level is
++# prepended at the very beginning of the conversation. `low` is the default and
++# adds nothing.
++REASONING_EFFORT_PROMPTS: Dict[str, str] = {
++    "low": "",
++    "high": (
++        "Reasoning Effort: Absolute maximum with no shortcuts permitted.\n"
++        "You MUST be very thorough in your thinking and comprehensively decompose the problem to resolve the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and adversarial scenarios.\n"
++        "Explicitly write out your entire deliberation process, documenting every intermediate step, considered alternative, and rejected hypothesis to ensure absolutely no assumption is left unchecked.\n\n"
++    ),
++    "max": (
++        "Reasoning Effort: Beyond maximum — exhaustive, relentless, and uncompromising.\n"
++        "You MUST reason with the utmost depth and rigor, leaving absolutely nothing to chance: exhaustively decompose the problem into its most fundamental components, trace every causal chain to its root, and resolve the underlying cause rather than any surface symptom.\n"
++        "Do not stop reasoning until you have independently verified the solution from multiple angles and are certain that no assumption remains unchecked and no error remains undiscovered.\n\n"
++    ),
++}
++DEFAULT_REASONING_EFFORT = "low"
++
++TOOLS_TEMPLATE = """## Tools
++
++You have access to a set of tools to help answer the user's question. You can invoke tools by writing a "<{dsml_token}tool_calls>" block like the following:
++
++<{dsml_token}tool_calls>
++<{dsml_token}invoke name="$TOOL_NAME">
++<{dsml_token}parameter name="$PARAMETER_NAME" string="true|false">$PARAMETER_VALUE</{dsml_token}parameter>
++...
++</{dsml_token}invoke>
++<{dsml_token}invoke name="$TOOL_NAME2">
++...
++</{dsml_token}invoke>
++</{dsml_token}tool_calls>
++
++String parameters should be specified as is and set `string="true"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string="false"`.
++
++If thinking_mode is enabled (triggered by {thinking_start_token}), you MUST output your complete reasoning inside {thinking_start_token}...{thinking_end_token} BEFORE any tool calls or final response.
++
++Otherwise, output directly after {thinking_end_token} with tool calls or final response.
++
++### Available Tool Schemas
++
++{tool_schemas}
++
++You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
++"""
++
++# ============================================================
++# Utility Functions
++# ============================================================
++
++def to_json(value: Any) -> str:
++    """Serialize a value to JSON string."""
++    try:
++        return json.dumps(value, ensure_ascii=False)
++    except:
++        return json.dumps(value, ensure_ascii=True)
++
++
++def tools_from_openai_format(tools):
++    """Extract function definitions from OpenAI-format tool list."""
++    return [tool["function"] for tool in tools]
++
++
++def tool_calls_from_openai_format(tool_calls):
++    """Convert OpenAI-format tool calls to internal format."""
++    return [
++        {
++            "name": tool_call["function"]["name"],
++            "arguments": tool_call["function"]["arguments"],
++        }
++        for tool_call in tool_calls
++    ]
++
++
++def tool_calls_to_openai_format(tool_calls):
++    """Convert internal tool calls to OpenAI format."""
++    return [
++        {
++            "type": "function",
++            "function": {
++                "name": tool_call["name"],
++                "arguments": tool_call["arguments"],
++            }
++        }
++        for tool_call in tool_calls
++    ]
++
++
++def encode_arguments_to_dsml(tool_call: Dict[str, str]) -> str:
++    """
++    Encode tool call arguments into DSML parameter format.
++
++    Args:
++        tool_call: Dict with "name" and "arguments" (JSON string) keys.
++
++    Returns:
++        DSML-formatted parameter string.
++    """
++    p_dsml_template = '<{dsml_token}parameter name="{key}" string="{is_str}">{value}</{dsml_token}parameter>'
++    P_dsml_strs = []
++
++    try:
++        arguments = json.loads(tool_call["arguments"])
++    except Exception as err:
++        arguments = {"arguments": tool_call["arguments"]}
++
++    for k, v in arguments.items():
++        p_dsml_str = p_dsml_template.format(
++            dsml_token=dsml_token,
++            key=k,
++            is_str="true" if isinstance(v, str) else "false",
++            value=v if isinstance(v, str) else to_json(v),
++        )
++        P_dsml_strs.append(p_dsml_str)
++
++    return "\n".join(P_dsml_strs)
++
++
++def decode_dsml_to_arguments(tool_name: str, tool_args: Dict[str, Tuple[str, str]]) -> Dict[str, str]:
++    """
++    Decode DSML parameters back to a tool call dict.
++
++    Args:
++        tool_name: Name of the tool.
++        tool_args: Dict mapping param_name -> (value, is_string_flag).
++
++    Returns:
++        Dict with "name" and "arguments" (JSON string) keys.
++    """
++    def _decode_value(key: str, value: str, string: str):
++        if string == "true":
++            value = to_json(value)
++        return f"{to_json(key)}: {value}"
++
++    tool_args_json = "{" + ", ".join([_decode_value(k, v, string=is_str) for k, (v, is_str) in tool_args.items()]) + "}"
++    return dict(name=tool_name, arguments=tool_args_json)
++
++
++def render_tools(tools: List[Dict[str, Union[str, Dict[str, Any]]]]) -> str:
++    """
++    Render tool schemas into the system prompt format.
++
++    Args:
++        tools: List of tool schema dicts (each with name, description, parameters).
++
++    Returns:
++        Formatted tools section string.
++    """
++    tools_json = [to_json(t) for t in tools]
++
++    return TOOLS_TEMPLATE.format(
++        tool_schemas="\n".join(tools_json),
++        dsml_token=dsml_token,
++        thinking_start_token=thinking_start_token,
++        thinking_end_token=thinking_end_token,
++    )
++
++
++def find_last_user_index(messages: List[Dict[str, Any]]) -> int:
++    """Find the index of the last user/developer message."""
++    last_user_index = -1
++    for idx in range(len(messages) - 1, -1, -1):
++        if messages[idx].get("role") in ["user", "developer"]:
++            last_user_index = idx
++            break
++    return last_user_index
++
++
++# ============================================================
++# Message Rendering
++# ============================================================
++
++def render_message(index: int, messages: List[Dict[str, Any]], thinking_mode: str, drop_thinking: bool = True, reasoning_effort: Optional[str] = None) -> str:
++    """
++    Render a single message at the given index into its encoded string form.
++
++    This is the core function that converts each message in the conversation
++    into the DeepSeek-V4 format.
++
++    Args:
++        index: Index of the message to render.
++        messages: Full list of messages in the conversation.
++        thinking_mode: Either "chat" or "thinking".
++        drop_thinking: Whether to drop reasoning content from earlier turns.
++        reasoning_effort: Reasoning effort level, one of "low", "high", "max".
++            None is treated as "low".
++
++    Returns:
++        Encoded string for this message.
++    """
++    assert 0 <= index < len(messages)
++    assert thinking_mode in ["chat", "thinking"], f"Invalid thinking_mode `{thinking_mode}`"
++
++    prompt = ""
++    msg = messages[index]
++    last_user_idx = find_last_user_index(messages)
++
++    role = msg.get("role")
++    content = msg.get("content")
++    tools = msg.get("tools")
++    response_format = msg.get("response_format")
++    tool_calls = msg.get("tool_calls")
++    reasoning_content = msg.get("reasoning_content")
++    wo_eos = msg.get("wo_eos", False)
++
++    if tools:
++        tools = tools_from_openai_format(tools)
++    if tool_calls:
++        tool_calls = tool_calls_from_openai_format(tool_calls)
++
++    # Reasoning effort prefix (only at index 0 in thinking mode; "low" adds nothing)
++    reasoning_effort = reasoning_effort or DEFAULT_REASONING_EFFORT
++    assert reasoning_effort in REASONING_EFFORT_PROMPTS, \
++        f"Invalid reasoning effort: {reasoning_effort}, expected one of {list(REASONING_EFFORT_PROMPTS)}"
++    if index == 0 and thinking_mode == "thinking":
++        prompt += REASONING_EFFORT_PROMPTS[reasoning_effort]
++
++    if role == "system":
++        prompt += system_msg_template.format(content=content or "")
++        if tools:
++            prompt += "\n\n" + render_tools(tools)
++        if response_format:
++            prompt += "\n\n" + response_format_template.format(schema=to_json(response_format))
++
++    elif role == "developer":
++        assert content, f"Invalid message for role `{role}`: {msg}"
++
++        content_developer = USER_SP_TOKEN
++        content_developer += content
++
++        if tools:
++            content_developer += "\n\n" + render_tools(tools)
++        if response_format:
++            content_developer += "\n\n" + response_format_template.format(schema=to_json(response_format))
++
++        prompt += user_msg_template.format(content=content_developer)
++
++    elif role == "user":
++        prompt += USER_SP_TOKEN
++
++        # Handle content blocks (tool results mixed with text)
++        content_blocks = msg.get("content_blocks")
++        if content_blocks:
++            parts = []
++            for block in content_blocks:
++                block_type = block.get("type")
++                if block_type == "text":
++                    parts.append(block.get("text", ""))
++                elif block_type == "tool_result":
++                    tool_content = block.get("content", "")
++                    if isinstance(tool_content, list):
++                        text_parts = []
++                        for b in tool_content:
++                            if b.get("type") == "text":
++                                text_parts.append(b.get("text", ""))
++                            else:
++                                text_parts.append(f"[Unsupported {b.get('type')}]")
++                        tool_content = "\n\n".join(text_parts)
++                    parts.append(tool_output_template.format(content=tool_content))
++                else:
++                    parts.append(f"[Unsupported {block_type}]")
++            prompt += "\n\n".join(parts)
++        else:
++            prompt += content or ""
++
++    elif role == "latest_reminder":
++        prompt += LATEST_REMINDER_SP_TOKEN + latest_reminder_msg_template.format(content=content)
++
++    elif role == "tool":
++        raise NotImplementedError("deepseek_v4 merges tool messages into user; please preprocess with merge_tool_messages()")
++
++    elif role == "assistant":
++        thinking_part = ""
++        tc_content = ""
++
++        if tool_calls:
++            tc_list = [
++                tool_call_template.format(
++                    dsml_token=dsml_token,
++                    name=tc.get("name"),
++                    arguments=encode_arguments_to_dsml(tc)
++                )
++                for tc in tool_calls
++            ]
++            tc_content += '\n\n' + tool_calls_template.format(
++                dsml_token=dsml_token,
++                tool_calls="\n".join(tc_list),
++                tc_block_name=tool_calls_block_name,
++            )
++
++        summary_content = content or ""
++        rc = reasoning_content or ""
++
++        # Check if previous message has a task - if so, this is a task output (no thinking)
++        prev_has_task = index - 1 >= 0 and messages[index - 1].get("task") is not None
++
++        if thinking_mode == "thinking" and not prev_has_task:
++            if not drop_thinking or index > last_user_idx:
++                thinking_part = thinking_template.format(reasoning_content=rc) + thinking_end_token
++            else:
++                thinking_part = ""
++
++        if wo_eos:
++            prompt += assistant_msg_wo_eos_template.format(
++                reasoning=thinking_part,
++                content=summary_content,
++                tool_calls=tc_content,
++            )
++        else:
++            prompt += assistant_msg_template.format(
++                reasoning=thinking_part,
++                content=summary_content,
++                tool_calls=tc_content,
++            )
++    else:
++        raise NotImplementedError(f"Unknown role: {role}")
++
++    # Append transition tokens based on what follows
++    if index + 1 < len(messages) and messages[index + 1].get("role") not in ["assistant", "latest_reminder"]:
++        return prompt
++
++    task = messages[index].get("task")
++    if task is not None:
++        # Task special token for internal classification tasks
++        assert task in VALID_TASKS, f"Invalid task: '{task}'. Valid tasks are: {list(VALID_TASKS)}"
++        task_sp_token = DS_TASK_SP_TOKENS[task]
++
++        if task != "action":
++            # Non-action tasks: append task sp token directly after the message
++            prompt += task_sp_token
++        else:
++            # Action task: append Assistant + thinking token + action sp token
++            prompt += ASSISTANT_SP_TOKEN
++            prompt += thinking_end_token if thinking_mode != "thinking" else thinking_start_token
++            prompt += task_sp_token
++
++    elif messages[index].get("role") in ["user", "developer"]:
++        # Normal generation: append Assistant + thinking token
++        prompt += ASSISTANT_SP_TOKEN
++        if not drop_thinking and thinking_mode == "thinking":
++            prompt += thinking_start_token
++        elif drop_thinking and thinking_mode == "thinking" and index >= last_user_idx:
++            prompt += thinking_start_token
++        else:
++            prompt += thinking_end_token
++
++    return prompt
++
++
++# ============================================================
++# Preprocessing
++# ============================================================
++
++def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
++    """
++    Merge tool messages into the preceding user message using content_blocks format.
++
++    DeepSeek-V4 does not have a standalone "tool" role; instead, tool results
++    are encoded as <tool_result> blocks within user messages.
++
++    This function converts a standard OpenAI-format conversation (with separate
++    "tool" role messages) into V4 format where tool results are merged into
++    user messages.
++
++    Args:
++        messages: List of message dicts in OpenAI format.
++
++    Returns:
++        Processed message list with tool messages merged into user messages.
++    """
++    merged: List[Dict[str, Any]] = []
++
++    for msg in messages:
++        msg = copy.deepcopy(msg)
++        role = msg.get("role")
++
++        if role == "tool":
++            # Convert tool message to a user message with tool_result block
++            tool_block = {
++                "type": "tool_result",
++                "tool_use_id": msg.get("tool_call_id", ""),
++                "content": msg.get("content", ""),
++            }
++            # Merge into previous message if it's already a user (merged tool)
++            if merged and merged[-1].get("role") == "user" and "content_blocks" in merged[-1]:
++                merged[-1]["content_blocks"].append(tool_block)
++            else:
++                merged.append({
++                    "role": "user",
++                    "content_blocks": [tool_block],
++                })
++        elif role == "user":
++            content_blocks = msg.get("content_blocks")
++            if content_blocks is None:
++                content_blocks = [{"type": "text", "text": msg.get("content", "")}]
++            if merged and merged[-1].get("role") == "user" and "content_blocks" in merged[-1] and merged[-1].get("task") is None:
++                merged[-1]["content_blocks"].extend(content_blocks)
++            else:
++                # Preserve structured content and all message-level metadata.
++                new_msg = msg
++                new_msg["content_blocks"] = content_blocks
++                merged.append(new_msg)
++        else:
++            merged.append(msg)
++
++    return merged
++
++
++def sort_tool_results_by_call_order(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
++    """
++    Sort tool_result blocks within user messages by the order of tool_calls
++    in the preceding assistant message.
++
++    Args:
++        messages: Preprocessed message list (after merge_tool_messages).
++
++    Returns:
++        Message list with sorted tool result blocks.
++    """
++    last_tool_call_order: Dict[str, int] = {}
++
++    for msg in messages:
++        role = msg.get("role")
++        if role == "assistant" and msg.get("tool_calls"):
++            last_tool_call_order = {}
++            for idx, tc in enumerate(msg["tool_calls"]):
++                tc_id = tc.get("id") or tc.get("function", {}).get("id", "")
++                if tc_id:
++                    last_tool_call_order[tc_id] = idx
++
++        elif role == "user" and msg.get("content_blocks"):
++            tool_blocks = [b for b in msg["content_blocks"] if b.get("type") == "tool_result"]
++            if len(tool_blocks) > 1 and last_tool_call_order:
++                sorted_blocks = sorted(
++                    tool_blocks,
++                    key=lambda b: last_tool_call_order.get(b.get("tool_use_id", ""), 0)
++                )
++                sorted_idx = 0
++                new_blocks = []
++                for block in msg["content_blocks"]:
++                    if block.get("type") == "tool_result":
++                        new_blocks.append(sorted_blocks[sorted_idx])
++                        sorted_idx += 1
++                    else:
++                        new_blocks.append(block)
++                msg["content_blocks"] = new_blocks
++
++    return messages
++
++
++# ============================================================
++# Main Encoding Function
++# ============================================================
++
++def _encode_messages_text(
++    messages: List[Dict[str, Any]],
++    thinking_mode: str,
++    context: Optional[List[Dict[str, Any]]] = None,
++    drop_thinking: bool = True,
++    add_default_bos_token: bool = True,
++    reasoning_effort: Optional[str] = None,
++) -> str:
++    """
++    Encode a list of messages into the DeepSeek-V4 prompt format.
++
++    This is the main entry point for encoding conversations. It handles:
++    - BOS token insertion
++    - Thinking mode with optional reasoning content dropping
++    - Tool message merging into user messages
++    - Multi-turn conversation context
++
++    Args:
++        messages: List of message dicts to encode.
++        thinking_mode: Either "chat" or "thinking".
++        context: Optional preceding context messages (already encoded prefix).
++        drop_thinking: If True, drop reasoning_content from earlier assistant turns
++                      (only keep reasoning for messages after the last user message).
++        add_default_bos_token: Whether to prepend BOS token at conversation start.
++        reasoning_effort: Reasoning effort level, one of "low", "high", "max".
++            Only takes effect in thinking mode. None is treated as "low".
++
++    Returns:
++        The encoded prompt string.
++    """
++    context = context if context else []
++
++    # Preprocess: merge tool messages and sort tool results
++    messages = merge_tool_messages(messages)
++    messages = sort_tool_results_by_call_order(context + messages)[len(context):]
++    if context:
++        context = merge_tool_messages(context)
++        context = sort_tool_results_by_call_order(context)
++
++    full_messages = context + messages
++
++    prompt = bos_token if add_default_bos_token and len(context) == 0 else ""
++
++    # Resolve drop_thinking: if any message has tools defined, don't drop thinking
++    effective_drop_thinking = drop_thinking
++    if any(m.get("tools") for m in full_messages):
++        effective_drop_thinking = False
++
++    if thinking_mode == "thinking" and effective_drop_thinking:
++        full_messages = _drop_thinking_messages(full_messages)
++        # After dropping, recalculate how many messages to render
++        # (context may have shrunk too)
++        num_to_render = len(full_messages) - len(_drop_thinking_messages(context))
++        context_len = len(full_messages) - num_to_render
++    else:
++        num_to_render = len(messages)
++        context_len = len(context)
++
++    for idx in range(num_to_render):
++        prompt += render_message(
++            idx + context_len,
++            full_messages,
++            thinking_mode=thinking_mode,
++            drop_thinking=effective_drop_thinking,
++            reasoning_effort=reasoning_effort,
++        )
++
++    return prompt
++
++
++def _drop_thinking_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
++    """
++    Drop reasoning_content and non-essential messages before the last user message.
++
++    Behavior:
++    - Messages with role in ["user", "system", "tool", "latest_reminder"] are always kept.
++    - Messages at or after the last user index are always kept.
++    - Assistant messages before the last user get reasoning_content removed.
++    - Developer messages before the last user are dropped entirely.
++    """
++    last_user_idx = find_last_user_index(messages)
++    result = []
++    keep_roles = {"user", "system", "tool", "latest_reminder", "direct_search_results"}
++
++    for idx, msg in enumerate(messages):
++        role = msg.get("role")
++        if role in keep_roles or idx >= last_user_idx:
++            result.append(msg)
++        elif role == "assistant":
++            msg = copy.copy(msg)
++            msg.pop("reasoning_content", None)
++            result.append(msg)
++        # developer and other roles before last_user_idx are dropped
++
++    return result
++
++
++# ============================================================
++# Vision Message Preprocessing
++# ============================================================
++
++def parse_tagged_text(text: str) -> Union[str, List[Dict[str, Any]]]:
++    """Convert ``<image>path</image>`` text into standard content blocks."""
++    matches = list(IMAGE_TAG_PATTERN.finditer(text))
++    remaining = IMAGE_TAG_PATTERN.sub("", text)
++    if "<image>" in remaining or "</image>" in remaining:
++        raise ValueError("Malformed <image>path</image> tag")
++    if not matches:
++        return text
++
++    blocks: List[Dict[str, Any]] = []
++    cursor = 0
++    for match in matches:
++        if match.start() > cursor:
++            blocks.append({"type": "text", "text": text[cursor:match.start()]})
++        path = match.group(1)
++        if not path:
++            raise ValueError("Image path must not be empty")
++        blocks.append({
++            "type": "image_url",
++            "image_url": {"url": path},
++        })
++        cursor = match.end()
++    if cursor < len(text):
++        blocks.append({"type": "text", "text": text[cursor:]})
++    return blocks
++
++
++def _is_image_block(block: Dict[str, Any]) -> bool:
++    """Return whether a content block is an OpenAI/Anthropic/internal image."""
++    return isinstance(block, dict) and block.get("type") in ("image", "image_url")
++
++
++def _extract_image(block: Dict[str, Any]) -> Dict[str, Any]:
++    """Normalize a supported image block into an internal image record."""
++    record: Dict[str, Any] = {"type": "image"}
++    if block.get("type") == "image_url":
++        image_url = block.get("image_url")
++        if isinstance(image_url, str):
++            record["url"] = image_url
++        else:
++            record["url"] = (image_url or {}).get("url", "")
++    else:
++        for key in ("source", "url", "data"):
++            if key in block:
++                record[key] = block[key]
++    if not any(record.get(key) for key in ("source", "url", "data")):
++        raise ValueError("Image block does not contain a valid source")
++    return record
++
++
++def _process_image_blocks(
++    blocks: List[Any], image_placeholder: str = IMAGE_PLACEHOLDER
++) -> Tuple[List[Any], List[Dict[str, Any]]]:
++    """Replace image blocks and collect their records in one ordered traversal."""
++    new_blocks: List[Any] = []
++    images: List[Dict[str, Any]] = []
++    for block in blocks:
++        if not isinstance(block, dict):
++            new_blocks.append(block)
++            continue
++        if _is_image_block(block):
++            new_blocks.append({"type": "text", "text": image_placeholder})
++            images.append(_extract_image(block))
++        elif block.get("type") == "tool_result" and isinstance(block.get("content"), list):
++            block = copy.copy(block)
++            block["content"], nested_images = _process_image_blocks(
++                block["content"], image_placeholder)
++            new_blocks.append(block)
++            images.extend(nested_images)
++        elif block.get("type") == "text":
++            text = block.get("text") or ""
++            if IMAGE_PLACEHOLDER in text:
++                raise ValueError(
++                    f"Text block contains image placeholder '{IMAGE_PLACEHOLDER}': "
++                    f"'{text[:100]}'. Images should be separate content blocks."
++                )
++            new_blocks.append(block)
++        else:
++            new_blocks.append(block)
++    return new_blocks, images
++
++
++def _validate_no_image_sp_tokens(msg: Dict[str, Any]) -> None:
++    """Reject user-supplied image placeholder tokens in textual fields."""
++    content = msg.get("content")
++    if isinstance(content, str) and IMAGE_PLACEHOLDER in content:
++        raise ValueError(
++            f"Message content contains image special token '{IMAGE_PLACEHOLDER}'. "
++            "Images should be provided as image content blocks."
++        )
++    reasoning_content = msg.get("reasoning_content")
++    if isinstance(reasoning_content, str) and IMAGE_PLACEHOLDER in reasoning_content:
++        raise ValueError(
++            f"reasoning_content contains image special token '{IMAGE_PLACEHOLDER}'"
++        )
++
++
++def process_image_messages(
++    messages: List[Dict[str, Any]],
++) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
++    """Normalize image blocks and return their records in prompt order."""
++    processed: List[Dict[str, Any]] = []
++    images: List[Dict[str, Any]] = []
++    for msg in messages:
++        msg = copy.deepcopy(msg)
++        _validate_no_image_sp_tokens(msg)
++
++        if isinstance(msg.get("content"), list) and "content_blocks" not in msg:
++            msg["content_blocks"] = msg.pop("content")
++
++        if msg.get("content_blocks"):
++            msg["content_blocks"], message_images = _process_image_blocks(
++                msg["content_blocks"])
++            images.extend(message_images)
++            if not isinstance(msg.get("content"), str):
++                texts = [
++                    block.get("text", "")
++                    for block in msg["content_blocks"]
++                    if isinstance(block, dict) and block.get("type") == "text"
++                ]
++                msg["content"] = "\n\n".join(texts)
++
++        processed.append(msg)
++    return processed, images
++
++
++def encode_messages(
++    messages: List[Dict[str, Any]],
++    thinking_mode: str,
++    context: Optional[List[Dict[str, Any]]] = None,
++    drop_thinking: bool = True,
++    add_default_bos_token: bool = True,
++    reasoning_effort: Optional[str] = None,
++    return_multi_modal_data: bool = False,
++) -> Any:
++    """Encode text or multimodal messages through one canonical public entrypoint.
++
++    Text-only calls preserve the original string-returning API. When
++    return_multi_modal_data is true, the result is ``(prompt, media_data)``.
++    """
++    context = context or []
++    processed_context, _ = process_image_messages(context) if context else ([], [])
++    processed_messages, images = process_image_messages(messages)
++    prompt = _encode_messages_text(
++        processed_messages,
++        thinking_mode=thinking_mode,
++        context=processed_context if processed_context else None,
++        drop_thinking=drop_thinking,
++        add_default_bos_token=add_default_bos_token,
++        reasoning_effort=reasoning_effort,
++    )
++    if return_multi_modal_data:
++        return prompt, {"images": images}
++    return prompt
++
++
++def load_cases(input_file: str) -> List[Dict[str, Any]]:
++    """Load one or more OpenAI-format conversation cases from JSON."""
++    with open(input_file) as file:
++        data = json.load(file)
++    if isinstance(data, dict):
++        data = [data]
++    elif data and isinstance(data[0], dict) and "role" in data[0]:
++        data = [{"messages": data}]
++
++    cases = []
++    for case in data:
++        messages = copy.deepcopy(case["messages"])
++        if "tools" in case:
++            if not messages:
++                raise ValueError("A case with tools must contain at least one message")
++            messages[0]["tools"] = case["tools"]
++        cases.append({
++            "messages": messages,
++            "context": case.get("context"),
++            "thinking_mode": case.get("thinking_mode"),
++            "reasoning_effort": case.get("reasoning_effort"),
++        })
++    return cases
++
++
++def encode_case(
++    case: Dict[str, Any], thinking_mode: str
++) -> Tuple[str, List[Dict[str, Any]]]:
++    """Encode one JSON case and return its current-turn image records."""
++    prompt, media_data = encode_messages(
++        case["messages"],
++        thinking_mode=case.get("thinking_mode") or thinking_mode,
++        context=case.get("context"),
++        reasoning_effort=case.get("reasoning_effort"),
++        return_multi_modal_data=True,
++    )
++    return prompt, media_data["images"]
++
++
++# ============================================================
++# Parsing (Decoding model output)
++# ============================================================
++
++def _read_until_stop(index: int, text: str, stop: List[str]) -> Tuple[int, str, Optional[str]]:
++    """
++    Read text from index until one of the stop strings is found.
++
++    Returns:
++        Tuple of (new_index, content_before_stop, matched_stop_string_or_None).
++    """
++    min_pos = len(text)
++    matched_stop = None
++
++    for s in stop:
++        pos = text.find(s, index)
++        if pos != -1 and pos < min_pos:
++            min_pos = pos
++            matched_stop = s
++
++    if matched_stop:
++        content = text[index:min_pos]
++        return min_pos + len(matched_stop), content, matched_stop
++    else:
++        content = text[index:]
++        return len(text), content, None
++
++
++def parse_tool_calls(index: int, text: str) -> Tuple[int, Optional[str], List[Dict[str, str]]]:
++    """
++    Parse DSML tool calls from text starting at the given index.
++
++    Args:
++        index: Starting position in text.
++        text: The full text to parse.
++
++    Returns:
++        Tuple of (new_index, last_stop_token, list_of_tool_call_dicts).
++        Each tool call dict has "name" and "arguments" keys.
++    """
++    tool_calls: List[Dict[str, Any]] = []
++    stop_token = None
++    tool_calls_end_token = f"</{dsml_token}{tool_calls_block_name}>"
++
++    while index < len(text):
++        index, _, stop_token = _read_until_stop(index, text, [f"<{dsml_token}invoke", tool_calls_end_token])
++        if _ != ">\n":
++            raise ValueError(f"Tool call format error: expected '>\\n' but got '{_}'")
++
++        if stop_token == tool_calls_end_token:
++            break
++
++        if stop_token is None:
++            raise ValueError("Missing special token in tool calls")
++
++        index, tool_name_content, stop_token = _read_until_stop(index, text, [f"<{dsml_token}parameter", f"</{dsml_token}invoke"])
++
++        p_tool_name = re.findall(r'^\s*name="(.*?)">\n$', tool_name_content, flags=re.DOTALL)
++        if len(p_tool_name) != 1:
++            raise ValueError(f"Tool name format error: '{tool_name_content}'")
++        tool_name = p_tool_name[0]
++
++        tool_args: Dict[str, Tuple[str, str]] = {}
++        while stop_token == f"<{dsml_token}parameter":
++            index, param_content, stop_token = _read_until_stop(index, text, [f"/{dsml_token}parameter"])
++
++            param_kv = re.findall(r'^ name="(.*?)" string="(true|false)">(.*?)<$', param_content, flags=re.DOTALL)
++            if len(param_kv) != 1:
++                raise ValueError(f"Parameter format error: '{param_content}'")
++            param_name, string, param_value = param_kv[0]
++
++            if param_name in tool_args:
++                raise ValueError(f"Duplicate parameter name: '{param_name}'")
++            tool_args[param_name] = (param_value, string)
++
++            index, content, stop_token = _read_until_stop(index, text, [f"<{dsml_token}parameter", f"</{dsml_token}invoke"])
++            if content != ">\n":
++                raise ValueError(f"Parameter format error: expected '>\\n' but got '{content}'")
++
++        tool_call = decode_dsml_to_arguments(tool_name=tool_name, tool_args=tool_args)
++        tool_calls.append(tool_call)
++
++    return index, stop_token, tool_calls
++
++
++def parse_message_from_completion_text(text: str, thinking_mode: str) -> Dict[str, Any]:
++    """
++    Parse a model completion text into a structured assistant message.
++
++    This function takes the raw text output from the model (a single assistant turn)
++    and extracts:
++    - reasoning_content (thinking block)
++    - content (summary/response)
++    - tool_calls (if any)
++
++    NOTE: This function is designed to parse only correctly formatted strings and
++    will raise ValueError for malformed output.
++
++    Args:
++        text: The raw completion text (including EOS token).
++        thinking_mode: Either "chat" or "thinking".
++
++    Returns:
++        Dict with keys: "role", "content", "reasoning_content", "tool_calls".
++        tool_calls are in OpenAI format.
++    """
++    summary_content, reasoning_content, tool_calls = "", "", []
++    index, stop_token = 0, None
++    tool_calls_start_token = f"\n\n<{dsml_token}{tool_calls_block_name}"
++
++    is_thinking = thinking_mode == "thinking"
++    is_tool_calling = False
++
++    if is_thinking:
++        index, content_delta, stop_token = _read_until_stop(index, text, [thinking_end_token, tool_calls_start_token])
++        reasoning_content = content_delta
++        assert stop_token == thinking_end_token, "Invalid thinking format: missing </think>"
++
++    index, content_delta, stop_token = _read_until_stop(index, text, [eos_token, tool_calls_start_token])
++    summary_content = content_delta
++    if stop_token == tool_calls_start_token:
++        is_tool_calling = True
++    else:
++        assert stop_token == eos_token, "Invalid format: missing EOS token"
++
++    if is_tool_calling:
++        index, stop_token, tool_calls = parse_tool_calls(index, text)
++
++        index, tool_ends_text, stop_token = _read_until_stop(index, text, [eos_token])
++        assert not tool_ends_text, "Unexpected content after tool calls"
++
++    assert len(text) == index and stop_token in [eos_token, None], "Unexpected content at end"
++
++    for sp_token in [bos_token, eos_token, thinking_start_token, thinking_end_token, dsml_token]:
++        assert sp_token not in summary_content and sp_token not in reasoning_content, \
++            f"Unexpected special token '{sp_token}' in content"
++
++    return {
++        "role": "assistant",
++        "content": summary_content,
++        "reasoning_content": reasoning_content,
++        "tool_calls": tool_calls_to_openai_format(tool_calls)
++    }
+diff --git a/image_processor.py b/image_processor.py
+new file mode 100644
+--- /dev/null
++++ b/image_processor.py
+@@ -0,0 +1,184 @@
++import base64
++import io
++import math
++from dataclasses import dataclass
++from urllib.request import urlopen
++
++import numpy as np
++import torch
++from PIL import Image, ImageOps
++
++IMAGE_START, IMAGE_PAD, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(5)
++COMPRESS_PAD_TO = 4
++
++
++@dataclass
++class ImageInput:
++    start: int
++    patches: torch.Tensor
++    n_vit_h: int
++    n_vit_w: int
++    types: torch.Tensor
++    perm: torch.Tensor
++
++
++def grid_tokens(best_height, best_width, patch_size, downsample_ratio):
++    """Number of LLM tokens the aligner grid occupies (N-layout, incl. row/align padding)."""
++    n_llm_h = math.ceil((best_height // patch_size) / downsample_ratio)
++    n_llm_w = math.ceil((best_width // patch_size) / downsample_ratio)
++    num_tokens = n_llm_h * (n_llm_w + 1) + 2
++    if n_llm_h % 2 == 1:
++        num_tokens += n_llm_w + 1
++    num_tokens += (n_llm_h + 1) // 2 * (n_llm_w + 1) % 2 * 2
++    return n_llm_h, n_llm_w, num_tokens
++
++
++def solve_resize_ratio(height, width, patch_size, downsample_ratio, max_n_token):
++    r = height / width
++    max_w_float = math.sqrt((max_n_token - 2) / r + 0.25) - 0.5
++    max_h_float = max_w_float * r
++    if max_w_float < 1.0:
++        max_w = 1
++        max_h = (max_n_token - 2) // (max_w + 1)
++        if max_h % 2 == 1:
++            max_h -= 1
++        best_width = max_w * patch_size * downsample_ratio
++        best_height = max_h * patch_size * downsample_ratio
++    elif max_h_float < 2.0:
++        max_h = 2
++        max_w = ((max_n_token - 2) // max_h) - 1
++        assert max_w > 1
++        best_width = max_w * patch_size * downsample_ratio
++        best_height = max_h * patch_size * downsample_ratio
++    else:
++        max_w = math.floor(max_w_float)
++        max_h = math.floor(max_h_float)
++        if max_h % 2 == 1:
++            max_h -= 1
++        beta = min(max_w * patch_size * downsample_ratio / width, max_h * patch_size * downsample_ratio / height)
++        best_width = math.floor(width * beta / patch_size) * patch_size
++        best_height = math.floor(height * beta / patch_size) * patch_size
++    n_llm_h, n_llm_w, num_tokens = grid_tokens(best_height, best_width, patch_size, downsample_ratio)
++    return n_llm_h, n_llm_w, best_height, best_width, num_tokens
++
++
++def safe_resize(height, width, best_height, best_width, patch_size, downsample_ratio, max_n_token):
++    max_n_token -= COMPRESS_PAD_TO - 1
++    n_llm_h, n_llm_w, num_tokens = grid_tokens(best_height, best_width, patch_size, downsample_ratio)
++    budget = max_n_token
++    while num_tokens > max_n_token:
++        n_llm_h, n_llm_w, best_height, best_width, num_tokens = solve_resize_ratio(
++            height, width, patch_size, downsample_ratio, budget)
++        budget -= 1
++    return n_llm_h, n_llm_w, best_height, best_width
++
++
++def load_image_bytes(record) -> bytes:
++    """Load image bytes from raw/base64 data, an Anthropic source, URL, or path."""
++    data = record.get("data")
++    if isinstance(data, bytes):
++        return data
++    if isinstance(data, str):
++        return base64.b64decode(data)
++
++    source = record.get("source")
++    if isinstance(source, dict):
++        if source.get("data") is not None:
++            return base64.b64decode(source["data"])
++        if source.get("url"):
++            return load_image_bytes({"url": source["url"]})
++
++    url = record.get("url")
++    if isinstance(url, str) and url:
++        if url.startswith("data:"):
++            header, _, payload = url.partition(",")
++            if ";base64" not in header:
++                raise ValueError(f"Unsupported data URL encoding: {header}")
++            return base64.b64decode(payload)
++        if url.startswith(("http://", "https://")):
++            with urlopen(url, timeout=30) as response:
++                return response.read()
++        with open(url, "rb") as file:
++            return file.read()
++
++    raise ValueError(f"Cannot load image from record: {list(record.keys())}")
++
++
++def load_image(record, args):
++    """Load and transform one image record into ViT patches."""
++
++    p = args.vision_patch_size
++    with Image.open(io.BytesIO(load_image_bytes(record))) as source:
++        image = source.convert("RGB")
++    width, height = image.size
++    if args.vision_max_wh_ratio is not None and width > height * args.vision_max_wh_ratio:
++        width = height * args.vision_max_wh_ratio
++    if 0 < width * height < args.vision_min_pixels:
++        ratio = (args.vision_min_pixels / (width * height)) ** 0.5
++        width = int(width * ratio)
++        height = int(height * ratio)
++    best_width = math.ceil(width / p) * p
++    best_height = math.ceil(height / p) * p
++    n_llm_h, n_llm_w, best_height, best_width = safe_resize(
++        height, width, best_height, best_width, p, args.vision_downsample_ratio, args.vision_max_n_token)
++    n_vit_h, n_vit_w = best_height // p, best_width // p
++    if args.vision_max_wh_ratio is not None and image.width >= args.vision_max_wh_ratio * image.height:
++        image = image.resize((best_width, best_height))
++    else:
++        image = ImageOps.pad(image, (best_width, best_height), color=(127, 127, 127))
++    x = torch.from_numpy(np.asarray(image, dtype=np.float32)).permute(2, 0, 1) / 255
++    x = ((x - 0.5) / 0.5).to(torch.bfloat16)
++    patches = x.reshape(3, n_vit_h, p, n_vit_w, p).permute(1, 3, 0, 2, 4).reshape(n_vit_h * n_vit_w, 3, p, p)
++    return patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w
++
++
++def build_image_block(n_llm_h: int, n_llm_w: int, start_pos: int):
++    """Builds the N-layout token types (final order) and the aligner-row order for IMAGE slots."""
++    compress_pad = COMPRESS_PAD_TO - 1 - start_pos % COMPRESS_PAD_TO
++    pad_h = n_llm_h % 2
++    rows = n_llm_h + pad_h
++    row_len = n_llm_w + 1
++    pad_last = rows // 2 * row_len % 2 * 2
++    types = torch.tensor(([IMAGE] * n_llm_w + [IMAGE_NEW_LINE]) * n_llm_h + [IMAGE_PAD] * (row_len * pad_h), dtype=torch.int64)
++    order = torch.arange(rows * row_len).view(rows // 2, 2, row_len).transpose(1, 2).reshape(-1)
++    image_idx = torch.full((rows * row_len,), -1, dtype=torch.int64)
++    image_idx.view(rows, row_len)[:n_llm_h, :n_llm_w] = torch.arange(n_llm_h * n_llm_w).view(n_llm_h, n_llm_w)
++    perm = image_idx[order]
++    perm = perm[perm >= 0]
++    types = torch.cat([
++        torch.full((compress_pad,), IMAGE_PAD, dtype=torch.int64),
++        torch.tensor([IMAGE_START]),
++        types[order],
++        torch.full((pad_last,), IMAGE_PAD, dtype=torch.int64),
++        torch.tensor([IMAGE_END]),
++    ])
++    return types, perm
++
++
++def prepare_vl_inputs(prompt, images, tokenizer, args):
++    """Expand image placeholder tokens into sentinel blocks and ImageInput values."""
++    from encoding_dsv4 import IMAGE_PLACEHOLDER
++
++    image_token_id = tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER)
++    if image_token_id is None or image_token_id == tokenizer.unk_token_id:
++        raise ValueError(f"Token not found in tokenizer: {IMAGE_PLACEHOLDER}")
++    prompt_tokens = tokenizer.encode(prompt)
++    num_placeholders = sum(token == image_token_id for token in prompt_tokens)
++    if num_placeholders != len(images):
++        raise ValueError(
++            f"Found {num_placeholders} image tokens but got {len(images)} images")
++
++    tokens, image_inputs = [], []
++    image_iter = iter(images)
++    for tok in prompt_tokens:
++        if tok != image_token_id:
++            tokens.append(tok)
++            continue
++        patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w = load_image(
++            next(image_iter), args)
++        types, perm = build_image_block(n_llm_h, n_llm_w, len(tokens))
++        image_inputs.append(ImageInput(len(tokens), patches, n_vit_h, n_vit_w, types, perm))
++        tokens += (args.vocab_size + types).tolist()
++    if not image_inputs:
++        return tokens, None
++    return tokens, image_inputs
+diff --git a/processing_deepseek_v4.py b/processing_deepseek_v4.py
+new file mode 100644
+--- /dev/null
++++ b/processing_deepseek_v4.py
+@@ -0,0 +1,363 @@
++"""DeepseekV4Processor — HF ProcessorMixin built on the OFFICIAL DeepSeek-V4
++image_processor.py + encoding_dsv4.py logic (portable, no vllm dependency).
++
++Text side:  encoding_dsv4.encode_messages  (chat rendering / apply_chat_template)
++Image side: image_processor.load_image + build_image_block + prepare_vl_inputs
++
++Official modules are loaded RELATIVE to this file's directory so the processor
++package can be dropped into any HF model/processor directory as-is.
++"""
++from __future__ import annotations
++
++import importlib.util as _ilu
++import io
++import os
++import sys
++import types
++import warnings
++from typing import Any, Dict, List, Optional, Union
++
++import torch
++from PIL import Image
++from transformers import AutoTokenizer, BatchFeature, ProcessorMixin
++from transformers.image_processing_utils import BaseImageProcessor
++
++_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
++
++
++IMAGE_SENTINEL_BASE_ID = 129257
++IMAGE_SENTINEL_END_ID = IMAGE_SENTINEL_BASE_ID + 4          # 129261
++IMAGE_TOKEN_ID = 129264                                      # fallback
++_IMAGE_SENTINEL_CHECKED = False
++
++
++def _validate_image_sentinel_ids(tokenizer) -> None:
++    global _IMAGE_SENTINEL_CHECKED
++    if _IMAGE_SENTINEL_CHECKED:
++        return
++    names = tokenizer.convert_ids_to_tokens([IMAGE_SENTINEL_BASE_ID + i for i in range(5)])
++    for i, name in enumerate(names):
++        if tokenizer.convert_tokens_to_ids(name) != IMAGE_SENTINEL_BASE_ID + i:
++            raise ValueError(
++                "DeepSeek-V4 vision sentinel block requires tokenizer ids "
++                f"{IMAGE_SENTINEL_BASE_ID}..{IMAGE_SENTINEL_BASE_ID + 4}; found "
++                f"{names!r}. Align IMAGE_SENTINEL_BASE_ID with "
++                "vllm_ascend/models/deepseek_v4/mm_preprocess.py."
++            )
++    _IMAGE_SENTINEL_CHECKED = True
++
++
++def _load_official(name: str, path: str):
++    spec = _ilu.spec_from_file_location(name, path)
++    mod = _ilu.module_from_spec(spec)
++    sys.modules[name] = mod
++    spec.loader.exec_module(mod)
++    return mod
++
++
++_IMG = _load_official("image_processor", os.path.join(_BASE_DIR, "image_processor.py"))
++_ENC = _load_official("encoding_dsv4", os.path.join(_BASE_DIR, "encoding_dsv4.py"))
++
++
++def _resolve_image_token_id(tokenizer) -> int:
++    """Return tokenizer's actual id for IMAGE_PLACEHOLDER, fallback IMAGE_TOKEN_ID."""
++    if tokenizer is None:
++        return IMAGE_TOKEN_ID
++    try:
++        tid = tokenizer.convert_tokens_to_ids(_ENC.IMAGE_PLACEHOLDER)
++    except Exception:
++        return IMAGE_TOKEN_ID
++    if tid is None or tid == getattr(tokenizer, "unk_token_id", None):
++        return IMAGE_TOKEN_ID
++    return int(tid)
++
++
++def _normalize_image(img: Any) -> dict:
++    if isinstance(img, Image.Image):
++        buf = io.BytesIO()
++        img.convert("RGB").save(buf, format="PNG")
++        return {"type": "image", "data": buf.getvalue()}
++    if isinstance(img, (bytes, bytearray)):
++        return {"type": "image", "data": bytes(img)}
++    if isinstance(img, str):
++        return {"type": "image", "url": img}
++    if isinstance(img, dict):
++        if "bytes" in img:
++            return {"type": "image", "data": bytes(img["bytes"])}
++        if "path" in img:
++            return {"type": "image", "url": str(img["path"])}
++        block = dict(img)
++        block.pop("type", None)
++        inner = block.get("image")
++        if inner is not None and not any(k in block for k in ("source", "url", "data")):
++            block.pop("image")
++            return _normalize_image(inner)
++        if any(k in block for k in ("source", "url", "data")):
++            return {"type": "image", **{k: v for k, v in block.items() if k in ("source", "url", "data")}}
++    raise TypeError(f"Cannot normalize image input: {type(img)}")
++
++
++class DeepseekV4ImageProcessor(BaseImageProcessor):
++    def __init__(self, patch_size=14, downsample_ratio=3, max_n_token=384,
++                 min_pixels=147456, max_wh_ratio=8, **kwargs):
++        super().__init__(**kwargs)
++        self.patch_size = int(patch_size)
++        self.downsample_ratio = int(downsample_ratio)
++        self.max_n_token = int(max_n_token)
++        self.min_pixels = int(min_pixels)
++        self.max_wh_ratio = int(max_wh_ratio)
++
++    def __call__(self, image: Any):
++        args = types.SimpleNamespace(
++            vision_patch_size=self.patch_size,
++            vision_downsample_ratio=self.downsample_ratio,
++            vision_max_n_token=self.max_n_token,
++            vision_min_pixels=self.min_pixels,
++            vision_max_wh_ratio=self.max_wh_ratio,
++        )
++        return _IMG.load_image(_normalize_image(image), args)
++
++
++def _prepare_vl_inputs(prompt, images, tokenizer, args, image_token_id=None):
++    if images:
++        _validate_image_sentinel_ids(tokenizer)
++    if image_token_id is None:
++        image_token_id = tokenizer.convert_tokens_to_ids(_ENC.IMAGE_PLACEHOLDER)
++    prompt_tokens = tokenizer.encode(prompt)
++    num_placeholders = sum(1 for tok in prompt_tokens if tok == image_token_id)
++    if num_placeholders != len(images):
++        ph_tok = tokenizer.convert_ids_to_tokens(image_token_id)
++        ph_special = image_token_id in getattr(tokenizer, "all_special_ids", [])
++        const_special = IMAGE_TOKEN_ID in getattr(tokenizer, "all_special_ids", [])
++        raise ValueError(
++            f"Found {num_placeholders} image tokens but got {len(images)} images. "
++            f"image_token_id={image_token_id} (token={ph_tok!r}, is_special={ph_special}); "
++            f"IMAGE_TOKEN_ID={IMAGE_TOKEN_ID} is_special={const_special}; "
++            f"sentinel range=({IMAGE_SENTINEL_BASE_ID}..{IMAGE_SENTINEL_END_ID}); "
++            f"prompt head={ (prompt[:200] if isinstance(prompt, str) else repr(prompt)[:200])!r }. "
++            "Hints: (A) agent_loop.py::_compute_multi_modal_inputs must call "
++            "processor.collapse_media_blocks(input_ids) BEFORE "
++            "decode(skip_special_tokens=True); (B) image_token_id must be a "
++            "NON-special in-vocab token so it survives decode+re-encode."
++        )
++    tokens, image_inputs = [], []
++    it = iter(images)
++    for tok in prompt_tokens:
++        if tok != image_token_id:
++            tokens.append(tok)
++            continue
++        patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w = _IMG.load_image(next(it), args)
++        types, perm = _IMG.build_image_block(n_llm_h, n_llm_w, len(tokens))
++        image_inputs.append({
++            "start": len(tokens),
++            "patches": patches,
++            "n_vit_h": n_vit_h, "n_vit_w": n_vit_w,
++            "n_llm_h": n_llm_h, "n_llm_w": n_llm_w,
++            "types": types, "perm": perm,
++        })
++        tokens += (IMAGE_SENTINEL_BASE_ID + types).tolist()
++    if not image_inputs:
++        return tokens, None
++    return tokens, image_inputs
++
++
++class DeepseekV4Processor(ProcessorMixin):
++    attributes = ["tokenizer", "image_processor"]
++
++    def __init__(self, tokenizer=None, image_processor=None, vocab_size=129280,
++                 chat_template=None, **kwargs):
++        if image_processor is None or not hasattr(image_processor, "patch_size"):
++            image_processor = DeepseekV4ImageProcessor()
++        from transformers.image_processing_utils import BaseImageProcessor, ImageProcessingMixin
++        kwargs.setdefault("tokenizer", tokenizer)
++        kwargs.setdefault(
++            "image_processor",
++            image_processor if isinstance(image_processor, ImageProcessingMixin) else BaseImageProcessor(),
++        )
++        super().__init__(**kwargs)
++        self.image_processor = image_processor
++        self.tokenizer = tokenizer
++        self.chat_template = chat_template
++        self.vocab_size = int(vocab_size)
++
++        # 启动自检：占位符 id 必须是 in-vocab 且非 special。
++        self._resolved_image_token_id = _resolve_image_token_id(tokenizer)
++        if tokenizer is not None:
++            if self._resolved_image_token_id != IMAGE_TOKEN_ID:
++                warnings.warn(
++                    f"IMAGE_TOKEN_ID constant ({IMAGE_TOKEN_ID}) != tokenizer id for "
++                    f"{_ENC.IMAGE_PLACEHOLDER!r} ({self._resolved_image_token_id}); "
++                    "collapse_media_blocks will use the tokenizer's id.",
++                    RuntimeWarning,
++                )
++            if self._resolved_image_token_id in getattr(tokenizer, "all_special_ids", []):
++                warnings.warn(
++                    f"image placeholder id {self._resolved_image_token_id} is a SPECIAL "
++                    "token — decode(skip_special_tokens=True) will drop it and the "
++                    "agent_loop round-trip cannot work. Choose a non-special in-vocab "
++                    "placeholder id.",
++                    RuntimeWarning,
++                )
++
++    def save_pretrained(self, save_directory, **kwargs):
++        # Preserve custom source and all image parameters for an offline reload.
++        import json
++        import shutil
++        from pathlib import Path
++
++        files = super().save_pretrained(save_directory, **kwargs)
++        target = Path(save_directory)
++        config = {
++            "vocab_size": self.vocab_size,
++            "image_processor": self.image_processor.to_dict(),
++            "chat_template": self.chat_template,
++        }
++        (target / "dsv4_processor_config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
++        for name in ("processing_deepseek_v4.py", "image_processor.py", "encoding_dsv4.py"):
++            source = Path(_BASE_DIR) / name
++            if source.resolve() != (target / name).resolve():
++                shutil.copy2(source, target / name)
++        return files
++
++    @classmethod
++    def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
++        import json
++        from pathlib import Path
++
++        config_path = Path(pretrained_model_name_or_path) / "dsv4_processor_config.json"
++        config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
++        vocab_size = kwargs.pop("vocab_size", config.get("vocab_size", 129280))
++        tokenizer = AutoTokenizer.from_pretrained(pretrained_model_name_or_path, **kwargs)
++        return cls(tokenizer=tokenizer,
++                   image_processor=DeepseekV4ImageProcessor(**config.get("image_processor", {})),
++                   vocab_size=vocab_size, chat_template=config.get("chat_template"))
++
++    @property
++    def image_token_id(self) -> int:
++        return self._resolved_image_token_id
++
++    def collapse_media_blocks(self, token_ids):
++        """Collapse each expanded [IMAGE_START..IMAGE_END] span to a single placeholder."""
++        if token_ids is None:
++            return token_ids
++        ids = list(token_ids)
++        if not ids:
++            return ids
++        out: List[int] = []
++        i, n = 0, len(ids)
++        start_id = IMAGE_SENTINEL_BASE_ID
++        end_id = IMAGE_SENTINEL_END_ID
++        placeholder_id = self.image_token_id
++        while i < n:
++            tok = ids[i]
++            if tok != start_id:
++                out.append(tok); i += 1; continue
++            j = i + 1
++            while j < n and ids[j] != end_id:
++                j += 1
++            if j >= n:
++                out.append(tok); i += 1; continue
++            out.append(placeholder_id)
++            i = j + 1
++        return out
++
++    @property
++    def _vision_args(self):
++        ip = self.image_processor
++        return types.SimpleNamespace(
++            vision_patch_size=ip.patch_size,
++            vision_downsample_ratio=ip.downsample_ratio,
++            vision_max_n_token=ip.max_n_token,
++            vision_min_pixels=ip.min_pixels,
++            vision_max_wh_ratio=ip.max_wh_ratio,
++            vocab_size=self.vocab_size,
++        )
++
++    def apply_chat_template(self, messages, add_generation_prompt=False,
++                            tokenize=False, **kwargs):
++        thinking_mode = kwargs.pop("thinking_mode", "chat")
++        drop_thinking = kwargs.pop("drop_thinking", True)
++        add_default_bos_token = kwargs.pop("add_default_bos_token", True)
++        reasoning_effort = kwargs.pop("reasoning_effort", None)
++        tools = kwargs.pop("tools", None)
++
++        norm: List[Dict[str, Any]] = []
++        for msg in messages:
++            m = dict(msg)
++            if tools is not None and m.get("role") == "user":
++                m["tools"] = tools
++            content = m.get("content")
++            if isinstance(content, str):
++                norm.append(m); continue
++            blocks: List[Any] = []
++            for item in content:
++                if isinstance(item, dict) and item.get("type") == "image":
++                    blocks.append(_normalize_image(item))
++                elif isinstance(item, dict) and item.get("type") == "text":
++                    blocks.append({"type": "text", "text": str(item.get("text", ""))})
++                elif isinstance(item, dict):
++                    blocks.append(item)
++                elif isinstance(item, str):
++                    blocks.append({"type": "text", "text": item})
++            m["content"] = blocks
++            norm.append(m)
++
++        prompt = _ENC.encode_messages(
++            norm,
++            thinking_mode=thinking_mode,
++            drop_thinking=drop_thinking,
++            add_default_bos_token=add_default_bos_token,
++            reasoning_effort=reasoning_effort,
++        )
++        if add_generation_prompt:
++            prompt = prompt.rstrip() + _ENC.ASSISTANT_SP_TOKEN
++        if tokenize:
++            return self.tokenizer.encode(prompt)
++        return prompt
++
++    def __call__(self, text=None, images=None, videos=None, audio=None,
++                 return_tensors=None, **kwargs):
++        del videos, audio, kwargs
++        texts = [text] if isinstance(text, str) else list(text or [])
++        records = [_normalize_image(img) for img in (images or [])]
++
++        all_input_ids, all_attention_mask = [], []
++        all_patches, all_vit_grid, all_llm_grid, all_perm, all_types = [], [], [], [], []
++        for t in texts:
++            tokens, image_inputs = _prepare_vl_inputs(
++                t, records, self.tokenizer, self._vision_args,
++                image_token_id=self.image_token_id,
++            )
++            all_input_ids.append(tokens)
++            all_attention_mask.append([1] * len(tokens))
++            for ii in image_inputs or []:
++                all_patches.append(ii["patches"])
++                all_vit_grid.append((ii["n_vit_h"], ii["n_vit_w"]))
++                all_llm_grid.append((ii["n_llm_h"], ii["n_llm_w"]))
++                all_perm.append(ii["perm"])
++                all_types.append(ii["types"])
++
++        if return_tensors == "pt":
++            out = {
++                "input_ids": torch.tensor(all_input_ids, dtype=torch.long),
++                "attention_mask": torch.tensor(all_attention_mask, dtype=torch.long),
++            }
++            if all_patches:
++                out.update({
++                    "patches": torch.cat(all_patches),
++                    "vit_grid": torch.tensor(all_vit_grid, dtype=torch.int64),
++                    "llm_grid": torch.tensor(all_llm_grid, dtype=torch.int64),
++                    "perm": torch.cat(all_perm),
++                    "types": torch.cat(all_types),
++                })
++            return BatchFeature(out)
++        out = {"input_ids": all_input_ids, "attention_mask": all_attention_mask}
++        if all_patches:
++            out.update({
++                "patches": torch.cat(all_patches),
++                "vit_grid": all_vit_grid,
++                "llm_grid": all_llm_grid,
++                "perm": torch.cat(all_perm).tolist(),
++                "types": torch.cat(all_types).tolist(),
++            })
++        return out
+\ No newline at end of file

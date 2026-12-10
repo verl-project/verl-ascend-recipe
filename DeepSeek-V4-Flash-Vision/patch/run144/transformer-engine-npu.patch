@@ -1,0 +1,33 @@
+diff --git a/transformer_engine/pytorch/ops/gemm.py b/transformer_engine/pytorch/ops/gemm.py
+--- a/transformer_engine/pytorch/ops/gemm.py
++++ b/transformer_engine/pytorch/ops/gemm.py
+@@ -321,6 +321,18 @@
+         if quantization_params is not None:
+             out = _process_debug_gemm_output(out, quantization_params)
+         return out
++
++    # [DSV4_M0_GUARD] aclnnGroupedMatmulV5 faults (aivec invalid GM in its
++    # internal Transpose kernel) when the token dim M is 0 and weights are
++    # non-contiguous views; return the correctly-shaped empty/zero output
++    # without launching the op.
++    if isinstance(A, torch.Tensor) and A.numel() == 0:
++        if group_type == 2:
++            return torch.zeros(
++                (len(group_split), A.shape[0], B[0].shape[-1]),
++                dtype=out_dtype, device=A.device,
++            )
++        return torch.zeros((0, B[0].shape[-1]), dtype=out_dtype, device=A.device)
+ 
+     if len(B) == 1 and B[0].dim() == 2 and group_type == 0:
+         # num_gemms == 1 (single split-M group, e.g. 1 local expert per EP
+@@ -466,6 +478,10 @@
+     group_split = _align_group_list_device(group_split, a_data.device)
+     g_size = len(group_split)
+ 
++    # [DSV4_M0_GUARD] zero tokens => zero wgrad contribution; skip the op.
++    if a_data.numel() == 0 or b_data.numel() == 0:
++        return None
++
+     if not is_low_precision:
+         # general_grouped_gemm is declared as (B, A, ...). The wgrad caller
+         # passes (saved_input, grad_output), and this helper receives the same

@@ -1,0 +1,84 @@
+diff --git a/dsv4_perf_timer.py b/dsv4_perf_timer.py
+--- a/dsv4_perf_timer.py
++++ b/dsv4_perf_timer.py
+@@ -25,7 +25,7 @@
+     row['explicit_tnd_calls'] = dict(explicit.CALL_COUNTS) if explicit is not None else {}
+     row['tnd_training_opp'] = os.environ.get('DSV4_TND_TRAIN_OPP')
+     row['custom_opp_prefix'] = os.environ.get('ASCEND_CUSTOM_OPP_PATH')
+-    folder=Path(os.environ['DSV4_PERF_DIR'])/'phase-timings';folder.mkdir(exist_ok=True)
++    folder=Path(os.environ['DSV4_PERF_DIR'])/'phase-timings';folder.mkdir(parents=True, exist_ok=True)
+     with (folder/f'rank{rank}-pid{os.getpid()}.jsonl').open('a') as stream:
+         stream.write(json.dumps(row)+'\n')
+ 
+diff --git a/rollout_lifecycle112.py b/rollout_lifecycle112.py
+--- a/rollout_lifecycle112.py
++++ b/rollout_lifecycle112.py
+@@ -20,6 +20,7 @@
+                peak_allocated_bytes=torch.npu.max_memory_allocated(),
+                peak_reserved_bytes=torch.npu.max_memory_reserved(), physical_boundary_bytes=total-free)
+     path = Path(os.environ['DSV4_PERF_DIR']) / f'rollout-lifecycle-rank{rank}.jsonl'
++    path.parent.mkdir(parents=True, exist_ok=True)
+     with path.open('a') as stream:
+         stream.write(json.dumps(row) + '\n')
+ 
+@@ -71,13 +72,14 @@
+     import indexer_projection111
+     import projection100
+     assert not hasattr(runner, '_lifecycle112')
+-    assert runner.model_config.enforce_eager is False
++    assert isinstance(runner.model_config.enforce_eager, bool)
+     assert runner.model_config.hf_config.n_routed_experts == 256
+     assert runner.model_config.hf_config.num_hidden_layers == 43
+     receipts = dict(projection=projection100.install(runner), canonical=canonical103.install(runner),
+                     indexer=indexer_projection111.install(runner))
+     state = runner._lifecycle112 = dict(dummy_depth=0, schedule={}, counts=Counter(), generation=0,
+-                                      graph_ids=set(), captured_layout=None, last_witness=None)
++                                      graph_ids=set(), captured_layout=None, last_witness=None,
++                                      graph_enabled=not runner.model_config.enforce_eager)
+     native_execute, native_dummy = runner.execute_model, runner._dummy_run
+     native_dispatch = runner._determine_batch_execution_and_padding
+     signature = inspect.signature(native_dispatch)
+@@ -104,7 +106,7 @@
+         key = ('dispatch', state['generation'], info['kind'], info['real_requests'],
+                int(bound.arguments['num_tokens']), int(result[1].num_tokens), str(result[0]))
+         state['counts'][json.dumps(key)] += 1
+-        assert runner.model_config.enforce_eager is False
++        assert runner.model_config.enforce_eager is (not state['graph_enabled'])
+         return result
+ 
+     runner.execute_model = MethodType(execute, runner)
+@@ -125,6 +127,14 @@
+         result = native(worker, *args, **kwargs)
+         runner = worker.model_runner
+         state = runner._lifecycle112
++        assert runner.model_config.enforce_eager is (not state['graph_enabled'])
++        if not state['graph_enabled']:
++            state['captured_layout'] = parameter_layout(runner.model)
++            state['last_witness'] = witness(runner.model)
++            emit(runner, 'native_eager_warmup_complete', captured=[],
++                 parameter_layout=state['captured_layout'], weight_witness=state['last_witness'],
++                 counters=dict(state['counts']))
++            return result
+         from vllm_ascend.compilation.acl_graph import _acl_graph_wrappers
+         captured = []
+         for wrapper in list(_acl_graph_wrappers):
+@@ -173,7 +183,8 @@
+                 layout = parameter_layout(runner.model)
+                 reference = state['captured_layout']
+                 changed = [name for name in layout if reference.get(name) != layout[name]]
+-                extra.update(layout_changed_parameters=changed, graph_reuse_layout_safe=not changed)
++                extra.update(layout_changed_parameters=changed,
++                             graph_reuse_layout_safe=not changed if state['graph_enabled'] else None)
+                 current = witness(runner.model)
+                 previous = state['last_witness']
+                 extra.update(weight_witness=current, prior_witness_available=previous is not None,
+@@ -181,7 +192,8 @@
+                              [name for name in current if current[name]['sha256'] != previous[name]['sha256']])
+                 state['last_witness'] = current
+                 emit(runner, label+'_after', generation=state['generation'], elapsed_seconds=time.monotonic()-before, **extra)
+-                assert not changed, ('Captured parameter layout changed during IPC reload', changed)
++                if state['graph_enabled']:
++                    assert not changed, ('Captured parameter layout changed during IPC reload', changed)
+             else:
+                 emit(runner, label+'_after', generation=state['generation'], elapsed_seconds=time.monotonic()-before,
+                      counters=dict(state['counts']))
