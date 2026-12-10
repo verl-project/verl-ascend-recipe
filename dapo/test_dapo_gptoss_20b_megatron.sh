@@ -15,12 +15,13 @@ set -xeuo pipefail
 # pip uninstall -y mbridge && pip install git+https://github.com/ISEEKYAN/mbridge@gpt-oss
 
 # # convert gptoss to bf16
+CONVERTED_MODEL_PATH="$HOME/models/gpt-oss-20b-bf16"
 cat > get_model.py << EOF
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, Mxfp4Config
 
 model_id = "openai/gpt-oss-20b"
-output_dir = "$HOME/models/gpt-oss-20b-bf16"
+output_dir = "$CONVERTED_MODEL_PATH"
 
 quantization_config = Mxfp4Config(dequantize=True)
 model_kwargs = dict(
@@ -96,7 +97,7 @@ RUNTIME_ENV=${RUNTIME_ENV:-"${WORKING_DIR}/verl/verl/trainer/runtime_env.yaml"}
 NNODES=${NNODES:-1}
 # Paths
 RAY_DATA_HOME=${RAY_DATA_HOME:-"${HOME}/verl"}
-MODEL_PATH=${MODEL_PATH:-"${RAY_DATA_HOME}/models/gpt-oss-20b"}
+MODEL_PATH=${MODEL_PATH:-"${CONVERTED_MODEL_PATH}"}
 CKPTS_DIR=${CKPTS_DIR:-"${RAY_DATA_HOME}/ckpts/${project_name}/${exp_name}"}
 TRAIN_FILE=${TRAIN_FILE:-"${RAY_DATA_HOME}/data/dapo-math-17k.parquet"}
 TEST_FILE=${TEST_FILE:-"${RAY_DATA_HOME}/data/aime-2024.parquet"}
