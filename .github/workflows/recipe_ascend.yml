@@ -1,0 +1,32 @@
+name: Ascend recipe smoke test
+
+on:
+  workflow_dispatch:
+    inputs:
+      device_id:
+        description: Reserved Ascend device number on the runner
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ascend-recipe-smoke
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    runs-on: [self-hosted, linux, ARM64, verl-recipe-ascend-a3]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Run DAPO predictor smoke test on Ascend
+        shell: bash
+        env:
+          NPU_DEVICE_ID: ${{ inputs.device_id }}
+          ASCEND_CI_IMAGE: ${{ vars.ASCEND_CI_IMAGE }}
+        run: bash .github/scripts/run_ascend_smoke.sh
