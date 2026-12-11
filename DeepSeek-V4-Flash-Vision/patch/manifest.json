@@ -6,7 +6,7 @@
       "files": 14,
       "purpose": "Vision prefill, BF16 projections, C4 pages, EP graph scheduling, CaMem and weight reload",
       "patch": "vllm-ascend.patch",
-      "sha256": "6fd5fcbbafd34273c4d338f8ec57698de8818662e2865df37445234d872f8d24"
+      "sha256": "f23f5e9c23fec153da997e37433afb937a2ec77416103e9ecc5b6d23653787dc"
     },
     {
       "directory": "mindspeed-bridge",
@@ -14,7 +14,7 @@
       "files": 8,
       "purpose": "Vision attention windows, image inputs and microbatch-bound expert routing",
       "patch": "mindspeed-bridge.patch",
-      "sha256": "2caa590b00cbc66250e39ffd5576d2ea80c5a3304368fd45719919d0070901a9",
+      "sha256": "601312b6e2460cb9551debb7b951a855ed1089df64bf0c637722df9ce66c882b",
       "branch": "26.3.0_v0.5.0"
     },
     {
@@ -23,7 +23,7 @@
       "files": 11,
       "purpose": "Vision processor and token wiring, Actor inputs, consistency check and colocated weight update",
       "patch": "verl.patch",
-      "sha256": "0c546d7cb3381406aa3283dddada6aeb48c7bab54ccd5b6938f91fa6ee74995b"
+      "sha256": "06c34ed4e300a1013a4d227f2a5fe95adb911772c056b10c7b666c77c75b8714"
     },
     {
       "directory": "transformer-engine-npu",

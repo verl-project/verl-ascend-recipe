@@ -83,86 +83,69 @@ index 4bd00f7..6b37c84 100644
          mrope_nested = torch.nested.nested_tensor_from_jagged(
              position_ids.values()[1:].transpose(0, 1).contiguous(), offsets=input_ids.offsets()
 diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
-index b25b6be..07c4c37 100644
+index b25b6be..e708db3 100644
 --- a/verl/trainer/ppo/v1/trainer_base.py
 +++ b/verl/trainer/ppo/v1/trainer_base.py
-@@ -1700,6 +1700,10 @@ class PPOTrainer(ABC):
+@@ -1650,6 +1650,9 @@ class PPOTrainer(ABC):
+         #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
+         rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
+         bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
++        check_vision = os.environ.get("DSV4_VISION_RL") == "1"
++        if check_vision and (bypass_recomputing_logprobs or not self.config.actor_rollout_ref.rollout.calculate_log_probs):
++            raise ValueError("Vision consistency requires sampled rollout logprobs and independent Actor recomputation")
+         if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
+             data = tq.kv_batch_get(
+                 keys=batch.keys, partition_id=batch.partition_id, select_fields=["rollout_log_probs"]
+@@ -1700,6 +1703,10 @@ class PPOTrainer(ABC):
          # 4. calculate rollout vs actor logprobs diff
          if self.config.actor_rollout_ref.rollout.calculate_log_probs:
              metrics.update(calculate_debug_metrics(data))
-+            if os.environ.get("DSV4_VISION_RL") == "1":
-+                from verl.utils.debug.dsv4_consistency import check
++            if check_vision:
++                from verl.utils.debug.metrics import vision_consistency_metrics
 +
-+                check(data.batch, self.global_steps)
++                metrics.update(vision_consistency_metrics(data.batch))
  
          return batch
  
-diff --git a/verl/utils/debug/dsv4_consistency.py b/verl/utils/debug/dsv4_consistency.py
-new file mode 100644
-index 0000000..48fddde
---- /dev/null
-+++ b/verl/utils/debug/dsv4_consistency.py
-@@ -0,0 +1,60 @@
-+"""Stop before Actor update when valid-token probability consistency fails."""
-+import json
-+import os
-+from pathlib import Path
+diff --git a/verl/utils/debug/metrics.py b/verl/utils/debug/metrics.py
+index f3d7e0a..060dc27 100644
+--- a/verl/utils/debug/metrics.py
++++ b/verl/utils/debug/metrics.py
+@@ -133,3 +133,34 @@ def calculate_debug_metrics(data: DataProto) -> dict:
+         "training/rollout_logprobs_diff_max": torch.max(rollout_logprobs_diff).detach().item(),
+         "training/rollout_logprobs_diff_mean": torch.mean(rollout_logprobs_diff).detach().item(),
+     }
 +
 +
-+def paired_metrics(reference, current):
-+    import torch
-+    assert reference.device.type == current.device.type == 'cpu'
-+    assert reference.shape == current.shape and reference.numel() > 0
-+    finite = torch.isfinite(reference) & torch.isfinite(current)
-+    nonfinite = int((~finite).sum())
-+    if nonfinite:
-+        return dict(tokens=reference.numel(), nonfinite=nonfinite)
-+    a, b = reference.double(), current.double()
-+    error = (a - b).abs()
-+    centered_a, centered_b = a - a.mean(), b - b.mean()
-+    denominator = centered_a.square().sum().sqrt() * centered_b.square().sum().sqrt()
-+    pearson = float((centered_a * centered_b).sum() / denominator) if denominator > 0 else None
-+    return dict(tokens=a.numel(), nonfinite=0, mae=float(error.mean()),
-+                p99=float(torch.quantile(error, .99)), max=float(error.max()), pearson=pearson)
++def vision_consistency_metrics(batch):
++    """Check valid pre-update Actor/Rollout pairs; empty or constant groups have no Pearson."""
++    mask = batch["response_mask"].detach().to(device="cpu", dtype=torch.bool)
++    actor, rollout = (batch[key].detach().to(device="cpu", dtype=torch.float64)
++                      for key in ("old_log_probs", "rollout_log_probs"))
++    if mask.ndim != 2 or actor.shape != mask.shape or rollout.shape != mask.shape or not mask.any():
++        raise ValueError("Vision consistency requires aligned logprobs and a nonempty response mask")
 +
-+
-+def metrics(batch):
-+    import torch
-+    mask = batch['response_mask'].detach().to(device='cpu', dtype=torch.bool)
-+    actor = batch['old_log_probs'].detach().to(device='cpu', dtype=torch.float64)
-+    rollout = batch['rollout_log_probs'].detach().to(device='cpu', dtype=torch.float64)
-+    assert actor.shape == rollout.shape == mask.shape and mask.ndim == 2
-+    assert int(mask.sum()) > 0
 +    first = mask & (mask.long().cumsum(-1) == 1)
-+    groups = {}
-+    for name, selected in [('all', mask), ('first', first), ('later', mask & ~first)]:
-+        if not bool(selected.any()):
-+            groups[name] = dict(tokens=0, probability=None, raw_logprob=None)
++    stats = {}
++    for group, valid in (("all", mask), ("first", first), ("later", mask & ~first)):
++        a, r = actor[valid], rollout[valid]
++        stats[f"vision/{group}/tokens"] = a.numel()
++        if a.numel() == 0:
 +            continue
-+        a, r = actor[selected], rollout[selected]
-+        groups[name] = dict(tokens=int(selected.sum()), raw_logprob=paired_metrics(a, r),
-+                            probability=paired_metrics(a.exp(), r.exp()))
-+    overall = groups['all']
-+    passed = (overall['raw_logprob']['nonfinite'] == 0 and
-+              overall['probability']['nonfinite'] == 0 and
-+              overall['probability'].get('mae', float('inf')) < .01)
-+    return dict(passed=passed, groups=groups, response_trajectories=mask.shape[0],
-+                valid_response_tokens=int(mask.sum()),
-+                probability_guard='Probability MAE < 0.01; all valid logprob/probability pairs finite',
-+                mask='Native response_mask true positions; padding excluded',
-+                comparison='Current pre-update Actor vs same rollout trajectories',
-+                top1_token_agreement=None, dp_rank_metrics=None)
-+
-+
-+def check(batch, step):
-+    row = metrics(batch)
-+    row.update(step=int(step), phase='old_logprob_before_ref_and_actor_update')
-+    path = Path(os.environ['DSV4_PERF_DIR']) / f'consistency-step-{step}.json'
-+    with path.open('x') as stream:
-+        json.dump(row, stream, indent=2)
-+    print('RL_CONSISTENCY_GUARD ' + json.dumps(row), flush=True)
-+    assert row['passed'], ('Actor/Rollout consistency guard failed before update', str(path), row['groups']['all'])
-+    return row
++        for kind, x, y in (("raw_logprob", a, r), ("probability", a.exp(), r.exp())):
++            key = f"vision/{group}/{kind}"
++            invalid = int((~(x.isfinite() & y.isfinite())).sum())
++            if invalid:
++                raise ValueError(f"{key} contains {invalid} nonfinite token pairs")
++            error = (x - y).abs()
++            mae = error.mean().item()
++            if group == "all" and kind == "probability" and not mae < 0.01:
++                raise ValueError(f"Actor/Rollout probability MAE {mae} must be < 0.01 before update")
++            stats.update({f"{key}_mae": mae, f"{key}_p99": error.quantile(0.99).item(),
++                          f"{key}_max": error.max().item()})
++            if x.numel() > 1 and x.min() != x.max() and y.min() != y.max():
++                stats[f"{key}_pearson"] = torch.corrcoef(torch.stack((x, y)))[0, 1].item()
++    return stats
 diff --git a/verl/utils/megatron_utils.py b/verl/utils/megatron_utils.py
 index e47ec92..544fe6c 100644
 --- a/verl/utils/megatron_utils.py
@@ -282,7 +265,7 @@ index 33d06e9..a3074e5 100644
 +        # Text-only _encode would discard media; render both sides through the processor.
 +        return self.render_delta_token_id(previous_messages, appended_messages, add_generation_prompt=True, tools=tools)
 diff --git a/verl/utils/tokenizer/tokenizer.py b/verl/utils/tokenizer/tokenizer.py
-index 65f528b..8657c83 100644
+index 65f528b..51a537a 100644
 --- a/verl/utils/tokenizer/tokenizer.py
 +++ b/verl/utils/tokenizer/tokenizer.py
 @@ -89,6 +89,41 @@ def get_processor_token_id(processor, token_name: str) -> int | None:
@@ -327,10 +310,11 @@ index 65f528b..8657c83 100644
  def _split_videos_and_metadata(videos):
      if videos is None:
          return None, None
-@@ -192,8 +227,29 @@ def hf_processor(name_or_path, **kwargs):
+@@ -192,15 +227,38 @@ def hf_processor(name_or_path, **kwargs):
      """
      from transformers import AutoConfig, AutoProcessor, PreTrainedTokenizerBase
  
++    config = None
 +    direct_vision_processor = False
      try:
 -        processor = AutoProcessor.from_pretrained(name_or_path, **kwargs)
@@ -358,7 +342,16 @@ index 65f528b..8657c83 100644
          # In newer transformers, AutoProcessor may legitimately fall back to a
          # tokenizer backend (e.g. TokenizersBackend) for text-only models.
          # Treat it as "no multimodal processor" and let callers use hf_tokenizer.
-@@ -232,6 +288,8 @@ def hf_processor(name_or_path, **kwargs):
+         if isinstance(processor, PreTrainedTokenizerBase):
+             return None
+ 
+-        config = AutoConfig.from_pretrained(name_or_path, **kwargs)
++        if config is None:
++            config = AutoConfig.from_pretrained(name_or_path, **kwargs)
+ 
+         # Bind vlm model's get_rope_index method to processor.
+         processor.config = config
+@@ -232,6 +290,8 @@ def hf_processor(name_or_path, **kwargs):
                  # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
                  # per-image-token check (which Qwen's processor lacks).
                  processor.validate_inputs = lambda *args, **kwargs: None
@@ -367,7 +360,7 @@ index 65f528b..8657c83 100644
              case _:
                  raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
  
-@@ -240,6 +298,8 @@ def hf_processor(name_or_path, **kwargs):
+@@ -240,6 +300,8 @@ def hf_processor(name_or_path, **kwargs):
              if hasattr(model_class, "get_vision_position_ids"):
                  processor.get_vision_position_ids = types.MethodType(model_class.get_vision_position_ids, processor)
      except Exception as e:
@@ -377,10 +370,10 @@ index 65f528b..8657c83 100644
          # TODO(haibin.lin): try-catch should be removed after adding transformer version req to setup.py to avoid
          # silent failure
 diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/engine/megatron/transformer_impl.py
-index fe7a356..c0f95f0 100644
+index fe7a356..fde9eb1 100644
 --- a/verl/workers/engine/megatron/transformer_impl.py
 +++ b/verl/workers/engine/megatron/transformer_impl.py
-@@ -337,11 +337,35 @@ class MegatronEngine(BaseEngine):
+@@ -337,11 +337,34 @@ class MegatronEngine(BaseEngine):
          from verl.models.mcore.bridge import AutoBridge
  
          # Use Megatron-Bridge to convert HF config to Megatron config
@@ -405,7 +398,6 @@ index fe7a356..c0f95f0 100644
 +        if is_dsv4_vision:
 +            bridge_name = type(getattr(bridge, "_model_bridge", None)).__name__
 +            provider_name = type(provider).__name__
-+            logger.info("DSv4 vision bridge dispatch: bridge=%s provider=%s", bridge_name, provider_name)
 +            if (
 +                bridge_name != "DeepSeekV4FlashVisionBridge"
 +                or provider_name != "DeepSeekV4FlashVisionModelProvider"
@@ -419,7 +411,7 @@ index fe7a356..c0f95f0 100644
  
          # Match verl implementation (need variable_seq_lengths)
          from megatron.core.transformer.enums import AttnBackend
-@@ -1017,6 +1041,18 @@ class MegatronEngine(BaseEngine):
+@@ -1017,6 +1040,18 @@ class MegatronEngine(BaseEngine):
          """Cache static export tasks while preserving Bridge's specialized FP8 task planning."""
          if getattr(self.bridge, "export_weight_dtype", None) == "fp8":
              return None
@@ -438,7 +430,7 @@ index fe7a356..c0f95f0 100644
          if self._hf_export_tasks is None:
              self._hf_export_tasks = self.bridge.get_conversion_tasks(self.module)
          return self._hf_export_tasks
-@@ -1406,7 +1442,11 @@ class MegatronEngineWithLMHead(MegatronEngine):
+@@ -1406,7 +1441,11 @@ class MegatronEngineWithLMHead(MegatronEngine):
                  multi_modal_inputs,
                  logits_processor=logits_processor,
                  logits_processor_args=logits_processor_args,
@@ -452,7 +444,7 @@ index fe7a356..c0f95f0 100644
                  data_format=data_format,
                  mtp_enable_train=self.model_config.mtp.enable and self.model_config.mtp.enable_train,
 diff --git a/verl/workers/rollout/vllm_rollout/utils.py b/verl/workers/rollout/vllm_rollout/utils.py
-index 9677c13..86e4126 100644
+index 9677c13..06c415e 100644
 --- a/verl/workers/rollout/vllm_rollout/utils.py
 +++ b/verl/workers/rollout/vllm_rollout/utils.py
 @@ -278,6 +278,12 @@ class vLLMColocateWorkerExtension:
@@ -480,12 +472,3 @@ index 9677c13..86e4126 100644
  
      def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
          """Apply buffer updates to the main model and any synced MTP drafter.
-@@ -409,6 +420,8 @@ class vLLMColocateWorkerExtension:
-             else:
-                 if param_updates:
-                     for model in self._iter_all_models():
-+                        if hasattr(self.model_runner, "_vision_rl"):
-+                            patch_vllm_moe_model_weight_loader(model)
-                         model_updates = drop_tied_alias_updates(model, param_updates)
-                         if peft_config is None:
-                             model.load_weights(model_updates)

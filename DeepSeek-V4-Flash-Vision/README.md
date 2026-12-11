@@ -6,14 +6,25 @@
 
 ## 补丁和依赖
 
-| 补丁 | 负责的功能 |
-| --- | --- |
-| `vllm-ascend.patch` | 图像块完整 prefill、视觉计算、wo_b 的 FP32 TP 求和、小行数 BF16 projection、C4 缓存页、V1 Graph 的 EP 模式协商、CaMem 分块卸载、专家权重重载和 Graph 参数布局校验 |
-| `mindspeed-bridge.patch` | 将 processor 特征转换为 Actor 图像输入，处理视觉 Attention 窗口和 ViT 计算，加载视觉路由 bias，并在 Actor 重计算时恢复对应 micro-batch 的路由 token IDs。打包序列的位置、CP 的 KV 通信和 PP stage 形状使用上游实现 |
-| `verl.patch` | 选择 Vision processor 和 Continuous Token builder，保留图片占位符和 EOS，接入 Actor、pageable 参数备份以及 Rollout 权重同步。在有效响应 token 上检查 Actor/Rollout 的 Probability MAE 小于 0.01 且数值有限 |
-| `transformer-engine-npu.patch` | 单个文件的零 token 修复。EP 分发可能使本地专家收到空输入。空 GEMM 返回形状正确的空输出，零贡献的权重梯度跳过底层 NPU 算子 |
+下表按执行顺序说明每项改动解决的问题。历史 NPU 数字标出比较对象；CPU 用例检验具体接口，不能据此推算四机 MAE 或吞吐。
 
-vLLM、Megatron Core、Megatron Bridge 和 TransferQueue 使用原仓源码。每个依赖的 commit、补丁 SHA256 和 processor 文件校验值见 [manifest](patch/manifest.json)。
+| 触发条件与代码 | 省略后的后果 | 保留的处理及依据 |
+| --- | --- | --- |
+| 多图或追加图片。verl 的 `tokenizer`、`continuous_token_wiring`、`deepseek`、`agent_loop`，vLLM-Ascend 的 `mm_preprocess` | 文本 builder 无法编码追加图片。把相邻相同占位符合并，可能使两张图只剩一个位置。对已展开的 prompt 再找占位符也会失败。 | 从可信 processor 目录加载配套实现，保留 V4 EOS 和前缀规则，按完整图像块还原占位符并检查图片数。Rollout 直接识别已展开的块。CPU 用例覆盖相邻两图、占位符丢失和普通 processor。 |
+| 四机 Actor 初始化及输入。verl 的 `transformer_impl`、`model_forward`、`util`，Bridge 的 `image_records`、Vision model | 在当前环境省掉注册会选中 `MLAModelProvider`。即使模型选对，通用 VLM 路径也可能传入 dense IDs，而图像记录按另一份 packed IDs 定位。 | 显式注册，按 HF 配置构造 Vision provider 并检查结果。把处理后的 patch、grid 和排列映射到同一份 token buffer，配置构造的 Bridge 按配置导出同步权重。四台新进程均复现了注册前后 provider 的变化；CPU 用例检查图像偏移和 grid 不匹配。 |
+| 图像双向 Attention。vLLM-Ascend 的 `platform`、`scheduler`、`dsa_v1`，Bridge 的 `csa` 和 `csa_kvallgather_context_parallel` | chunk 边界切进图像时，早先的图像 token 看不到块尾。只使用文本的因果滑窗也会遗漏图像内可见的 key。 | 调度器在图像双向区间前截断或一次处理完整区间；Actor 按文档生成图像窗口。Rollout 的 ratio-4 prefill 仅重算实际索引越出原滑窗的行，并沿用该行的压缩 key。20 个同步/异步 CPU 调度用例覆盖边界。显式重算对吞吐的单项影响尚未测量。 |
+| 视觉塔。两端的 `vision.py`、`attn_fused.py` 和 Vision model | 同一张图在 Actor 与 Rollout 上走不同精度的 RoPE、不同 Attention 布局或 SwiGLU，可能产生不同视觉特征并传入语言模型。 | 两端对齐 half-mode RoPE、RMSNorm、BSND v3 Attention 和 SwiGLU 的实现。依据是两端的算子调用和布局；历史四步结果未分离每个算子的 MAE 贡献。 |
+| TP8 归约及小行数 BF16 投影。vLLM-Ascend 的 `model`、`projection` | 相同 `wo_b` 局部输出在 BF16 求和后不同。共享专家 gate/up、CV KV 和 C4 indexer 的小行数输入也可能因 GEMM 形状不同给出不同结果。 | 只把 TP 求和升到 FP32，再转回原 dtype；小投影统一到 16 行后切回真实行。Run69/70 的 `wo_b` 局部 Max 从 0.0625 降到 0；Run100/111 覆盖固定轨迹。16 行仅用于这些局部 GEMM，5/6/7 个请求仍可使用 Graph8。 |
+| C4 页表示。vLLM-Ascend 的 `c4_pages`、`model_runner_v1` | 同一逻辑 KV 内容分布在不同物理页时，原生 C4 路径可产生不同 logits。仅固定 capture size 无法约束物理页分配。 | 校验块表，再按表顺序构造供原生算子读取的页和映射，保留无效页标记。Run101 有自然页与重排页对照；Run105 在混合 DP 上追加三轮通过。此处理有复制成本，尚无单项加速结论。 |
+| 视觉路由及 PP4 重算。Bridge 的 `router`、Vision checkpoint 映射和 `attention` | 丢掉 `bias_vl` 或用文本 ID 表路由图像 token 会选错专家。PP 交错时只保存最后一次 forward 的 ID，较早 micro-batch 的 backward 重算可能使用另一批 ID。 | 加载 FP32 视觉偏置并区分图像与文本路由。将 IDs 绑定到各 micro-batch 的 packed metadata，重算到该层时恢复。本地用固定 Megatron 的 checkpoint 闭包验证了两种反向顺序。 |
+| 尚待单独验证的 Rollout 路由选择。vLLM-Ascend 的 `fused_topk_router` | 撤销这一行后，支持视觉 hash 算子的硬件会恢复上游融合实现。上游已经传递 `bias_vl`；当前固定版本没有证据证明切回必然导致选错专家。 | 暂沿用历史验收环境的显式 sqrt-softplus 视觉路由。最小删除判据是只恢复上游分支，对同一组实际 logits 比较五类图像 sentinel 和文本 token 的专家 ID、权重，再通过既有固定轨迹完整 logits 门槛。 |
+| EP64 的 Graph 模式协商。vLLM-Ascend 的 `model_runner_v1` | 只在 DP 组收集意见会漏掉同一 TP 组的其他 rank。参与同一 EP collective 的 rank 可能选择不同执行模式。 | 汇总 TP 与 DP 的 token 数和模式再统一选择。历史 Run105 的混合负载 4/5/6/7 实际协商到共同 Graph8，64 rank 有真实 replay 记录。 |
+| 全量模型 offload。vLLM-Ascend 的 `camem` 和 verl 的 `megatron_utils` | Rollout sleep 和 Actor 参数备份都可能一次申请很大的锁页内存。历史 Actor 侧记录过 8 GiB 申请失败，Eager 也可触发。 | Actor 使用可分页备份。Vision Rollout 使用可分页备份和可复用的 16 MiB 锁页 DMA 缓冲，实际搬运时才申请；其他模型继续使用直接锁页搬运。CPU 用例检查双向分块、尾块和错误返回。此项针对内存可用性。 |
+| 更新后的 Rollout。vLLM-Ascend 的 `expert_layout`、`rl_lifecycle`、`worker` 和 verl 的 IPC 接口 | 推理态专家权重的两条轴与 checkpoint 加载布局不同。若更新替换了参数存储或改变 stride，已捕获的图可能引用旧布局。 | 收桶前用转置视图恢复加载布局，沿用上游每轮一次的加载器安装和收完全部桶后的处理；Graph 模式在捕获后记录布局，同步后核对。CPU 两桶用例覆盖实际 verl IPC 回调顺序、写入值和存储地址。布局检查本身无法证明真实 replay。 |
+| 更新前数值验收。verl 的 `trainer_base` 和 `debug/metrics` | 普通训练指标只记录差异。跳过 Actor 重算会让两份 logprob 来自同一侧，失去比较意义。 | 要求独立 Actor logprob；只统计 `response_mask` 内的位置，拒绝非有限值或总体 Probability MAE ≥ 0.01。全部、首个及后续响应 token 的 Probability/Raw MAE、P99、Max 和有定义的 Pearson 进入 trainer 日志。CPU 用例覆盖 padding NaN、有效位置非有限和禁用重算。 |
+| EP 出现零 token。TransformerEngine-NPU 的 `ops/gemm.py` | 空专家也可能进入 NPU grouped GEMM 或权重梯度累加；零长度维度与非连续权重组合有底层算子失败风险。 | 前向直接返回对应形状和 dtype 的空结果，反向跳过零贡献的累加。CPU 用例检查两个 group type 的形状和非空回到原路径。 |
+
+vLLM、Megatron Core、Megatron Bridge 和 TransferQueue 使用原仓源码。MindSpeed-Bridge 的 packed 位置、KV 通信和 mHC 的 PP 宽度使用固定版本已有实现。CountBenchQA 评分函数只负责示例数据的整数答案解析；换数据集时可替换。每个依赖的 commit、补丁 SHA256 和 processor 文件校验值见 [manifest](patch/manifest.json)。
 
 | 组件 | 版本 / 要求 |
 | --- | --- |

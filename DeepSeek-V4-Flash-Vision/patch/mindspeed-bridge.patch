@@ -258,14 +258,14 @@ index 6744c31..661d2b6 100644
  
  __all__ = ["fused_attention", "fused_enabled", "set_fused_enabled"]
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
-index 1da460d..5c749bc 100644
+index 1da460d..1bf15f0 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
 @@ -35,6 +35,7 @@ from megatron.core import tensor_parallel
  from megatron.core.transformer import MegatronModule
  
  from . import attn_fused, rmsnorm_fused, rope_fused, swiglu_fused
-+from .image_records import image_records
++from .image_records import image_records, image_span
  
  
  # Official sentinel type ids (image_processor.py: IMAGE_START..IMAGE_END = 0..4).
@@ -316,7 +316,7 @@ index 1da460d..5c749bc 100644
          if self.pre_process:
              # Embedding zero-masks out-of-range ids (image blocks are
              # vocab_size + type); overwritten with the encoded blocks below.
-@@ -372,6 +380,40 @@ class DeepSeekV4FlashVisionModel(MegatronModule):
+@@ -372,6 +380,28 @@ class DeepSeekV4FlashVisionModel(MegatronModule):
                      decoder_input,
                      group=self.language_model.pg_collection.tp,
                  ).contiguous()
@@ -326,13 +326,7 @@ index 1da460d..5c749bc 100644
 +            if images and any(images):
 +                if input_ids.shape[0] != 1 or len(images) != 1:
 +                    raise ValueError("Packed Vision image records must index a single packed token buffer")
-+                for image in images[0]:
-+                    types = image["types"]
-+                    starts = (types == IMAGE_START).nonzero().flatten().tolist()
-+                    ends = (types == IMAGE_END).nonzero().flatten().tolist()
-+                    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
-+                        raise ValueError("Packed Vision attention requires one complete span per image")
-+                    spans.append((int(image["start"]) + starts[0], int(image["start"]) + ends[0] + 1))
++                spans = [image_span(image) for image in images[0]]
 +            packed_seq_params.dsv4_layer0_image_spans = tuple(spans)
 +        if (os.environ.get("DSV4_DENSE_IMAGE_WINDOW") == "1"
 +                and packed_seq_params is None and images and any(images)
@@ -342,13 +336,7 @@ index 1da460d..5c749bc 100644
 +            bounds = torch.full((*input_ids.shape, 2), -1, dtype=torch.int32)
 +            for row, records in enumerate(images):
 +                for image in records:
-+                    types = image["types"]
-+                    starts = (types == IMAGE_START).nonzero().flatten().tolist()
-+                    ends = (types == IMAGE_END).nonzero().flatten().tolist()
-+                    if len(starts) != 1 or len(ends) != 1:
-+                        raise ValueError("Dense Vision probe requires one complete span per image")
-+                    start = int(image["start"]) + starts[0]
-+                    end = int(image["start"]) + ends[0] + 1
++                    start, end = image_span(image)
 +                    if not 0 <= start < end <= input_ids.size(1):
 +                        raise ValueError("Dense Vision image span is outside the token buffer")
 +                    bounds[row, start:end, 0] = start
@@ -359,14 +347,25 @@ index 1da460d..5c749bc 100644
              # still flow through — the MTP stack expands next-token embeddings
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/image_records.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/image_records.py
 new file mode 100644
-index 0000000..1350cba
+index 0000000..70e36b1
 --- /dev/null
 +++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/image_records.py
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,54 @@
 +"""Adapt packed processor tensors to the Vision model's per-image input records."""
 +
 +SENTINEL_BASE = 129257
 +START, PAD, IMAGE, NEWLINE, END = range(5)
++
++
++def image_span(record):
++    """Return the bidirectional [start, end) interval, excluding leading padding."""
++    types = record["types"]
++    starts = (types == START).nonzero().flatten().tolist()
++    ends = (types == END).nonzero().flatten().tolist()
++    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
++        raise ValueError("Vision attention requires one complete span per image")
++    offset = int(record["start"])
++    return offset + starts[0], offset + ends[0] + 1
 +
 +
 +def image_records(features, ids):
