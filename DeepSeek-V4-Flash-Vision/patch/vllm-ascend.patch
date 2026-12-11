@@ -1,0 +1,856 @@
+diff --git a/vllm_ascend/ascend_forward_context.py b/vllm_ascend/ascend_forward_context.py
+index 6b9b985..c35ce4c 100644
+--- a/vllm_ascend/ascend_forward_context.py
++++ b/vllm_ascend/ascend_forward_context.py
+@@ -1,4 +1,5 @@
+ import math
++import os
+ from contextlib import contextmanager
+ from contextvars import ContextVar
+ from enum import Enum
+@@ -391,6 +392,9 @@ def select_moe_comm_method(
+     if not is_moe_model(vllm_config):
+         return None
+ 
++    if os.environ.get("DSV4_FORCE_MOE_ALLTOALL") == "1":
++        return MoECommType.ALLTOALL
++
+     mc2_tokens_capacity = get_mc2_tokens_capacity()
+     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
+     lora_config = getattr(vllm_config, "lora_config", None)
+diff --git a/vllm_ascend/attention/dsa_v1.py b/vllm_ascend/attention/dsa_v1.py
+index cc6bdd0..e4aaf1d 100644
+--- a/vllm_ascend/attention/dsa_v1.py
++++ b/vllm_ascend/attention/dsa_v1.py
+@@ -337,6 +337,64 @@ class AscendDSAC128StateBackend(AscendDSABackend):
+         return [8, 16, 32]
+ 
+ 
++def _dsv4_ratio4_explicit_context(q, original, compressed, original_indices, compressed_indices, sinks, scale, chunk=16):
++    rows = []
++    for start in range(0, len(q), chunk):
++        stop = min(start + chunk, len(q))
++        original_ids = original_indices[start:stop]
++        compressed_ids = compressed_indices[start:stop]
++        keys = torch.cat((original[original_ids.clamp_min(0)], compressed[compressed_ids.clamp_min(0)]), 1).float()
++        mask = torch.cat((original_ids >= 0, compressed_ids >= 0), 1)
++        scores = torch.bmm(q[start:stop].float(), keys.transpose(1, 2)) * scale
++        scores = scores.masked_fill(~mask[:, None], -torch.inf)
++        probs = torch.cat((scores, sinks[None, :, None].expand(len(keys), -1, 1)), dim=-1).softmax(-1)
++        values = keys.masked_fill(~mask[..., None], 0.0)
++        rows.append(torch.bmm(probs[..., :-1], values).to(q.dtype))
++    return torch.cat(rows)
++
++
++def _dsv4_layer2_vision_context(q, native, args):
++    """Re-evaluate changed original-KV rows with the same compressed keys."""
++    ori = args["ori_kv"]
++    cmp = args["cmp_kv"]
++    ends = args["cu_seqlens_q"].tolist()
++    lengths = args["seqused_kv"].tolist()
++    original_indices = args["ori_sparse_indices"].squeeze(1)
++    compressed_indices = args["cmp_sparse_indices"].squeeze(1)
++    for request, (first, last, length) in enumerate(zip(ends[:-1], ends[1:], lengths, strict=True)):
++        if first == last or not length:
++            continue
++        block = ori.size(1)
++        physical_pages = args["ori_block_table"][request, :(length+block-1)//block].long()
++        sorted_pages, local_pages = physical_pages.sort()
++        slots = original_indices[first:last].long()
++        lookup = torch.searchsorted(sorted_pages, slots.clamp_min(0) // block)
++        safe_lookup = lookup.clamp_max(len(sorted_pages)-1)
++        exists = (lookup < len(sorted_pages)) & (sorted_pages[safe_lookup] == slots.clamp_min(0) // block)
++        logical = local_pages[safe_lookup] * block + slots % block
++        logical = torch.where((slots >= 0) & exists & (logical < length), logical, -1)
++        pos = torch.arange(length-last+first, length, device=q.device)
++        wider = ((logical >= 0) & ((logical > pos[:,None]) |
++                    (logical < pos[:,None] - args["ori_win_left"]))).any(1).nonzero().flatten()
++        if not len(wider):
++            continue
++        original = ori[physical_pages].flatten(0,1)[:length,0]
++        cmp_length = length // 4
++        if not cmp_length:
++            continue
++        width = cmp.size(1)
++        pages = args["cmp_block_table"][request, :(cmp_length+width-1)//width].long()
++        compressed = cmp[pages].flatten(0,1)[:cmp_length,0]
++        selected_cmp = compressed_indices[first:last][wider].long()
++        if (selected_cmp >= cmp_length).any():
++            raise ValueError("Layer 2 Ratio-4 compressed indices outside the logical prefix")
++        native[first+wider] = _dsv4_ratio4_explicit_context(
++            q[first+wider], original, compressed, logical[wider], selected_cmp,
++            args["sinks"].float(), args["softmax_scale"])
++    return native
++
++
++
+ @dataclass
+ class AscendDSAReqMetadata:
+     """Unified metadata for all requests in one attention invocation."""
+@@ -2376,4 +2434,11 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+             q = self.turboquant.forward(q)
+         with attention_transfer_window():
+             result = attn_op(q, **attn_kwargs)[0]
++            capture=getattr(self,"_dsv4_actual_kwargs_capture",None)
++            if capture is not None:capture("native",q,attn_kwargs,result)
++            if (has_prefill and self.compress_ratio == 4
++                    and attn_kwargs.get("ori_sparse_indices") is not None
++                    and attn_kwargs["layout_kv"] == "PA_ND" and self.turboquant is None):
++                result = _dsv4_layer2_vision_context(q, result, attn_kwargs)
++
+         return self.turboquant.inverse(result) if self.turboquant is not None else result
+diff --git a/vllm_ascend/device_allocator/camem.py b/vllm_ascend/device_allocator/camem.py
+index 70bdbc3..edbf788 100644
+--- a/vllm_ascend/device_allocator/camem.py
++++ b/vllm_ascend/device_allocator/camem.py
+@@ -28,6 +28,23 @@ from acl.rt import memcpy  # type: ignore # noqa: F401
+ from vllm.logger import logger
+ 
+ 
++def _copy_with_staging(device_ptr, host_tensor, staging, to_host):
++    """Keep full backups pageable and bound each pinned DMA transfer."""
++    for offset in range(0, host_tensor.numel(), staging.numel()):
++        count = min(staging.numel(), host_tensor.numel() - offset)
++        chunk = staging[:count]
++        if to_host:
++            rc = memcpy(chunk.data_ptr(), count, device_ptr + offset, count, 2)
++            if rc != 0:
++                raise RuntimeError(f"CaMem staged D2H failed: rc={rc}, offset={offset}, bytes={count}")
++            host_tensor[offset:offset + count].copy_(chunk, non_blocking=False)
++        else:
++            chunk.copy_(host_tensor[offset:offset + count], non_blocking=False)
++            rc = memcpy(device_ptr + offset, count, chunk.data_ptr(), count, 1)
++            if rc != 0:
++                raise RuntimeError(f"CaMem staged H2D failed: rc={rc}, offset={offset}, bytes={count}")
++
++
+ def find_loaded_library(lib_name) -> str | None:
+     """
+     According to according to https://man7.org/linux/man-pages/man5/proc_pid_maps.5.html,
+@@ -80,6 +97,7 @@ class AllocationData:
+     handle: HandleType
+     tag: str
+     cpu_backup_tensor: torch.Tensor | None = None
++    retained_during_sleep: bool = False
+ 
+ 
+ def create_and_map(allocation_handle: HandleType) -> None:
+@@ -177,13 +195,18 @@ class CaMemAllocator:
+             data.cpu_backup_tensor = None
+         return data.handle
+ 
+-    def sleep(self, offload_tags: tuple[str, ...] | str | None = None) -> None:
++    @__import__("dsv4_perf_timer").phase("rollout_allocator_sleep")
++    def sleep(
++        self, offload_tags: tuple[str, ...] | str | None = None, *, keep_tags: tuple[str, ...] = ()
++    ) -> None:
+         """
+         Put the allocator in sleep mode.
+         All data in the memory allocation with the specified tag will be
+         offloaded to CPU memory, and others will be discarded.
+         :param offload_tags: The tags of the memory allocation that will be
+             offloaded. The rest of the memory allocation will be discarded.
++        :param keep_tags: Keep these tags mapped for this sleep/wake cycle.
++            They take precedence over offload_tags.
+         """
+         if offload_tags is None:
+             # by default, allocated tensors are offloaded
+@@ -193,6 +216,10 @@ class CaMemAllocator:
+             offload_tags = (offload_tags,)
+ 
+         assert isinstance(offload_tags, tuple)
++        assert isinstance(keep_tags, tuple)
++        offload_tags = tuple(tag for tag in offload_tags if tag not in keep_tags)
++        if keep_tags:
++            logger.info("CaMem cold-start sleep: keeping tags resident: %s", keep_tags)
+ 
+         offload_count = sum(1 for data in self.pointer_to_data.values() if data.tag in offload_tags)
+         logger.info(
+@@ -206,24 +233,27 @@ class CaMemAllocator:
+         # avoids rtMemcpy errors observed when releasing the mappings too early.
+         torch.npu.synchronize()
+ 
++        staging = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device="cpu", pin_memory=True)
+         for ptr, data in self.pointer_to_data.items():
+             if data.tag == CaMemAllocator.sleep_persistent_tag:
+                 # This memory is not offloaded or released during sleep.
+                 continue
++            data.retained_during_sleep = data.tag in keep_tags
++            if data.retained_during_sleep:
++                assert data.cpu_backup_tensor is None, "Cannot retain an offloaded allocation"
++                continue
+             handle = data.handle
+             if data.tag in offload_tags:
+                 size_in_bytes = handle[1]
+-                cpu_backup_tensor = torch.empty(size_in_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+-                cpu_ptr = cpu_backup_tensor.data_ptr()
+-                ACL_MEMCPY_DEVICE_TO_HOST = 2
+-                dest_max = cpu_ptr + size_in_bytes * 2
+-                memcpy(cpu_ptr, dest_max, ptr, size_in_bytes, ACL_MEMCPY_DEVICE_TO_HOST)
++                cpu_backup_tensor = torch.empty(size_in_bytes, dtype=torch.uint8, device="cpu", pin_memory=False)
++                _copy_with_staging(ptr, cpu_backup_tensor, staging, to_host=True)
+                 data.cpu_backup_tensor = cpu_backup_tensor
+             unmap_and_release(handle)
+ 
+         gc.collect()
+         torch.npu.empty_cache()
+ 
++    @__import__("dsv4_perf_timer").phase("rollout_allocator_wake")
+     def wake_up(self, tags: list[str] | None = None) -> None:
+         """
+         Wake up the allocator from sleep mode.
+@@ -236,21 +266,21 @@ class CaMemAllocator:
+             len(self.pointer_to_data),
+             tags or "all",
+         )
++        staging = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device="cpu", pin_memory=True)
+         for ptr, data in self.pointer_to_data.items():
+             if data.tag == CaMemAllocator.sleep_persistent_tag:
+                 # It was never released in sleep(), so there is nothing to remap.
+                 continue
++            if data.retained_during_sleep:
++                # The first Actor sync overwrites this existing mapping.
++                continue
+             if tags is None or data.tag in tags:
+                 handle = data.handle
+                 create_and_map(handle)
+                 if data.cpu_backup_tensor is not None:
+                     cpu_backup_tensor = data.cpu_backup_tensor
+                     if cpu_backup_tensor is not None:
+-                        size_in_bytes = cpu_backup_tensor.numel() * cpu_backup_tensor.element_size()
+-                        cpu_ptr = cpu_backup_tensor.data_ptr()
+-                        ACL_MEMCPY_HOST_TO_DEVICE = 1
+-                        dest_max = ptr + size_in_bytes * 2
+-                        memcpy(ptr, dest_max, cpu_ptr, size_in_bytes, ACL_MEMCPY_HOST_TO_DEVICE)
++                        _copy_with_staging(ptr, cpu_backup_tensor, staging, to_host=False)
+                         data.cpu_backup_tensor = None
+ 
+     @contextmanager
+diff --git a/vllm_ascend/models/deepseek_v4/mm_preprocess.py b/vllm_ascend/models/deepseek_v4/mm_preprocess.py
+index 84da0a1..54a9b9f 100644
+--- a/vllm_ascend/models/deepseek_v4/mm_preprocess.py
++++ b/vllm_ascend/models/deepseek_v4/mm_preprocess.py
+@@ -237,6 +237,46 @@ def build_image_block_pad_free(n_llm_h: int, n_llm_w: int):
+     return build_image_block(n_llm_h, n_llm_w, COMPRESS_PAD_TO - 1)
+ 
+ 
++def _split_image_sentinel_blocks(token_ids: Sequence[int]) -> "list[tuple[int, int]]":
++    """Split maximal runs of in-vocab image sentinel ids into per-image blocks.
++
++    Each block is ``[IMAGE_PAD * compress_pad, IMAGE_START, <N-layout
++    interleave>, IMAGE_PAD * pad_last, IMAGE_END]`` (see ``build_image_block``).
++    Blocks often abut without text in between, so runs are split on the block
++    structure (leading pads -> IMAGE_START -> ... -> IMAGE_END), not on run
++    boundaries alone.
++    """
++    lo = IMAGE_SENTINEL_BASE_ID
++    hi = IMAGE_SENTINEL_BASE_ID + len(IMAGE_SENTINEL_TOKEN_NAMES)
++    start_id = IMAGE_SENTINEL_BASE_ID + IMAGE_START
++    pad_id = IMAGE_SENTINEL_BASE_ID + IMAGE_PAD
++    end_id = IMAGE_SENTINEL_BASE_ID + IMAGE_END
++
++    blocks: "list[tuple[int, int]]" = []
++    i, n = 0, len(token_ids)
++    while i < n:
++        if not (lo <= token_ids[i] < hi):
++            i += 1
++            continue
++        block_start = i
++        while i < n and token_ids[i] == pad_id:
++            i += 1
++        if i >= n or token_ids[i] != start_id:
++            i = block_start + 1
++            continue
++        end = i
++        while end < n and token_ids[end] != end_id:
++            end += 1
++        if end >= n:
++            i = block_start + 1
++            continue
++        blocks.append((block_start, end + 1))
++        i = end + 1
++    return blocks
++
++
++
++
+ class DeepseekV4VLImageProcessor:
+     """Per-image transform (the PIL-input equivalent of the reference
+     ``load_image``)."""
+@@ -487,6 +527,40 @@ class DeepseekV4VLMultiModalProcessor(BaseMultiModalProcessor[DeepseekV4VLProces
+         first use its supported base implementation, then prepend each image
+         block's compressor-alignment padding and rebuild placeholder offsets.
+         """
++        image_updates = mm_prompt_updates.get("image", [])
++        if image_updates:
++            # verl continuous-token prompts can arrive already expanded: the
++            # image placeholder is replaced by the full sentinel block ahead of
++            # time (verl processing_deepseek_v4.py IMAGE_SENTINEL_BASE_ID), so
++            # there is no placeholder token left to replace. Build the
++            # placeholders directly from the in-vocab sentinel runs; every
++            # sentinel embedding is overwritten by the model before decoding.
++            placeholder_id = self.info.get_image_placeholder_token_id()
++            if placeholder_id not in token_ids:
++                validate_image_sentinel_ids(self.info.get_tokenizer())
++                image_embed_id = IMAGE_SENTINEL_BASE_ID + IMAGE
++                blocks = _split_image_sentinel_blocks(token_ids)
++                if len(blocks) != len(image_updates):
++                    raise ValueError(
++                        "DeepSeek-V4 pre-expanded prompt: found "
++                        f"{len(blocks)} image sentinel blocks but "
++                        f"{len(image_updates)} images were provided."
++                    )
++                return token_ids, {
++                    "image": [
++                        PlaceholderFeaturesInfo(
++                            modality="image",
++                            item_idx=item_idx,
++                            start_idx=start,
++                            tokens=token_ids[start:end],
++                            is_embed=torch.tensor(
++                                [t == image_embed_id for t in token_ids[start:end]],
++                                dtype=torch.bool,
++                            ),
++                        )
++                        for item_idx, (start, end) in enumerate(blocks)
++                    ]
++                }
+         new_token_ids, base_placeholders = super()._apply_prompt_updates(
+             token_ids,
+             mm_prompt_updates,
+diff --git a/vllm_ascend/models/deepseek_v4/model.py b/vllm_ascend/models/deepseek_v4/model.py
+index 298f739..ceb8652 100644
+--- a/vllm_ascend/models/deepseek_v4/model.py
++++ b/vllm_ascend/models/deepseek_v4/model.py
+@@ -24,6 +24,7 @@
+ # limitations under the License.
+ #
+ import math
++import copy
+ import typing
+ from collections.abc import Callable, Iterable
+ from itertools import islice
+@@ -41,6 +42,7 @@ from vllm.distributed import (
+     get_pp_group,
+     get_tensor_model_parallel_rank,
+     get_tensor_model_parallel_world_size,
++    tensor_model_parallel_all_reduce,
+ )
+ from vllm.distributed.utils import get_pp_indices
+ from vllm.forward_context import get_forward_context, is_forward_context_available
+@@ -280,6 +282,17 @@ class DeepseekV4MoE(nn.Module):
+         self.tp_rank = get_tensor_model_parallel_rank()
+         layer_idx = int(prefix.split(sep=".")[-2])
+         self.layer_idx = layer_idx
++        # Mixed pruned checkpoints keep hash layers at their original width.
++        hash_experts = getattr(config, "hash_n_routed_experts", config.n_routed_experts)
++        if hash_experts != config.n_routed_experts:
++            if parallel_config.enable_eplb or getattr(get_ascend_config(), "mix_placement", False):
++                raise ValueError("Mixed hash expert counts require EPLB and mix_placement disabled")
++            if not isinstance(hash_experts, int) or hash_experts < config.num_experts_per_tok:
++                raise ValueError("Invalid hash_n_routed_experts")
++            if layer_idx < config.num_hash_layers and not is_draft_layer:
++                config = copy.copy(config)
++                config.n_routed_experts = hash_experts
++            print(f"MIXED_EXPERT_LAYOUT layer={layer_idx} experts={config.n_routed_experts}", flush=True)
+         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.5)
+         self.swiglu_limit = getattr(config, "swiglu_limit", None)
+ 
+@@ -461,6 +474,23 @@ def _get_llama_4_scaling(
+     return scaling[..., None, None]
+ 
+ 
++class DeepseekV4OProjection(RowParallelLinear):
++    """Keep BF16 projection outputs, accumulating only the TP sum in FP32."""
++
++    def __init__(self, *args, reduce_results=True, **kwargs):
++        super().__init__(*args, reduce_results=False, **kwargs)
++        assert not self.return_bias
++        self.reduce_o_projection = reduce_results
++
++    def forward(self, input_):
++        output = super().forward(input_)
++        if self.reduce_o_projection and self.tp_size > 1:
++            # BF16 TP summation can round identical rows differently when
++            # their buffer offsets select different reduction partitions.
++            output = tensor_model_parallel_all_reduce(output.float()).to(output.dtype)
++        return output
++
++
+ class DeepseekV4Attention(nn.Module):
+     def __init__(
+         self,
+@@ -538,7 +568,7 @@ class DeepseekV4Attention(nn.Module):
+         # npu_transpose_batchmatmul / npu_transpose_quant_batchmatmul,
+         # so the weight must remain ND.
+         self.wo_a.skip_weight_nz_conversion = True
+-        self.wo_b = RowParallelLinear(
++        self.wo_b = DeepseekV4OProjection(
+             self.n_groups * config.o_lora_rank,
+             self.dim,
+             bias=False,
+@@ -1124,7 +1154,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+             ckpt_gate_proj_name="gate_proj",
+             ckpt_down_proj_name="down_proj",
+             ckpt_up_proj_name="up_proj",
+-            num_experts=self.config.n_routed_experts
++            num_experts=max(self.config.n_routed_experts, getattr(self.config, "hash_n_routed_experts", self.config.n_routed_experts))
+             + (self.config.n_shared_experts if getattr(get_ascend_config(), "mix_placement", False) else 0),
+             num_redundant_experts=0,
+         )
+@@ -1153,7 +1183,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+             ckpt_gate_proj_name="gate_proj",
+             ckpt_down_proj_name="down_proj",
+             ckpt_up_proj_name="up_proj",
+-            num_experts=self.config.n_routed_experts
++            num_experts=max(self.config.n_routed_experts, getattr(self.config, "hash_n_routed_experts", self.config.n_routed_experts))
+             + (self.config.n_shared_experts if rocm_aiter_moe_shared_expert_enabled else 0),
+             num_redundant_experts=self.num_redundant_experts,
+         )
+@@ -1220,6 +1250,8 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+             if "sink" in name:
+                 if is_pp_missing_parameter(name, self):
+                     continue
++                if name not in params_dict:
++                    continue
+                 param = params_dict[name]
+                 if enable_dsa_cp():
+                     param.data.copy_(loaded_weight)
+@@ -1261,7 +1293,8 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+ 
+                 if is_pp_missing_parameter(name, self):
+                     continue
+-
++                if name not in params_dict:
++                    continue
+                 param = params_dict[name]
+                 weight_loader = param.weight_loader
+                 weight_loader(param, loaded_weight, shard_id)
+@@ -1324,7 +1357,8 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+ 
+                         if is_pp_missing_parameter(name_mapped, self):
+                             continue
+-
++                        if name_mapped not in params_dict:
++                            continue
+                         param = params_dict[name_mapped]
+                         # We should ask the weight loader to return success or
+                         # not here since otherwise we may skip experts with
+@@ -1362,7 +1396,8 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+ 
+                         if is_pp_missing_parameter(name, self):
+                             continue
+-
++                        if name not in params_dict:
++                            continue
+                         param = params_dict[name]
+                         weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                         weight_loader(param, loaded_weight)
+diff --git a/vllm_ascend/models/deepseek_v4/vision.py b/vllm_ascend/models/deepseek_v4/vision.py
+index 2e93646..46fd6aa 100644
+--- a/vllm_ascend/models/deepseek_v4/vision.py
++++ b/vllm_ascend/models/deepseek_v4/vision.py
+@@ -11,6 +11,7 @@ from functools import lru_cache
+ 
+ import torch
+ import torch.nn.functional as F
++import torch_npu
+ from torch import nn
+ 
+ 
+@@ -25,9 +26,15 @@ def get_vision_cos_sin(n_h: int, n_w: int, dim: int, theta: float) -> tuple[torc
+ 
+ 
+ def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
++    # Aligned with megatron _apply_rotary (fused kernel, bf16 cos/sin, half mode).
+     dtype = x.dtype
+-    x1, x2 = x.float().chunk(2, dim=-1)
+-    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).to(dtype)
++    cos = cos.to(dtype)
++    sin = sin.to(dtype)
++    cos2 = torch.cat([cos, cos], dim=-1).unsqueeze(0)
++    sin2 = torch.cat([sin, sin], dim=-1).unsqueeze(0)
++    return torch_npu.npu_rotary_mul(
++        x.unsqueeze(0), cos2, sin2, rotary_mode="half"
++    ).squeeze(0)
+ 
+ 
+ class DeepseekV4RMSNorm(nn.Module):
+@@ -37,10 +44,9 @@ class DeepseekV4RMSNorm(nn.Module):
+         self.weight = nn.Parameter(torch.ones(dim, dtype=torch.float32))
+ 
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
+-        dtype = x.dtype
+-        x = x.float()
+-        x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.eps)
+-        return (self.weight * x).to(dtype)
++        # Aligned with megatron DeepSeekViTRMSNorm (fused CANN kernel) for
++        # train/rollout bitwise parity.
++        return torch_npu.npu_rms_norm(x, self.weight, self.eps)[0]
+ 
+ 
+ class DeepseekV4PatchEmbed(nn.Module):
+@@ -61,12 +67,22 @@ class DeepseekV4VisionAttention(nn.Module):
+         self.wo = nn.Linear(config.vision_dim, config.vision_dim)
+ 
+     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
++        # Aligned with megatron DeepSeekViTAttention (fused CANN attention).
++        import math as _math
+         n = x.size(0)
+         q, k, v = (t.view(n, self.n_heads, self.head_dim) for t in self.wqkv(x).chunk(3, dim=-1))
+         q = apply_rotary(q, cos, sin)
+         k = apply_rotary(k, cos, sin)
+-        o = F.scaled_dot_product_attention(q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1))
+-        return self.wo(o.transpose(0, 1).reshape(n, -1))
++        q4 = q.view(1, n, self.n_heads, self.head_dim)
++        k4 = k.view(1, n, self.n_heads, self.head_dim)
++        v4 = v.view(1, n, self.n_heads, self.head_dim)
++        scale = 1.0 / _math.sqrt(self.head_dim)
++        y = torch.ops.npu.npu_fusion_attention_v3(
++            q4, k4, v4, self.n_heads, "BSND", None, None, None, scale, 1.0,
++            2147483647, 2147483647, 0, None, None, None, 0, True, False,
++        )
++        o = y[0].view(n, self.n_heads, self.head_dim).to(q.dtype).reshape(n, -1)
++        return self.wo(o)
+ 
+ 
+ class DeepseekV4VisionMLP(nn.Module):
+@@ -76,8 +92,8 @@ class DeepseekV4VisionMLP(nn.Module):
+         self.w2 = nn.Linear(config.vision_inter_dim, config.vision_dim, bias=False)
+ 
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
+-        gate, up = self.w1(x).chunk(2, dim=-1)
+-        return self.w2(F.silu(gate) * up)
++        # Aligned with megatron DeepSeekViTMLP (fused CANN swiglu).
++        return self.w2(torch_npu.npu_swiglu(self.w1(x), dim=-1))
+ 
+ 
+ class DeepseekV4VisionBlock(nn.Module):
+diff --git a/vllm_ascend/ops/fused_moe/moe_mlp.py b/vllm_ascend/ops/fused_moe/moe_mlp.py
+index 2925040..34a9a6e 100644
+--- a/vllm_ascend/ops/fused_moe/moe_mlp.py
++++ b/vllm_ascend/ops/fused_moe/moe_mlp.py
+@@ -15,8 +15,12 @@
+ # This file is a part of the vllm-ascend project.
+ 
+ 
++import os
++
+ import torch
+ import torch_npu
++import torch.nn.functional as F
++from vllm.logger import logger
+ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+ 
+ from vllm_ascend.device.device_op import DeviceOperator
+@@ -24,6 +28,9 @@ from vllm_ascend.ops.activation import AscendSwigluOAIAndMul, AscendSwigluStepAn
+ from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+ 
+ 
++_EXPLICIT_SWIGLU_LOGGED = False
++
++
+ def apply_moe_mlp(
+     mlp_compute_input: MoEMlpComputeInput,
+     quant_method,
+@@ -92,7 +99,16 @@ def _unified_apply_activation(
+             gate, up = hidden_states.chunk(2, dim=-1)
+             gate.clamp_(max=mlp_compute_input.swiglu_limit)
+             up.clamp_(min=-mlp_compute_input.swiglu_limit, max=mlp_compute_input.swiglu_limit)
+-        hidden_states = torch_npu.npu_swiglu(hidden_states)
++        if os.environ.get("DSV4_MOE_EXPLICIT_SWIGLU") == "1":
++            global _EXPLICIT_SWIGLU_LOGGED
++            if mlp_compute_input.swiglu_limit <= 0:
++                gate, up = hidden_states.chunk(2, dim=-1)
++            if not _EXPLICIT_SWIGLU_LOGGED:
++                logger.warning("DSV4 explicit SwiGLU active: shape=%s", tuple(hidden_states.shape))
++                _EXPLICIT_SWIGLU_LOGGED = True
++            hidden_states = F.silu(gate) * up
++        else:
++            hidden_states = torch_npu.npu_swiglu(hidden_states)
+ 
+     return hidden_states
+ 
+diff --git a/vllm_ascend/ops/fused_moe/router/fused_topk_router.py b/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
+index a90cfaf..f426188 100644
+--- a/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
++++ b/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
+@@ -180,7 +180,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
+             fused_vision_hash = self.bias_vl is not None and get_current_hardware_profile().supports(
+                 HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
+             )
+-            if self.bias_vl is not None and input_ids is not None and not fused_vision_hash:
++            if self.bias_vl is not None and input_ids is not None:
+                 topk_weights, topk_ids = select_deepseek_v4_vision_experts(
+                     router_logits=router_logits,
+                     input_ids=input_ids,
+diff --git a/vllm_ascend/utils.py b/vllm_ascend/utils.py
+index 924f812..2a91aec 100644
+--- a/vllm_ascend/utils.py
++++ b/vllm_ascend/utils.py
+@@ -452,6 +452,9 @@ def _prepend_env_path(env_name: str, path: str) -> None:
+ 
+ 
+ def bootstrap_custom_op_env(*, include_vendor_lib: bool = False) -> None:
++    # Keep the inference-only SparseFlashMla vendor out of TND training workers.
++    if os.environ.get("DSV4_TND_TRAIN_OPP") == "1":
++        return
+     vendor_path = os.path.join(_CUSTOM_OP_BASE_DIR, "_cann_ops_custom", "vendors", _CUSTOM_OP_VENDOR_DIR)
+     if not os.path.exists(vendor_path):
+         return
+diff --git a/vllm_ascend/worker/model_runner_v1.py b/vllm_ascend/worker/model_runner_v1.py
+index 30c7697..3c81245 100644
+--- a/vllm_ascend/worker/model_runner_v1.py
++++ b/vllm_ascend/worker/model_runner_v1.py
+@@ -18,6 +18,7 @@
+ #
+ 
+ import logging
++import os
+ import math
+ import sys
+ import time
+@@ -47,6 +48,7 @@ from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_
+ from vllm.distributed.parallel_state import (
+     get_dcp_group,
+     get_dp_group,
++    get_ep_group,
+     get_pp_group,
+     get_tp_group,
+     model_parallel_is_initialized,
+@@ -839,13 +841,50 @@ class NPUModelRunner(GPUModelRunner):
+             num_tokens_after_padding = torch.tensor([num_tokens] * self.dp_size, device="cpu", dtype=torch.int32)
+             return num_tokens, num_tokens_after_padding, cudagraph_mode
+ 
+-        packed_tensor = torch.zeros(2, self.dp_size, device="cpu", dtype=torch.int32)
+-        packed_tensor[0][self.dp_rank] = num_tokens
+-        packed_tensor[1][self.dp_rank] = cudagraph_mode.value
+-        dist.all_reduce(packed_tensor, group=get_dp_group().cpu_group)
++        sync_group = get_dp_group().cpu_group
++        sync_size, sync_rank = self.dp_size, self.dp_rank
++        sync_tp_size = 1
++        if self.parallel_config.enable_expert_parallel:
++            ep_group, tp_group = get_ep_group(), get_tp_group()
++            if tp_group.world_size > 1 and ep_group.world_size == self.dp_size * tp_group.world_size:
++                # Captured EP collectives require the same execution mode on
++                # every TP participant, as well as across DP replicas.
++                sync_size, sync_rank = ep_group.world_size, ep_group.rank_in_group
++                sync_tp_size = tp_group.world_size
++                assert sync_rank == self.dp_rank * sync_tp_size + tp_group.rank_in_group
++
++        packed_tensor = torch.zeros(2, sync_size, device="cpu", dtype=torch.int32)
++        packed_tensor[0][sync_rank] = num_tokens
++        packed_tensor[1][sync_rank] = cudagraph_mode.value
++        if sync_tp_size > 1:
++            control_sequence = getattr(self, "_dsv4_control_sequence", 0) + 1
++            self._dsv4_control_sequence = control_sequence
++            # Keep all TP votes, but only TP leaders exchange them across hosts.
++            dist.all_reduce(packed_tensor, group=tp_group.cpu_group)
++            if tp_group.rank_in_group == 0:
++                dp_group = get_dp_group()
++                gathered = ([torch.empty_like(packed_tensor) for _ in range(self.dp_size)]
++                            if dp_group.rank_in_group == 0 else None)
++                dist.gather(packed_tensor, gather_list=gathered,
++                            dst=dp_group.ranks[0], group=dp_group.cpu_group)
++                if gathered is not None:
++                    packed_tensor.zero_()
++                    for contribution in gathered:
++                        packed_tensor.add_(contribution)
++                dist.broadcast(packed_tensor, src=dp_group.ranks[0], group=dp_group.cpu_group)
++            dist.broadcast(packed_tensor, src=tp_group.ranks[0], group=tp_group.cpu_group)
++        else:
++            dist.all_reduce(packed_tensor, group=sync_group)
+ 
+-        # Unpack the results
+         num_tokens_across_dp = packed_tensor[0, :]
++        if sync_tp_size > 1:
++            num_tokens_across_dp = num_tokens_across_dp.reshape(self.dp_size, sync_tp_size).amax(dim=1)
++            modes = packed_tensor[1, :].reshape(self.dp_size, sync_tp_size)
++            if not getattr(self, "_ep_mode_mismatch_logged", False) and bool(
++                (modes.amin(dim=1) != modes.amax(dim=1)).any()
++            ):
++                self._ep_mode_mismatch_logged = True
++                logger.warning("EP graph-mode disagreement across TP ranks; applying global minimum: %s", modes.tolist())
+         max_tokens_across_dp = int(num_tokens_across_dp.max().item())
+         synced_cudagraph_mode = CUDAGraphMode(_post_process_cudagraph_mode(packed_tensor))
+ 
+@@ -1332,6 +1371,19 @@ class NPUModelRunner(GPUModelRunner):
+             out=positions_np,
+         )
+ 
++        if os.environ.get("DSV4_NATIVE_CAPTURE_DECODE") == "1":
++            import builtins
++            builtins._dsv4_decode_batch_identity = None
++            computed = self.input_batch.num_computed_tokens_cpu[:num_reqs]
++            if np.any(computed == 343) and total_num_scheduled_tokens <= 16:
++                builtins._dsv4_decode_batch_identity = [
++                    dict(request_id=req_id, batch_row=i,
++                         computed_tokens=int(computed[i]),
++                         scheduled_tokens=int(num_scheduled_tokens[i]),
++                         token_prefix=self.input_batch.token_ids_cpu[i, :int(computed[i]) + int(num_scheduled_tokens[i])].tolist())
++                    for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs])
++                ]
++
+         if self.use_dcp:
+             self.dcp_manager.init_batch_info(
+                 num_scheduled_tokens,
+diff --git a/vllm_ascend/worker/v2/attn_utils.py b/vllm_ascend/worker/v2/attn_utils.py
+index 4f71e53..b80f25c 100644
+--- a/vllm_ascend/worker/v2/attn_utils.py
++++ b/vllm_ascend/worker/v2/attn_utils.py
+@@ -407,6 +407,7 @@ def build_attn_metadata(
+     copy_sfa_draft_index: int | None = None,
+     copy_sfa_restore_tails: bool = False,
+     draft_layer_names: set[str] | None = None,
++    mm_req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None,
+ ) -> dict[str, Any]:
+     """Build attention metadata for Ascend NPUs."""
+     if skip_ring_state_update is None:
+@@ -536,6 +537,7 @@ def build_attn_metadata(
+             copy_sfa_restore_tails=copy_sfa_restore_tails,
+             dcp_local_seq_lens=dcp_local_seq_lens,
+             dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
++            mm_req_doc_ranges=mm_req_doc_ranges,
+             **common_attn_metadata_extra_kwargs,
+         )
+ 
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+index dad8f81..9832f79 100644
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -597,6 +597,7 @@ class NPUModelRunner(GPUModelRunner):
+             layer.impl.bind_copy_sfa_kv_cache(manager, layer_name)
+ 
+     @torch.inference_mode()
++    @__import__("dsv4_perf_timer").rollout_execute
+     def execute_model(
+         self,
+         scheduler_output: SchedulerOutput,
+@@ -1041,6 +1042,24 @@ class NPUModelRunner(GPUModelRunner):
+         # For mla/sfa, update cos/sin. Here is for execute_model.
+         update_cos_sin(input_batch.positions)
+ 
++        # Diagnostic only: capture actual V2 request identity without changing inputs.
++        import os
++        if os.environ.get("DSV4_NATIVE_CAPTURE_DECODE") == "1":
++            import builtins
++            builtins._dsv4_decode_batch_identity = None
++            if num_tokens <= 16 and np.any(num_computed_tokens_np == 343):
++                identities = []
++                for i, req_id in enumerate(req_ids):
++                    computed = int(num_computed_tokens_np[i])
++                    scheduled = int(num_scheduled_tokens_np[i])
++                    prefix = self.req_states.all_token_ids.gpu[int(idx_mapping_np[i]), :computed].detach().cpu().tolist()
++                    start = int(query_start_loc_np[i])
++                    current = self.input_buffers.input_ids[start:start + scheduled].detach().cpu().tolist()
++                    identities.append(dict(request_id=req_id, batch_row=i,
++                                           computed_tokens=computed, scheduled_tokens=scheduled,
++                                           token_prefix=prefix + current))
++                builtins._dsv4_decode_batch_identity = identities
++
+         return input_batch
+ 
+     def prepare_dummy_attn(
+diff --git a/vllm_ascend/worker/v2/model_states/default.py b/vllm_ascend/worker/v2/model_states/default.py
+index 0784c40..adbec55 100644
+--- a/vllm_ascend/worker/v2/model_states/default.py
++++ b/vllm_ascend/worker/v2/model_states/default.py
+@@ -284,6 +284,28 @@ class AscendModelState(DefaultModelState):
+         build_metadata: Callable[..., Any] = build_attn_metadata
+         if self.device_metadata is not None:
+             build_metadata = partial(self.device_metadata.run_build, build_attn_metadata)
++        vision_ranges = {}
++        config = self.model_config.hf_text_config
++        modulus = getattr(config, "mm_prefix_span_leading_pad_modulus",
++                          4 if getattr(config, "vision_n_layers", 0) > 0 else 0)
++        if self.model_config.is_mm_prefix_lm and modulus and self.encoder_cache is not None:
++            for index, req_id in enumerate(input_batch.req_ids[:num_actual_reqs]):
++                end = int(input_batch.seq_lens_np[index])
++                start = end - int(input_batch.num_scheduled_tokens[index])
++                for feature in self.encoder_cache.mm_features.get(req_id, ()):
++                    if feature.modality != "image":
++                        continue
++                    pos = feature.mm_position
++                    lo = pos.offset + modulus - 1 - pos.offset % modulus
++                    hi = pos.offset + pos.length - 1
++                    if lo > hi or hi < start or lo >= end:
++                        continue
++                    if lo < start or hi >= end:
++                        raise ValueError("Ascend V2 cannot split a bidirectional image span across prefill chunks")
++                    vision_ranges.setdefault(index, []).append((lo, hi))
++            if vision_ranges and not getattr(self, "_dsv4_v2_vision_logged", False):
++                print("DSV4_ASCEND_V2_VISION_RANGES", vision_ranges, flush=True)
++                self._dsv4_v2_vision_logged = True
+         self.attn_metadata = build_metadata(
+             attn_groups=attn_groups,
+             num_reqs=num_reqs,
+@@ -316,6 +338,7 @@ class AscendModelState(DefaultModelState):
+             req_topk_buffer_slots=pool_slots.cpu[:num_reqs] if pool_slots is not None else None,
+             req_topk_buffer_active=pool_active.cpu[:num_reqs] if pool_active is not None else None,
+             copy_sfa_restore_tails=restore_copy_sfa_tails,
++            mm_req_doc_ranges=vision_ranges or None,
+             draft_layer_names=getattr(self, "_offload_draft_layer_names", None),
+         )
+         if restore_copy_sfa_tails:
+diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
+index 670a0ba..cbfdcbf 100644
+--- a/vllm_ascend/worker/worker.py
++++ b/vllm_ascend/worker/worker.py
+@@ -20,6 +20,7 @@
+ import copy
+ import gc
+ import logging
++import os
+ from contextlib import AbstractContextManager, nullcontext
+ from types import NoneType
+ from typing import Any
+@@ -244,6 +245,7 @@ class NPUWorker(WorkerBase):
+                 except Exception:
+                     return
+ 
++    @__import__("rollout_lifecycle112").phase("sleep")
+     def sleep(self, level: int = 1) -> None:
+         self.synchronize_device()
+         free_bytes_before_sleep = torch.npu.mem_get_info()[0]
+@@ -258,12 +260,22 @@ class NPUWorker(WorkerBase):
+ 
+         rl_config = get_ascend_config().rl_config
+         cleanup_enabled = rl_config.enabled and rl_config.sleep_mode_extra_cleanup
++        keep_initial_weights = (
++            os.environ.get("DSV4_COLD_START_KEEP_ROLLOUT_WEIGHTS") == "1"
++            and not getattr(self, "_initial_sleep_completed", False)
++        )
++        if keep_initial_weights and (level != 1 or not rl_config.enabled or cleanup_enabled):
++            raise ValueError("Cold-start weight residency requires RL level-1 sleep without extra cleanup")
+         if cleanup_enabled:
+             self.sleep_wakeup_manager.sleep()
+         self.synchronize_device()
+ 
+         allocator = CaMemAllocator.get_instance()
+-        allocator.sleep(offload_tags=("weights",) if level == 1 else tuple())
++        allocator.sleep(
++            offload_tags=("weights",) if level == 1 else tuple(),
++            keep_tags=("weights",) if keep_initial_weights else (),
++        )
++        self._initial_sleep_completed = True
+         free_bytes_after_sleep, total = torch.npu.mem_get_info()
+         freed_bytes = free_bytes_after_sleep - free_bytes_before_sleep
+         used_bytes = total - free_bytes_after_sleep
+@@ -276,6 +288,7 @@ class NPUWorker(WorkerBase):
+             used_bytes / GiB_bytes,
+         )
+ 
++    @__import__("rollout_lifecycle112").phase("wake")
+     def wake_up(self, tags: list[str] | None = None) -> None:
+         nz_mode = get_ascend_config().weight_nz_mode
+         if nz_mode:
+@@ -876,6 +889,9 @@ class NPUWorker(WorkerBase):
+                 self.model_runner.get_model(),
+             )
+ 
++        __import__("rollout_lifecycle112").install(self.model_runner)
++
++    @__import__("rollout_lifecycle112").capture_done
+     def compile_or_warm_up_model(self) -> CompilationTimes:
+         # Note: need to adapt for graph mode.
+         warmup_sizes = (self.vllm_config.compilation_config.compile_sizes or []).copy()

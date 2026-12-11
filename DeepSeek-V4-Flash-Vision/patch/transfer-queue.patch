@@ -1,0 +1,66 @@
+diff --git a/transfer_queue/controller.py b/transfer_queue/controller.py
+index ef71bb4..d5f2963 100644
+--- a/transfer_queue/controller.py
++++ b/transfer_queue/controller.py
+@@ -2187,6 +2187,13 @@ class TransferQueueController:
+         """Retrieve the global config of TransferQueue."""
+         return self.tq_config
+ 
++    def get_config_container(self) -> dict | None:
++        from omegaconf import OmegaConf
++
++        if self.tq_config is None:
++            return None
++        return OmegaConf.to_container(self.tq_config, resolve=False)
++
+     def save_checkpoint(self, path: str) -> None:
+         """Serialize controller state directly to a file.
+ 
+diff --git a/transfer_queue/interface.py b/transfer_queue/interface.py
+index 98a1295..a6788b3 100644
+--- a/transfer_queue/interface.py
++++ b/transfer_queue/interface.py
+@@ -107,9 +107,9 @@ def _init_from_existing() -> bool:
+ 
+     conf = None
+     while conf is None:
+-        conf = ray.get(_TQ_CONTROLLER.get_config.remote())
++        conf = ray.get(_TQ_CONTROLLER.get_config_container.remote())
+         if conf is not None:
+-            _maybe_create_tq_client(conf)
++            _maybe_create_tq_client(OmegaConf.create(conf, flags={"allow_objects": True}))
+ 
+             logger.info("TransferQueueClient initialized.")
+             return True
+@@ -309,7 +309,7 @@ def get_metrics_endpoint() -> str | None:
+         _init_from_existing()
+     if _TQ_CONTROLLER is None:
+         return None
+-    conf = ray.get(_TQ_CONTROLLER.get_config.remote())
++    conf = ray.get(_TQ_CONTROLLER.get_config_container.remote())
+     if conf is None:
+         return None
+     return conf.get("metrics", {}).get("endpoint", None)
+diff --git a/transfer_queue/utils/zmq_utils.py b/transfer_queue/utils/zmq_utils.py
+index 2ca63d7..e5dd5ac 100644
+--- a/transfer_queue/utils/zmq_utils.py
++++ b/transfer_queue/utils/zmq_utils.py
+@@ -230,6 +230,18 @@ class ZMQMessage:
+         try:
+             result = decode(frames)
+         except Exception as e:
++            # Preserve the actual wire bytes for isolated replay; do not retry or mask failures.
++            try:
++                import os
++                import pickle
++                from pathlib import Path
++                root = Path(os.environ["DSV4_PERF_DIR"]) / "transfer-frames"
++                root.mkdir(parents=True, exist_ok=True)
++                artifact = root / f"decode-{os.getpid()}-{time.time_ns()}.pkl"
++                artifact.write_bytes(pickle.dumps([bytes(frame) for frame in frames]))
++                logger.error("TQ_DECODE_FRAME_CAPTURE %s", artifact)
++            except Exception:
++                logger.exception("Failed to preserve TQ decode frames")
+             raise ZMQMessageDecodeError(f"{type(e).__name__}: {e}; {describe_frames(frames)}") from e
+ 
+         return cls(

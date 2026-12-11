@@ -1,0 +1,1506 @@
+diff --git a/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_swa_block_cube.h b/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_swa_block_cube.h
+index 14b05e4..a7d7a00 100644
+--- a/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_swa_block_cube.h
++++ b/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_swa_block_cube.h
+@@ -373,7 +373,8 @@ __aicore__ inline void SWACubeBlock<SMLAT>::ComputeMm1(const RunInfo &info, cons
+             uint32_t copyFinishRowCnt = 0;
+ 
+             if (info.isOriOnly) {
+-                if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::PA_BBND) {
++                // DSpark TND 和 PA 都使用gathered KV.
++                if constexpr (IS_DSPARK || KV_LAYOUT_T == SMLA_LAYOUT::PA_BBND) {
+                     uint64_t curS2Offset = static_cast<uint64_t>(info.s2Idx) * constInfo.s2BaseSize +
+                                            info.s2StartPoint + nL1 * N_SPLIT_SIZE;
+                     uint32_t copyFinishRowCnt = 0;
+@@ -833,7 +834,8 @@ __aicore__ inline void SWACubeBlock<SMLAT>::ComputeMm2(const RunInfo &info, cons
+ 
+                 uint32_t copyFinishRowCnt = 0;
+                 if (info.isOriOnly) {
+-                    if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::PA_BBND) {
++                    // // DSpark TND 和 PA 都使用gathered KV.
++                    if constexpr (IS_DSPARK || KV_LAYOUT_T == SMLA_LAYOUT::PA_BBND) {
+                         uint64_t curS2Offset = static_cast<uint64_t>(info.s2Idx) * constInfo.s2BaseSize +
+                                                info.s2StartPoint + kL1 * K_L0_SPLIT_SIZE;
+                         if constexpr (IS_DSPARK) {
+diff --git a/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_swa_block_vector.h b/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_swa_block_vector.h
+index 09630bc..78a16fb 100644
+--- a/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_swa_block_vector.h
++++ b/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_swa_block_vector.h
+@@ -109,6 +109,7 @@ public:
+     static constexpr uint64_t MERGE_WORKSPACE_ROW_NUM = 512;
+ 
+ private:
++    __aicore__ inline int32_t GetOriSparseKvLength(uint32_t bIdx);
+     __aicore__ inline int64_t GetOriSparseKeyGmOffset(int32_t logicalIdx, const RunInfo &runInfo);
+     __aicore__ inline void CopyInSingleOriSparseRow(int64_t &mte2Size, int64_t mte3Size, int64_t mergeMte3Idx,
+                                                     int32_t logicalIdx, const RunInfo &runInfo);
+@@ -252,29 +253,52 @@ __aicore__ inline void SWAVectorBlock<SMLAT>::InitVec0GlobalTensor(GlobalTensor<
+ {
+     this->kvMergeGm_ = kvMergeGm;
+     this->oriKvGm_ = oriKvGm;
+-    this->oriBlockTableGm_ = oriBlockTableGm;
++    if constexpr (PAGE_ATTENTION) {
++        this->oriBlockTableGm_ = oriBlockTableGm;
++    }
+     this->oriSparseIndicesGm = oriSparseIndicesGm;
+     this->oriTopkLengthGm = oriTopkLengthGm;
+ }
+ 
++template <typename SMLAT>
++__aicore__ inline int32_t SWAVectorBlock<SMLAT>::GetOriSparseKvLength(uint32_t bIdx)
++{
++    if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::TND) {
++        return actualSeqLengthsKVGm.GetValue(bIdx + 1) - actualSeqLengthsKVGm.GetValue(bIdx);
++    } else if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::BSND) {
++        if (constInfo.actualLenDimsKV == 0) {
++            return static_cast<int32_t>(constInfo.kvSeqSize);
++        }
++        return actualSeqLengthsKVGm.GetValue(bIdx);
++    } else {
++        return actualSeqLengthsKVGm.GetValue(bIdx);
++    }
++}
++
+ template <typename SMLAT>
+ __aicore__ inline int64_t SWAVectorBlock<SMLAT>::GetOriSparseKeyGmOffset(int32_t logicalIdx, const RunInfo &runInfo)
+ {
+     if (logicalIdx < 0) {
+         return -1;
+     }
+-    int32_t oriLenLimit = actualSeqLengthsKVGm.GetValue(runInfo.bIdx);
++    int32_t oriLenLimit = GetOriSparseKvLength(runInfo.bIdx);
+     if (logicalIdx >= oriLenLimit) {
+         return -1;
+     }
+-    uint64_t blockTableIdx = static_cast<uint64_t>(logicalIdx) / constInfo.paOriBlockSize;
+-    uint64_t inBlockIdx = static_cast<uint64_t>(logicalIdx) % constInfo.paOriBlockSize;
+-    uint64_t idInBlockTable =
+-        oriBlockTableGm_.GetValue(runInfo.bIdx * constInfo.oriMaxBlockNumPerBatch + blockTableIdx);
+-    return static_cast<int64_t>(idInBlockTable * constInfo.oriKvStride0 +
+-                                static_cast<uint64_t>(runInfo.n2IdxReal) * constInfo.headDim *
+-                                    constInfo.paOriBlockSize +
+-                                inBlockIdx * constInfo.headDim);
++    if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::TND || KV_LAYOUT_T == SMLA_LAYOUT::BSND) {
++        // tensorBOffset contains the physical batch base and KV head offset, in elements.
++        return static_cast<int64_t>(runInfo.tensorBOffset) +
++               static_cast<int64_t>(logicalIdx) * constInfo.kvHeadNum * constInfo.headDim;
++    } else {
++        uint64_t blockTableIdx = static_cast<uint64_t>(logicalIdx) / constInfo.paOriBlockSize;
++        uint64_t inBlockIdx = static_cast<uint64_t>(logicalIdx) % constInfo.paOriBlockSize;
++        uint64_t idInBlockTable =
++            oriBlockTableGm_.GetValue(runInfo.bIdx * constInfo.oriMaxBlockNumPerBatch + blockTableIdx);
++        return static_cast<int64_t>(idInBlockTable * constInfo.oriKvStride0 +
++                                    static_cast<uint64_t>(runInfo.n2IdxReal) * constInfo.headDim *
++                                        constInfo.paOriBlockSize +
++                                    inBlockIdx * constInfo.headDim);
++    }
+ }
+ 
+ template <typename SMLAT>
+@@ -578,7 +602,26 @@ __aicore__ inline void SWAVectorBlock<SMLAT>::ElewiseCompute(const RunInfo &info
+                                                              const LocalTensor<T> &mmResUb, uint32_t startRow,
+                                                              uint32_t dealRowCount, uint32_t columnCount)
+ {
++    if constexpr (IS_DSPARK && LAYOUT_T == SMLA_LAYOUT::TND && KV_LAYOUT_T == SMLA_LAYOUT::TND &&
++                  IsSameType<KV_T, bfloat16_t>::value) {
++        // Preserve native BF16 materialization at this score boundary.
++        LocalTensor<KV_T> nativeScoreUb = tmpBuff1.Get<KV_T>();
++        Cast(nativeScoreUb, mmResUb, AscendC::RoundMode::CAST_RINT, dealRowCount * columnCount);
++        PipeBarrier<PIPE_V>();
++        Cast(mmResUb, nativeScoreUb, AscendC::RoundMode::CAST_NONE, dealRowCount * columnCount);
++        PipeBarrier<PIPE_V>();
++    }
+     Muls(mmResUb, mmResUb, static_cast<T>(tilingData->baseParams.softmaxScale), dealRowCount * columnCount);
++    PipeBarrier<PIPE_V>();
++    if constexpr (IS_DSPARK && LAYOUT_T == SMLA_LAYOUT::TND && KV_LAYOUT_T == SMLA_LAYOUT::TND &&
++                  IsSameType<KV_T, bfloat16_t>::value) {
++        // Preserve native BF16 materialization at this score boundary.
++        LocalTensor<KV_T> nativeScoreUb = tmpBuff1.Get<KV_T>();
++        Cast(nativeScoreUb, mmResUb, AscendC::RoundMode::CAST_RINT, dealRowCount * columnCount);
++        PipeBarrier<PIPE_V>();
++        Cast(mmResUb, nativeScoreUb, AscendC::RoundMode::CAST_NONE, dealRowCount * columnCount);
++        PipeBarrier<PIPE_V>();
++    }
+     uint32_t gs1StartIdx = info.gS1Idx + mSplitInfo.nBufferStartM + mSplitInfo.vecStartM + startRow;
+     uint32_t gs1EndIdx = gs1StartIdx + dealRowCount;
+     uint32_t s1StartIdx = gs1StartIdx / constInfo.gSize;
+@@ -589,7 +632,7 @@ __aicore__ inline void SWAVectorBlock<SMLAT>::ElewiseCompute(const RunInfo &info
+     uint32_t ubOffset = 0;
+     if (info.isOriOnly) {
+         if constexpr (IS_DSPARK) {
+-            int32_t oriLenLimit = actualSeqLengthsKVGm.GetValue(info.bIdx);
++            int32_t oriLenLimit = GetOriSparseKvLength(info.bIdx);
+             uint32_t validCols = Min(info.actualSingleProcessSInnerSize, columnCount);
+             uint32_t sparseColStart = info.s2Idx * constInfo.s2BaseSize;
+             for (uint32_t i = s1StartIdx; i <= s1EndIdx; i++) {
+diff --git a/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_swa_kernel.h b/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_swa_kernel.h
+index ca45852..8f846d1 100644
+--- a/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_swa_kernel.h
++++ b/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_swa_kernel.h
+@@ -574,11 +574,11 @@ __aicore__ inline void SparseFlashMlaSwa<SMLAT>::Init(
+         }
+     }
+ 
++    if constexpr (IS_DSPARK) {
++        oriSparseIndicesGm.SetGlobalBuffer((__gm__ int32_t *)oriSparseIndices);
++    }
+     if constexpr (PAGE_ATTENTION) {
+         oriBlockTableGm.SetGlobalBuffer((__gm__ int32_t *)oriBlockTable);
+-        if constexpr (IS_DSPARK) {
+-            oriSparseIndicesGm.SetGlobalBuffer((__gm__ int32_t *)oriSparseIndices);
+-        }
+         if constexpr (TEMPLATE_MODE == HCA_TEMPLATE) {
+             cmpBlockTableGm.SetGlobalBuffer((__gm__ int32_t *)cmpBlockTable);
+         }
+diff --git a/attention/sparse_flash_mla/op_kernel/sparse_flash_mla_template_tiling_key.h b/attention/sparse_flash_mla/op_kernel/sparse_flash_mla_template_tiling_key.h
+index 1736a9a..a2d7c10 100644
+--- a/attention/sparse_flash_mla/op_kernel/sparse_flash_mla_template_tiling_key.h
++++ b/attention/sparse_flash_mla/op_kernel/sparse_flash_mla_template_tiling_key.h
+@@ -63,7 +63,7 @@ ASCENDC_TPL_SEL(
+                          ASCENDC_TPL_BOOL_SEL(IS_DSPARK, 0)),
+     ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_BOOL_SEL(FLASH_DECODE, 0),
+                          ASCENDC_TPL_UINT_SEL(LAYOUT_T, ASCENDC_TPL_UI_LIST, SMLA_LAYOUT_TND),
+-                         ASCENDC_TPL_UINT_SEL(KV_LAYOUT_T, ASCENDC_TPL_UI_LIST, SMLA_LAYOUT_PA_BBND),
++                         ASCENDC_TPL_UINT_SEL(KV_LAYOUT_T, ASCENDC_TPL_UI_LIST, SMLA_LAYOUT_TND, SMLA_LAYOUT_PA_BBND),
+                          ASCENDC_TPL_UINT_SEL(TEMPLATE_MODE, ASCENDC_TPL_UI_LIST, SWA_TEMPLATE),
+                          ASCENDC_TPL_BOOL_SEL(SPLIT_G, 0, 1), ASCENDC_TPL_BOOL_SEL(HEAD_RATIO_ONE, 0, 1),
+                          ASCENDC_TPL_BOOL_SEL(BATCH_CONSISTENCY, 0, 1), ASCENDC_TPL_BOOL_SEL(IS_VEC_S2PHYADDR, 0, 1),
+diff --git a/attention/sparse_flash_mla_grad/op_host/sparse_flash_mla_grad_tiling_general.cpp b/attention/sparse_flash_mla_grad/op_host/sparse_flash_mla_grad_tiling_general.cpp
+index 1b7bcbc..98b0ca1 100644
+--- a/attention/sparse_flash_mla_grad/op_host/sparse_flash_mla_grad_tiling_general.cpp
++++ b/attention/sparse_flash_mla_grad/op_host/sparse_flash_mla_grad_tiling_general.cpp
+@@ -100,8 +100,9 @@ ge::graphStatus SparseFlashMlaGradBasicTiling::DoOpTiling()
+ 
+     // Init
+     int32_t selBlkCntAlign = CeilCommon(tilingData.opInfo.get_selectedBlockCount(), 8) * 8;
+-    tmpData.singleM = tmpData.mode == SMLAG_SCFA_MODE ? tilingData.opInfo.get_G() : SINGLE_M;
+-    if (tmpData.mode == SMLAG_SCFA_MODE && selBlkCntAlign >= SINGLE_N_512) {
++    bool sparseSel = tmpData.mode == SMLAG_SCFA_MODE || tmpData.mode == SMLAG_ORI_SPARSE_MODE;
++    tmpData.singleM = sparseSel ? tilingData.opInfo.get_G() : SINGLE_M;
++    if (sparseSel && selBlkCntAlign >= SINGLE_N_512) {
+         tmpData.singleN = tilingData.opInfo.get_selectedBlockCount() >= 1024 &&
+                                   tilingData.opInfo.get_selectedBlockCount() % SINGLE_N_512 == 0 &&
+                                   tilingData.opInfo.get_G() <= 64 ?
+@@ -110,7 +111,7 @@ ge::graphStatus SparseFlashMlaGradBasicTiling::DoOpTiling()
+     } else {
+         tmpData.singleN = SINGLE_N_128;
+     }
+-    tmpData.s1BasicSize = tmpData.mode == SMLAG_SCFA_MODE ? 1 : tmpData.singleM / tilingData.opInfo.get_G();
++    tmpData.s1BasicSize = sparseSel ? 1 : tmpData.singleM / tilingData.opInfo.get_G();
+ 
+     // setTilingData
+     tilingData.splitCoreParams.set_singleM(tmpData.singleM);
+@@ -175,7 +176,8 @@ ge::graphStatus SparseFlashMlaGradBasicTiling::GetWorkspaceSize()
+     int64_t dkWorkspaceLen = tilingData.opInfo.get_dkWorkspaceLen(); // 包括ori+cmp
+ 
+     int64_t selectedKWorkspaceLen = 0;
+-    if (tmpData.mode == SMLAG_SCFA_MODE) {
++    bool sparseGather = tmpData.mode == SMLAG_SCFA_MODE || tmpData.mode == SMLAG_ORI_SPARSE_MODE;
++    if (sparseGather) {
+         // Gather/Scatter
+         selectedKWorkspaceLen = selectedS2 * tmpData.d * inputDtypeSize;
+         selectedKWorkspaceLen = AlignData(selectedKWorkspaceLen, GM_ALIGN);
+@@ -188,7 +190,7 @@ ge::graphStatus SparseFlashMlaGradBasicTiling::GetWorkspaceSize()
+     workspaces[0] += mm12WorkspaceLen * 4 * currentUseCoreNum;
+     workspaces[0] += dqWorkspaceLen + dkWorkspaceLen;
+ 
+-    if (tmpData.mode == SMLAG_SCFA_MODE) {
++    if (sparseGather) {
+         int64_t dAlign = (tilingData.opInfo.get_D() + 15) / 16 * 16;
+         // 每个s1做完，做scatter add累加，workspace开DB
+         workspaces[0] += 24 * PING_PONG_BUFFER * tmpData.selected_block_count * (dAlign + dAlign) * B32;
+@@ -346,7 +348,7 @@ ge::graphStatus SparseFlashMlaGradBasicTiling::DoCastTiling()
+     tilingData.postTilingData.set_oriKvPostBaseNum(oriKvPostBaseNum);
+     tilingData.postTilingData.set_oriKvPostTailNum(oriKvPostTailNum);
+ 
+-    if (tmpData.mode != SMLAG_SWA_MODE) {
++    if (tmpData.mode == SMLAG_CFA_MODE || tmpData.mode == SMLAG_SCFA_MODE) {
+         int64_t cmpKvPostBaseNum = qPostBaseNum;
+         OP_CHECK_IF(cmpKvPostBaseNum == 0, OPS_REPORT_VECTOR_INNER_ERR(opName, "cmpKvPostBaseNum is 0."),
+                     return ge::GRAPH_FAILED);
+@@ -364,7 +366,7 @@ ge::graphStatus SparseFlashMlaGradBasicTiling::DoCastTiling()
+ 
+     tilingData.opInfo.set_dqWorkspaceLen((allNumQuery * B32 + GM_ALIGN - 1) / GM_ALIGN * GM_ALIGN);
+     tilingData.opInfo.set_dkWorkspaceLen((allNumKey * B32 + GM_ALIGN - 1) / GM_ALIGN * GM_ALIGN);
+-    if (tmpData.mode == SMLAG_SCFA_MODE) {
++    if (tmpData.mode == SMLAG_SCFA_MODE || tmpData.mode == SMLAG_ORI_SPARSE_MODE) {
+         tilingData.opInfo.set_additionalWorkspaceLen((allNumOriKv * B32 + GM_ALIGN - 1) / GM_ALIGN * GM_ALIGN);
+     }
+ 
+@@ -393,17 +395,28 @@ ge::graphStatus SparseFlashMlaGradBasicTiling::GetBaseShapeInfo()
+     int64_t dimDq = queryShape.GetDim(dimSize - 1);
+     int64_t dimOriKv = oriKvShape.GetDim(dimSize - 1);
+ 
+-    // -------------- 当前不支持参数必须传空校验 --------------
++    // Explicit original-KV indices are a separate mode; retain all old-mode guards.
+     auto oriSparseIndicesTensor = context_->GetOptionalInputTensor(static_cast<size_t>(InputIndex::ORI_SPARSE_INDICES));
+     auto oriTopkLenTensor = context_->GetOptionalInputTensor(static_cast<size_t>(InputIndex::ORI_TOPK_LENGTH));
+     auto cmpTopkLenTensor = context_->GetOptionalInputTensor(static_cast<size_t>(InputIndex::CMP_TOPK_LENGTH));
+-    auto metadataTensor = context_->GetOptionalInputTensor(static_cast<size_t>(InputIndex::METADATA));
+-    OP_CHECK_IF(oriSparseIndicesTensor != nullptr,
+-                OP_LOGE("SparseFlashMlaGrad", "oriSparseIndices should be nullptr now."), return ge::GRAPH_FAILED);
+-    OP_CHECK_IF(oriTopkLenTensor != nullptr, OP_LOGE("SparseFlashMlaGrad", "oriTopkLength should be nullptr now."),
+-                return ge::GRAPH_FAILED);
+-    OP_CHECK_IF(cmpTopkLenTensor != nullptr, OP_LOGE("SparseFlashMlaGrad", "cmpTopkLength should be nullptr now."),
+-                return ge::GRAPH_FAILED);
++    bool hitOriSparse = oriSparseIndicesTensor != nullptr;
++    if (hitOriSparse) {
++        auto residual = context_->GetOptionalInputTensor(static_cast<size_t>(InputIndex::CMP_RESIDUAL_KV));
++        OP_CHECK_IF(cmpKvTensor != nullptr || cmpIndicesTensor != nullptr || residual != nullptr,
++                    OP_LOGE("SparseFlashMlaGrad", "Explicit ori indices cannot be combined with compressed KV inputs."),
++                    return ge::GRAPH_FAILED);
++        OP_CHECK_IF(oriTopkLenTensor == nullptr || cmpTopkLenTensor != nullptr,
++                    OP_LOGE("SparseFlashMlaGrad", "Explicit ori indices require ori_topk_length and no cmp_topk_length."),
++                    return ge::GRAPH_FAILED);
++        OP_CHECK_IF(oriSparseIndicesTensor->GetDataType() != ge::DT_INT32 ||
++                        oriTopkLenTensor->GetDataType() != ge::DT_INT32,
++                    OP_LOGE("SparseFlashMlaGrad", "Explicit ori indices and lengths must be INT32."),
++                    return ge::GRAPH_FAILED);
++    } else {
++        OP_CHECK_IF(oriTopkLenTensor != nullptr || cmpTopkLenTensor != nullptr,
++                    OP_LOGE("SparseFlashMlaGrad", "Without ori indices, optional topk lengths must be nullptr."),
++                    return ge::GRAPH_FAILED);
++    }
+ 
+     auto usedSeqQ = context_->GetOptionalInputShape(static_cast<size_t>(InputIndex::SEQUSED_Q));
+     if (usedSeqQ != nullptr) {
+@@ -533,14 +546,23 @@ ge::graphStatus SparseFlashMlaGradBasicTiling::GetBaseShapeInfo()
+ 
+     int64_t oriWinLeft = *oriWinLeftPtr;
+     int64_t oriWinRight = *oriWinRightPtr;
+-    OP_CHECK_IF(oriWinLeft != 127 || oriWinRight != 0,
+-                OP_LOGE("SparseFlashMlaGrad", "SparseFlashMlaGrad only support oriWinLeft=127 and oriWinRight=0 now."),
++    OP_CHECK_IF(oriMaskModePtr == nullptr, OP_LOGE("SparseFlashMlaGrad", "oriMaskModePtr is null"),
+                 return ge::GRAPH_FAILED);
++    if (!hitOriSparse) {
++        OP_CHECK_IF(oriWinLeft != 127 || oriWinRight != 0,
++                    OP_LOGE("SparseFlashMlaGrad", "SparseFlashMlaGrad only support oriWinLeft=127 and oriWinRight=0 now."),
++                    return ge::GRAPH_FAILED);
+ 
+-    OP_CHECK_IF(*oriMaskModePtr != 4,
+-                OP_LOGE("SparseFlashMlaGrad", "SparseFlashMlaGrad only support oriMaskMode=4 now, but got %ld.",
+-                        *oriMaskModePtr),
+-                return ge::GRAPH_FAILED);
++        OP_CHECK_IF(*oriMaskModePtr != 4,
++                    OP_LOGE("SparseFlashMlaGrad", "SparseFlashMlaGrad only support oriMaskMode=4 now, but got %ld.",
++                            *oriMaskModePtr),
++                    return ge::GRAPH_FAILED);
++
++    } else {
++        OP_CHECK_IF(*oriMaskModePtr != 0,
++                    OP_LOGE("SparseFlashMlaGrad", "Explicit ori indices require ori_mask_mode=0."),
++                    return ge::GRAPH_FAILED);
++    }
+ 
+     tilingData.opInfo.set_B(tmpData.b);
+     tilingData.opInfo.set_G(tmpData.g);
+@@ -561,7 +583,38 @@ ge::graphStatus SparseFlashMlaGradBasicTiling::GetBaseShapeInfo()
+     tmpData.queryType =
+         static_cast<uint32_t>(context_->GetInputDesc(static_cast<size_t>(InputIndex::QUERY))->GetDataType());
+ 
+-    if (cmpIndicesTensor != nullptr) {
++    if (hitOriSparse) {
++        const gert::Shape &indicesShape = oriSparseIndicesTensor->GetStorageShape();
++        const gert::Shape &lengthsShape = oriTopkLenTensor->GetStorageShape();
++        OP_CHECK_IF(indicesShape.GetDimNum() != dimSize || lengthsShape.GetDimNum() != dimSize - 1,
++                    OP_LOGE("SparseFlashMlaGrad", "Explicit index/length ranks do not match the input layout."),
++                    return ge::GRAPH_FAILED);
++        int64_t selectedCnt = indicesShape.GetDim(dimSize - 1);
++        OP_CHECK_IF(selectedCnt <= 0,
++                    OP_LOGE("SparseFlashMlaGrad", "Explicit index capacity must be positive."),
++                    return ge::GRAPH_FAILED);
++        bool tnd = strcmp(inputLayoutQ, TND_STR) == 0;
++        bool badShape = tnd ? (indicesShape.GetDim(0) != tmpData.t1 || indicesShape.GetDim(1) != tmpData.n2 ||
++                              lengthsShape.GetDim(0) != tmpData.t1 || lengthsShape.GetDim(1) != tmpData.n2) :
++                             (indicesShape.GetDim(0) != tmpData.b || indicesShape.GetDim(1) != tmpData.s1 ||
++                              indicesShape.GetDim(2) != tmpData.n2 || lengthsShape.GetDim(0) != tmpData.b ||
++                              lengthsShape.GetDim(1) != tmpData.s1 || lengthsShape.GetDim(2) != tmpData.n2);
++        OP_CHECK_IF(badShape, OP_LOGE("SparseFlashMlaGrad", "Explicit index/length shape mismatch."),
++                    return ge::GRAPH_FAILED);
++        auto output = context_->GetOutputShape(static_cast<size_t>(OutputIndex::DORI_KV));
++        OP_CHECK_IF(output == nullptr, OP_LOGE("SparseFlashMlaGrad", "d_ori_kv is required."),
++                    return ge::GRAPH_FAILED);
++        const gert::Shape &outputShape = output->GetStorageShape();
++        OP_CHECK_IF(outputShape.GetDimNum() != oriKvShape.GetDimNum(),
++                    OP_LOGE("SparseFlashMlaGrad", "d_ori_kv rank must match ori_kv."), return ge::GRAPH_FAILED);
++        for (size_t dim = 0; dim < oriKvShape.GetDimNum(); ++dim) {
++            OP_CHECK_IF(outputShape.GetDim(dim) != oriKvShape.GetDim(dim),
++                        OP_LOGE("SparseFlashMlaGrad", "d_ori_kv shape must match ori_kv."), return ge::GRAPH_FAILED);
++        }
++        tmpData.selected_block_count = static_cast<uint32_t>(selectedCnt);
++        tilingData.opInfo.set_selectedBlockCount(tmpData.selected_block_count);
++        tmpData.mode = SMLAG_ORI_SPARSE_MODE;
++    } else if (cmpIndicesTensor != nullptr) {
+         const gert::Shape &cmpIndicesShape =
+             context_->GetOptionalInputTensor(static_cast<size_t>(InputIndex::CMP_SPARSE_INDICES))->GetStorageShape();
+         tmpData.selected_block_count = cmpIndicesShape.GetDim(dimSize - 1);
+diff --git a/attention/sparse_flash_mla_grad/op_host/sparse_flash_mla_grad_tiling_general.h b/attention/sparse_flash_mla_grad/op_host/sparse_flash_mla_grad_tiling_general.h
+index a78e698..79e6ed8 100644
+--- a/attention/sparse_flash_mla_grad/op_host/sparse_flash_mla_grad_tiling_general.h
++++ b/attention/sparse_flash_mla_grad/op_host/sparse_flash_mla_grad_tiling_general.h
+@@ -25,6 +25,7 @@ namespace smlag {
+ #define SMLAG_SWA_MODE 0
+ #define SMLAG_CFA_MODE 1
+ #define SMLAG_SCFA_MODE 2
++#define SMLAG_ORI_SPARSE_MODE 3
+ 
+ struct TempParams {
+     uint32_t dataTypeSize;
+diff --git a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube1_sfmg_arch22.h b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube1_sfmg_arch22.h
+index 99a88a2..49915e6 100644
+--- a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube1_sfmg_arch22.h
++++ b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube1_sfmg_arch22.h
+@@ -32,7 +32,9 @@ __aicore__ inline __attribute__((always_inline)) void CubeOp<T1>::cube1Process(
+ 
+     for (int32_t nIdx = blkCntOffset; nIdx < blkCntOffset + selectedCntOffset; nIdx += blockOffset) {
+         int64_t remainN = static_cast<int64_t>(selectedCntOffset) - (nIdx - blkCntOffset);
+-        mmParam.singleN = MODE == SMLAG_SCFA_MODE ? min(selectedBlockSize * blockOffset, remainN) : selectedCntOffset;
++        mmParam.singleN = (MODE == SMLAG_SCFA_MODE || MODE == SMLAG_ORI_SPARSE_MODE) ?
++                              min(selectedBlockSize * blockOffset, remainN) :
++                              selectedCntOffset;
+         LocalTensor<float> l0cTensor = cL0TensorPingPong[ping_pong_flag_l0c_ & 1];
+         mmParam.isFixOut = false;
+         mmParam.singleK = perLoopDSize;
+@@ -52,8 +54,8 @@ __aicore__ inline __attribute__((always_inline)) void CubeOp<T1>::cube1Process(
+ 
+             WaitFlag<HardEvent::MTE1_MTE2>(MM_L1_QUERY_EVENTS[ping_pong_flag_l1_query_]);
+             WaitFlag<HardEvent::MTE1_MTE2>(MM_L1_COMMON_EVENTS[ping_pong_flag_l1_common_]);
+-            CopyGmToL1(l1_query_tensor, queryGm[currentQueryOffset], mmParam.singleM, K_SPLIT_SIZE, dimDqk);
+-            if constexpr (MODE == SMLAG_SCFA_MODE) {
++            CopyGDimToL1(l1_query_tensor, queryGm[currentQueryOffset], mmParam.singleM, K_SPLIT_SIZE, dimDqk);
++            if constexpr (MODE == SMLAG_SCFA_MODE || MODE == SMLAG_ORI_SPARSE_MODE) {
+                 if (!runInfo.isOri) {
+                     CopyGmToL1(l1_key_tensor, selectedKWorkspaceGm[currentKeyOffset], mmParam.singleN, K_SPLIT_SIZE,
+                                dimDTotal);
+@@ -91,8 +93,8 @@ __aicore__ inline __attribute__((always_inline)) void CubeOp<T1>::cube1Process(
+         WaitFlag<HardEvent::MTE1_MTE2>(MM_L1_QUERY_EVENTS[ping_pong_flag_l1_query_]);
+         WaitFlag<HardEvent::MTE1_MTE2>(MM_L1_COMMON_EVENTS[ping_pong_flag_l1_common_]);
+         int64_t srcDstride = dimDTotal;
+-        CopyGmToL1(l1_query_tensor, srcGm, mmParam.singleM, tailLoopDSize, srcDstride);
+-        if constexpr (MODE == SMLAG_SCFA_MODE) {
++        CopyGDimToL1(l1_query_tensor, srcGm, mmParam.singleM, tailLoopDSize, srcDstride);
++        if constexpr (MODE == SMLAG_SCFA_MODE || MODE == SMLAG_ORI_SPARSE_MODE) {
+             if (!runInfo.isOri) {
+                 CopyGmToL1(l1_key_tensor, selectedKWorkspaceGm[currentKeyOffset], mmParam.singleN, tailLoopDSize,
+                            dimDTotal);
+diff --git a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube2_sfmg_arch22.h b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube2_sfmg_arch22.h
+index 5fa2cbc..6fd99b5 100644
+--- a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube2_sfmg_arch22.h
++++ b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube2_sfmg_arch22.h
+@@ -31,13 +31,16 @@ __aicore__ inline __attribute__((always_inline)) void CubeOp<T1>::cube2Process(
+     mmParam.singleK = perLoopDSize;
+     mmParam.isFixOut = false;
+     mmParam.dstStride = singleN;
++    const int64_t curS1gAlign = AlignTo<int64_t>(runInfo.curS1g, SIZE_16);
+ 
+     LocalTensor<T1> l1_dy_tensor = l1_dy_tensors[mmPingPongIdx];
+-    CopyGmToL1(l1_dy_tensor, attentionGradGm[dyGmOffset], mmParam.singleM, dimDv,
+-               dimDv); // [Align(s1g, 16) * (dimDv, 16), 16]
++    CopyGDimToL1(l1_dy_tensor, attentionGradGm[dyGmOffset], mmParam.singleM, dimDv,
++                 dimDv); // [Align(s1g, 16) * (dimDv, 16), 16]
+     for (int32_t nIdx = blkCntOffset; nIdx < blkCntOffset + selectedCntOffset; nIdx += blockOffset) {
+         int64_t remainN = static_cast<int64_t>(selectedCntOffset) - (nIdx - blkCntOffset);
+-        mmParam.singleN = MODE == SMLAG_SCFA_MODE ? min(selectedBlockSize * blockOffset, remainN) : selectedCntOffset;
++        mmParam.singleN = (MODE == SMLAG_SCFA_MODE || MODE == SMLAG_ORI_SPARSE_MODE) ?
++                              min(selectedBlockSize * blockOffset, remainN) :
++                              selectedCntOffset;
+         LocalTensor<float> l0cTensor = cL0TensorPingPong[ping_pong_flag_l0c_ & 1];
+         int64_t mm2WorkspaceGmOffset = outGmOffset + (nIdx - blkCntOffset) * selectedBlockSize;
+ 
+@@ -50,12 +53,12 @@ __aicore__ inline __attribute__((always_inline)) void CubeOp<T1>::cube2Process(
+             mmParam.isFixOut = dIdx == dLoopTimes - 1;
+             l1_v_tensor = l1_common_tensors[ping_pong_flag_l1_common_];
+ 
+-            currentDyOffset = dIdx * AlignTo<int64_t>(mmParam.singleM, SIZE_16) * K_SPLIT_SIZE;
++            currentDyOffset = dIdx * curS1gAlign * K_SPLIT_SIZE;
+             currentVOffset =
+                 valueGmOffset + (nIdx - blkCntOffset) * selectedBlockSize * dimDTotal + dIdx * K_SPLIT_SIZE;
+ 
+             WaitFlag<HardEvent::MTE1_MTE2>(MM_L1_COMMON_EVENTS[ping_pong_flag_l1_common_]);
+-            if constexpr (MODE == SMLAG_SCFA_MODE) {
++            if constexpr (MODE == SMLAG_SCFA_MODE || MODE == SMLAG_ORI_SPARSE_MODE) {
+                 if (!runInfo.isOri) {
+                     CopyGmToL1(l1_v_tensor, selectedKWorkspaceGm[currentVOffset], mmParam.singleN, K_SPLIT_SIZE,
+                                dimDTotal);
+diff --git a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube3_sfmg_arch22.h b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube3_sfmg_arch22.h
+index 7b999e1..1271a5e 100644
+--- a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube3_sfmg_arch22.h
++++ b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube3_sfmg_arch22.h
+@@ -31,6 +31,8 @@ __aicore__ inline __attribute__((always_inline)) void CubeOp<T1>::cube3Process(
+     mmParam.singleK = selectedBlockSize * blockOffset;
+     mmParam.isRightTranspose = true;
+     mmParam.dstStride = dimDTotal;
++    const int64_t curS1gAlign = AlignTo<int64_t>(runInfo.curS1g, SIZE_16);
++    const int64_t actualSel = selectedCntOffset * selectedBlockSize;
+     int64_t dsL1Offset = 0;
+     int64_t dsL1CachedSize = 0;
+ 
+@@ -47,27 +49,28 @@ __aicore__ inline __attribute__((always_inline)) void CubeOp<T1>::cube3Process(
+         dsL1CachedSize = 0;
+         // selectedBlockSize较小时，nIdx需要+2或者更多
+         for (int32_t nIdx = blkCntOffset; nIdx < blkCntOffset + selectedCntOffset; nIdx += blockOffset) {
+-            int64_t l1Offset = static_cast<int64_t>(nIdx - blkCntOffset) * selectedBlockSize *
+-                               AlignTo<int64_t>(mmParam.singleM, SIZE_16);
++            int64_t localM = static_cast<int64_t>(nIdx - blkCntOffset) * selectedBlockSize;
++            int64_t l1Offset = localM * curS1gAlign;
+             bool isFirstLoop = (nIdx == blkCntOffset);
+             bool isLastLoop = (nIdx + blockOffset >= blkCntOffset + selectedCntOffset);
+ 
+-            uint32_t totalSel = selectedCntOffset * selectedBlockSize;
++            int64_t totalSel = actualSel;
+             if (isLastBasicBlock && isLastLoop) {
+                 totalSel = totalSel - selectedBlockSize + lastBlockSize;
+             }
+-            mmParam.singleK =
+-                min(selectedBlockSize * blockOffset, totalSel - (nIdx - blkCntOffset) * selectedBlockSize);
++            mmParam.singleK = min(selectedBlockSize * blockOffset, totalSel - localM);
+ 
+             if (dSL1TotalSize <= 128 * 512) {
+                 current_l1_ds_tensor = l1_ds_tensor[l1Offset];
+             } else {
+                 if (l1Offset >= dsL1CachedSize) {
++                    int64_t remainCol = actualSel - localM;
++                    uint32_t srcD = min(static_cast<uint32_t>(512), static_cast<uint32_t>(remainCol));
+                     SetFlag<HardEvent::MTE1_MTE2>(MM_L1_DS_EVENT);
+                     WaitFlag<HardEvent::MTE1_MTE2>(MM_L1_DS_EVENT);
+-                    CopyGmToL1(l1_ds_tensor, dsWorkspaceGm[runInfo.mm345GmOffset + (nIdx - blkCntOffset)],
+-                               mmParam.singleM, 512, singleN);
+-                    dsL1CachedSize += 512 * AlignTo<int64_t>(mmParam.singleM, SIZE_16);
++                    CopyGDimToL1(l1_ds_tensor, dsWorkspaceGm[runInfo.mm345GmOffset + localM], mmParam.singleM, srcD,
++                                 singleN);
++                    dsL1CachedSize += static_cast<int64_t>(srcD) * curS1gAlign;
+                     dsL1Offset = l1Offset;
+                 }
+                 current_l1_ds_tensor = l1_ds_tensor[l1Offset - dsL1Offset];
+@@ -77,7 +80,7 @@ __aicore__ inline __attribute__((always_inline)) void CubeOp<T1>::cube3Process(
+                 keyGmOffset + (nIdx - blkCntOffset) * selectedBlockSize * dimDTotal + dIdx * perLoopDSize;
+ 
+             WaitFlag<HardEvent::MTE1_MTE2>(MM_L1_COMMON_EVENTS[ping_pong_flag_l1_common_]);
+-            if constexpr (MODE == SMLAG_SCFA_MODE) {
++            if constexpr (MODE == SMLAG_SCFA_MODE || MODE == SMLAG_ORI_SPARSE_MODE) {
+                 if (!runInfo.isOri) {
+                     CopyGmToL1(l1_key_tensor, selectedKWorkspaceGm[currentKeyOffset], mmParam.singleK, mmParam.singleN,
+                                dimDTotal);
+diff --git a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube4_sfmg_arch22.h b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube4_sfmg_arch22.h
+index aeaca00..6cdd776 100644
+--- a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube4_sfmg_arch22.h
++++ b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube4_sfmg_arch22.h
+@@ -39,8 +39,10 @@ __aicore__ inline __attribute__((always_inline)) void CubeOp<T1>::cube4Process(c
+     int64_t dsL1Offset = 0;
+     int64_t dsL1CachedSize = 0;
+ 
++    const int64_t curS1gAlign = AlignTo<int64_t>(runInfo.curS1g, SIZE_16);
++    const int64_t actualSel = selectedCntOffset * selectedBlockSize;
+     int64_t mm4ResOutBaseOffset;
+-    if constexpr (MODE == SMLAG_SCFA_MODE) {
++    if constexpr (MODE == SMLAG_SCFA_MODE || MODE == SMLAG_ORI_SPARSE_MODE) {
+         if (!runInfo.isOri) {
+             mm4ResOutBaseOffset = runInfo.scatterTaskId * MAX_CORE_NUM * selectedBlockCount * dimDTotal +
+                                   cBlockIdx * selectedBlockCount * dimDTotal;
+@@ -54,29 +56,28 @@ __aicore__ inline __attribute__((always_inline)) void CubeOp<T1>::cube4Process(c
+                                   runInfo.selectedKGmOffset - blkCntOffset * selectedBlockSize * dimDTotal :
+                                   runInfo.selectedKGmOffset - blkCntOffset * selectedBlockSize * dimDTotal + dOriKvSize;
+     }
+-    dSL1TotalSize = selectedCntOffset * selectedBlockSize * AlignTo<int64_t>(mmParam.singleK, SIZE_16);
++    dSL1TotalSize = actualSel * curS1gAlign;
+     if (dSL1TotalSize <= 128 * 512) { // 此时dS可全载
+-        CopyGmToL1(l1_ds_tensor, dsWorkspaceGm[dsGmOffset], mmParam.singleK, selectedCntOffset * selectedBlockSize,
+-                   singleN);
++        CopyGDimToL1(l1_ds_tensor, dsWorkspaceGm[dsGmOffset], mmParam.singleK, actualSel, singleN);
+     }
+     for (int32_t mIdx = blkCntOffset; mIdx < blkCntOffset + selectedCntOffset; mIdx += blockOffset) {
+-        int64_t l1Offset =
+-            static_cast<int64_t>(mIdx - blkCntOffset) * selectedBlockSize * AlignTo<int64_t>(mmParam.singleK, SIZE_16);
++        int64_t localM = static_cast<int64_t>(mIdx - blkCntOffset) * selectedBlockSize;
++        int64_t l1Offset = localM * curS1gAlign;
+ 
+         mmParam.singleN = perLoopDSize;
+-        mmParam.singleM = min(selectedBlockSize * blockOffset,
+-                              selectedCntOffset * selectedBlockSize - (mIdx - blkCntOffset) * selectedBlockSize);
++        mmParam.singleM = min(selectedBlockSize * blockOffset, actualSel - localM);
+ 
+         LocalTensor<T1> current_l1_ds_tensor, l1_query_tensor;
+         if (dSL1TotalSize <= 128 * 512) {
+             current_l1_ds_tensor = l1_ds_tensor[l1Offset];
+         } else {
+             if (l1Offset >= dsL1CachedSize) {
++                int64_t remainCol = actualSel - localM;
++                uint32_t srcD = min(static_cast<uint32_t>(512), static_cast<uint32_t>(remainCol));
+                 SetFlag<HardEvent::MTE1_MTE2>(MM_L1_DS_EVENT);
+                 WaitFlag<HardEvent::MTE1_MTE2>(MM_L1_DS_EVENT);
+-                CopyGmToL1(l1_ds_tensor, dsWorkspaceGm[dsGmOffset + (mIdx - blkCntOffset)], mmParam.singleK, 512,
+-                           singleN); // 重新搬运singleK * 512
+-                dsL1CachedSize += 512 * AlignTo<int64_t>(mmParam.singleK, SIZE_16);
++                CopyGDimToL1(l1_ds_tensor, dsWorkspaceGm[dsGmOffset + localM], mmParam.singleK, srcD, singleN);
++                dsL1CachedSize += static_cast<int64_t>(srcD) * curS1gAlign;
+                 dsL1Offset = l1Offset;
+             }
+             current_l1_ds_tensor = l1_ds_tensor[l1Offset - dsL1Offset];
+@@ -90,7 +91,7 @@ __aicore__ inline __attribute__((always_inline)) void CubeOp<T1>::cube4Process(c
+ 
+             currentQueryOffset = queryGmOffset + dIdx * N_SPLIT_SIZE;
+             WaitFlag<HardEvent::MTE1_MTE2>(MM_L1_QUERY_EVENTS[ping_pong_flag_l1_query_]);
+-            CopyGmToL1(l1_query_tensor, queryGm[currentQueryOffset], mmParam.singleK, N_SPLIT_SIZE, dimDqk);
++            CopyGDimToL1(l1_query_tensor, queryGm[currentQueryOffset], mmParam.singleK, N_SPLIT_SIZE, dimDqk);
+ 
+             int64_t currentOutGmOffset = mm4ResOutOffset + dIdx * perLoopDSize;
+ 
+@@ -101,7 +102,7 @@ __aicore__ inline __attribute__((always_inline)) void CubeOp<T1>::cube4Process(c
+                                             bL0TensorPingPong, mmParam, l0a_ping_pong_flag, ping_pong_flag_l0b_,
+                                             ping_pong_flag_l0c_, dIdx == 0, mm4ResWorkspaceGm[currentOutGmOffset]);
+             } else {
+-                MmadInnerWithSync<T1, MODE != SMLAG_SCFA_MODE>(
++                MmadInnerWithSync<T1, MODE != SMLAG_SCFA_MODE && MODE != SMLAG_ORI_SPARSE_MODE>(
+                     l0cTensor, current_l1_ds_tensor, l1_query_tensor, aL0TensorPingPong, bL0TensorPingPong, mmParam,
+                     l0a_ping_pong_flag, ping_pong_flag_l0b_, ping_pong_flag_l0c_, dIdx == 0,
+                     mm4ResWorkspaceGm[currentOutGmOffset]);
+@@ -119,7 +120,7 @@ __aicore__ inline __attribute__((always_inline)) void CubeOp<T1>::cube4Process(c
+         GlobalTensor<T1> srcGm = queryGm[currentQueryOffset];
+         int64_t destStride = dimDqk;
+         WaitFlag<HardEvent::MTE1_MTE2>(MM_L1_QUERY_EVENTS[ping_pong_flag_l1_query_]);
+-        CopyGmToL1(l1_query_tensor, srcGm, mmParam.singleK, tailLoopDSize, destStride);
++        CopyGDimToL1(l1_query_tensor, srcGm, mmParam.singleK, tailLoopDSize, destStride);
+ 
+         int64_t currentOutGmOffset = mm4ResOutOffset + (dLoopTimes - 1) * perLoopDSize;
+ 
+@@ -128,7 +129,7 @@ __aicore__ inline __attribute__((always_inline)) void CubeOp<T1>::cube4Process(c
+                                         bL0TensorPingPong, mmParam, ping_pong_flag_l0a_, ping_pong_flag_l0b_,
+                                         ping_pong_flag_l0c_, true, mm4ResWorkspaceGm[currentOutGmOffset]);
+         } else {
+-            MmadInnerWithSync<T1, MODE != SMLAG_SCFA_MODE>(
++            MmadInnerWithSync<T1, MODE != SMLAG_SCFA_MODE && MODE != SMLAG_ORI_SPARSE_MODE>(
+                 l0cTensor, current_l1_ds_tensor, l1_query_tensor, aL0TensorPingPong, bL0TensorPingPong, mmParam,
+                 ping_pong_flag_l0a_, ping_pong_flag_l0b_, ping_pong_flag_l0c_, true,
+                 mm4ResWorkspaceGm[currentOutGmOffset]);
+diff --git a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube5_sfmg_arch22.h b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube5_sfmg_arch22.h
+index e552e9f..3d6a258 100644
+--- a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube5_sfmg_arch22.h
++++ b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/cube_modules/cube5_sfmg_arch22.h
+@@ -35,8 +35,10 @@ __aicore__ inline __attribute__((always_inline)) void CubeOp<T1>::cube5Process(c
+     mmParam.isRightTranspose = true;
+     mmParam.dstStride = dimDv * dimN2;
+ 
++    const int64_t curS1gAlign = AlignTo<int64_t>(runInfo.curS1g, SIZE_16);
++    const int64_t actualSel = selectedCntOffset * selectedBlockSize;
+     int64_t mm5ResOutBaseOffset;
+-    if constexpr (MODE == SMLAG_SCFA_MODE) {
++    if constexpr (MODE == SMLAG_SCFA_MODE || MODE == SMLAG_ORI_SPARSE_MODE) {
+         if (!runInfo.isOri) {
+             mm5ResOutBaseOffset = runInfo.scatterTaskId * MAX_CORE_NUM * selectedBlockCount * dimDv +
+                                   cBlockIdx * selectedBlockCount * dimDv;
+@@ -61,11 +63,11 @@ __aicore__ inline __attribute__((always_inline)) void CubeOp<T1>::cube5Process(c
+ 
+         int64_t mm5ResOutOffset = mm5ResOutBaseOffset + mIdx * selectedBlockSize * dimDv;
+         WaitFlag<HardEvent::MTE1_MTE2>(MM_L1_COMMON_EVENTS[ping_pong_flag_l1_common_]);
+-        CopyGmToL1(l1_p_tensor, pWorkspaceGm[pGmOffset + (mIdx - blkCntOffset) * selectedBlockSize], mmParam.singleK,
+-                   mmParam.singleM, singleN);
++        CopyGDimToL1(l1_p_tensor, pWorkspaceGm[pGmOffset + (mIdx - blkCntOffset) * selectedBlockSize], mmParam.singleK,
++                     mmParam.singleM, singleN);
+ 
+         for (int32_t dIdx = 0; dIdx < dLoopTimes; dIdx++) {
+-            current_l1_dy_tensor = l1_dy_tensor[dIdx * perLoopDSize * AlignTo<int64_t>(mmParam.singleK, SIZE_16)];
++            current_l1_dy_tensor = l1_dy_tensor[dIdx * perLoopDSize * curS1gAlign];
+             LocalTensor<float> l0cTensor = cL0TensorPingPong[ping_pong_flag_l0c_ & 1];
+ 
+             int64_t currentOutGmOffset = mm5ResOutOffset + dIdx * perLoopDSize;
+@@ -76,7 +78,7 @@ __aicore__ inline __attribute__((always_inline)) void CubeOp<T1>::cube5Process(c
+                                             bL0TensorPingPong, mmParam, l0a_ping_pong_flag, ping_pong_flag_l0b_,
+                                             ping_pong_flag_l0c_, dIdx == 0, mm5ResWorkspaceGm[currentOutGmOffset]);
+             } else {
+-                MmadInnerWithSync<T1, MODE != SMLAG_SCFA_MODE>(
++                MmadInnerWithSync<T1, MODE != SMLAG_SCFA_MODE && MODE != SMLAG_ORI_SPARSE_MODE>(
+                     l0cTensor, l1_p_tensor, current_l1_dy_tensor, aL0TensorPingPong, bL0TensorPingPong, mmParam,
+                     l0a_ping_pong_flag, ping_pong_flag_l0b_, ping_pong_flag_l0c_, dIdx == 0,
+                     mm5ResWorkspaceGm[currentOutGmOffset]);
+diff --git a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/sparse_flash_mla_grad_common_header.h b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/sparse_flash_mla_grad_common_header.h
+index 81bc057..24cfcfe 100644
+--- a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/sparse_flash_mla_grad_common_header.h
++++ b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/sparse_flash_mla_grad_common_header.h
+@@ -25,6 +25,7 @@ namespace SMLAG_BASIC {
+ #define SMLAG_SWA_MODE 0
+ #define SMLAG_CFA_MODE 1
+ #define SMLAG_SCFA_MODE 2
++#define SMLAG_ORI_SPARSE_MODE 3
+ 
+ constexpr static uint64_t MAX_CORE_NUM = 24;
+ 
+diff --git a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/sparse_flash_mla_grad_cube_op.h b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/sparse_flash_mla_grad_cube_op.h
+index 8241c66..49e6b5a 100644
+--- a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/sparse_flash_mla_grad_cube_op.h
++++ b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/sparse_flash_mla_grad_cube_op.h
+@@ -68,6 +68,8 @@ private:
+     __aicore__ inline void InitGMBuffer(GM_ADDR query, GM_ADDR ori_kv, GM_ADDR cmp_kv, GM_ADDR attention_out_grad,
+                                         GM_ADDR workspace);
+     __aicore__ inline void InitLocalTensor();
++    __aicore__ inline void CopyGDimToL1(const LocalTensor<T1>& l1Tensor, const GlobalTensor<T1>& gmTensor,
++                                        uint32_t srcN, uint32_t srcD, uint32_t srcDstride);
+ 
+     AscendC::Nd2NzParams commonNd2NzParams{1, 0, 0, 0, 128, 128, 1, 0};
+     AscendC::Nd2NzParams cube1Nd2NzParams{1, 0, 0, 0, 0, 0, 1, 0};
+@@ -94,6 +96,7 @@ private:
+     GlobalTensor<float> dkWorkspaceGm;
+     GlobalTensor<float> dvWorkspaceGm;
+     GlobalTensor<float> mm4ResWorkspaceGm; // 24 * 2 * K * Dk
++    GlobalTensor<T1> zeroPadGm;
+     GlobalTensor<float> mm5ResWorkspaceGm; // 24 * 2 * K * Dv
+     // workspace
+     uint32_t mm12WorkspaceLen;
+@@ -252,7 +255,7 @@ __aicore__ inline void CubeOp<SMLAGT>::InitGMBuffer(GM_ADDR query, GM_ADDR ori_k
+     queryGm.SetGlobalBuffer((__gm__ T1 *)query);
+     attentionGradGm.SetGlobalBuffer((__gm__ T1 *)attention_out_grad);
+ 
+-    if constexpr (MODE == SMLAG_SWA_MODE) {
++    if constexpr (MODE == SMLAG_SWA_MODE || MODE == SMLAG_ORI_SPARSE_MODE) {
+         oriKvGm.SetGlobalBuffer((__gm__ T1 *)ori_kv);
+     } else if (MODE == SMLAG_CFA_MODE || MODE == SMLAG_SCFA_MODE) {
+         oriKvGm.SetGlobalBuffer((__gm__ T1 *)ori_kv);
+@@ -284,7 +287,7 @@ __aicore__ inline void CubeOp<SMLAGT>::InitGMBuffer(GM_ADDR query, GM_ADDR ori_k
+     dkAddr = dqAddr + dqWorkspaceLen / sizeof(float);
+     usedWorkspaceLen += dqWorkspaceLen + dkWorkspaceLen;
+ 
+-    if constexpr (MODE == SMLAG_SCFA_MODE) {
++    if constexpr (MODE == SMLAG_SCFA_MODE || MODE == SMLAG_ORI_SPARSE_MODE) {
+         // scatter add
+         mm4ResAddr = (usedWorkspaceLen + additionalWorkspaceLen) / sizeof(float);
+         mm5ResAddr = mm4ResAddr + MAX_CORE_NUM * selectedBlockCount * dimDTotal * 2;
+@@ -293,6 +296,12 @@ __aicore__ inline void CubeOp<SMLAGT>::InitGMBuffer(GM_ADDR query, GM_ADDR ori_k
+         mm4ResAddr = usedWorkspaceLen / sizeof(float);
+     }
+ 
++    if (additionalWorkspaceLen > 0) {
++        zeroPadGm.SetGlobalBuffer((__gm__ T1*)workspace + usedWorkspaceLen / sizeof(T1));
++    } else {
++        zeroPadGm.SetGlobalBuffer((__gm__ T1*)workspace + dqAddr * sizeof(float) / sizeof(T1));
++    }
++
+     mm1WorkspaceGm.SetGlobalBuffer((__gm__ float *)workspace + mm1Addr);
+     mm2WorkspaceGm.SetGlobalBuffer((__gm__ float *)workspace + mm2Addr);
+     pWorkspaceGm.SetGlobalBuffer((__gm__ T1 *)workspace + pAddr);
+@@ -345,6 +354,13 @@ __aicore__ inline void CubeOp<SMLAGT>::InitLocalTensor()
+     cL0TensorPingPong[1] = asdopsBuf.GetBuffer<BufferType::ASCEND_L0C, float>(128 * 128 * sizeof(float));
+ }
+ 
++template <typename SMLAGT>
++__aicore__ inline void CubeOp<SMLAGT>::CopyGDimToL1(const LocalTensor<T1>& l1Tensor, const GlobalTensor<T1>& gmTensor,
++                                                    uint32_t srcN, uint32_t srcD, uint32_t srcDstride)
++{
++    CopyGmToL1PadG(l1Tensor, gmTensor, zeroPadGm, srcN, srcD, srcDstride);
++}
++
+ #include "./cube_modules/cube1_sfmg_arch22.h"
+ #include "./cube_modules/cube2_sfmg_arch22.h"
+ #include "./cube_modules/cube3_sfmg_arch22.h"
+diff --git a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/sparse_flash_mla_grad_matmul.h b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/sparse_flash_mla_grad_matmul.h
+index f6274bc..442253d 100644
+--- a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/sparse_flash_mla_grad_matmul.h
++++ b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/sparse_flash_mla_grad_matmul.h
+@@ -111,6 +111,23 @@ __aicore__ inline void CopyGmToL1(const LocalTensor<T> &l1Tensor, const GlobalTe
+     DataCopy(l1Tensor, gmTensor, nd2nzPara);
+ }
+ 
++// G 维走 NZ 行时，先把 Align(G,16) x Align(D,16) 填 0，再 ND2NZ 有效行。
++// Cube 最后一个 K 分形按 16 收；pad 行必须是 0，否则 dK/dV 会被 L1 旧值污染。
++// srcN 已 16 对齐时与 CopyGmToL1 完全等价。
++template <typename T>
++__aicore__ inline void CopyGmToL1PadG(const LocalTensor<T>& l1Tensor, const GlobalTensor<T>& gmTensor,
++                                      const GlobalTensor<T>& zeroGm, uint32_t srcN, uint32_t srcD, uint32_t srcDstride)
++{
++    const uint32_t nRowsAlign = AlignTo(srcN, static_cast<uint32_t>(C0_SIZE));
++    const uint32_t nColsAlign = AlignTo(srcD, static_cast<uint32_t>(C0_SIZE));
++    if (srcN != nRowsAlign && nRowsAlign > 0 && nColsAlign > 0) {
++        CopyGmToL1(l1Tensor, zeroGm, nRowsAlign, nColsAlign, nColsAlign);
++        PipeBarrier<PIPE_MTE2>();
++    }
++    CopyGmToL1(l1Tensor, gmTensor, srcN, srcD, srcDstride);
++}
++
++
+ template <typename T>
+ __aicore__ inline void LoadDataMm1A(LocalTensor<T> &aL0Tensor, LocalTensor<T> &aL1Tensor, struct MMParam &mmParam)
+ {
+diff --git a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/sparse_flash_mla_grad_vec_op.h b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/sparse_flash_mla_grad_vec_op.h
+index 5e1ee60..61d410a 100644
+--- a/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/sparse_flash_mla_grad_vec_op.h
++++ b/attention/sparse_flash_mla_grad/op_kernel/arch22/basic_modules/sparse_flash_mla_grad_vec_op.h
+@@ -41,6 +41,8 @@ public:
+                                 GM_ADDR workspace, const TILING_CLASS *__restrict ordTilingData, TPipe *pipe);
+     __aicore__ inline void Process(const RunInfo &runInfo);
+     __aicore__ inline void GatherKV(const int64_t n2Index, uint64_t currentS1Offset, const RunInfo &runInfo);
++    __aicore__ inline void GatherOriKV(const RunInfo &runInfo);
++    __aicore__ inline void ScatterAddOri(const RunInfo &runInfo);
+     __aicore__ inline void ScatterAdd(const RunInfo &runInfo);
+     __aicore__ inline void CopyOutDsinks();
+ 
+@@ -455,7 +457,7 @@ template <typename SMLAGT>
+ __aicore__ inline void VecOp<SMLAGT>::AtomicClean()
+ {
+     DumpGmZero(dqWorkspaceGm, dqWorkspaceLen / sizeof(float));
+-    if constexpr (MODE != SMLAG_SCFA_MODE) {
++    if constexpr (MODE != SMLAG_SCFA_MODE && MODE != SMLAG_ORI_SPARSE_MODE) {
+         DumpGmZero(dkWorkspaceGm, (dkWorkspaceLen * 2) / sizeof(float));
+     } else {
+         DumpGmZero(dkWorkspaceGm, dkWorkspaceLen / sizeof(float));
+@@ -465,6 +467,9 @@ __aicore__ inline void VecOp<SMLAGT>::AtomicClean()
+         DumpGmZero(additionalWorkspaceGm, additionalWorkspaceLen / sizeof(float));
+         DumpGmZero(cmpSoftmaxL1Gm, dimTq * dimN2 * selectedBlockCount);
+     }
++    if constexpr (MODE == SMLAG_ORI_SPARSE_MODE) {
++        DumpGmZero(additionalWorkspaceGm, additionalWorkspaceLen / sizeof(float));
++    }
+ }
+ 
+ template <typename SMLAGT>
+@@ -577,7 +582,7 @@ __aicore__ inline void VecOp<SMLAGT>::CalSoftmax(const int32_t processM, const i
+                                                  const int64_t s1Index)
+ {
+     WAIT_FLAG(MTE3, MTE2, mte2WaitMte3);
+-    if constexpr (MODE != SMLAG_SCFA_MODE) {
++    if constexpr (MODE != SMLAG_SCFA_MODE && MODE != SMLAG_ORI_SPARSE_MODE) {
+         if (MODE == SMLAG_SWA_MODE || runInfo.isOri) {
+             int64_t curOriWinStart = Max(s1Index - oriWinLeft + runInfo.oriWinDiagOffset, 0);
+             int64_t curOriWinEnd = Min(s1Index + oriWinRight + 1 + runInfo.oriWinDiagOffset, runInfo.curS2);
+@@ -611,11 +616,24 @@ __aicore__ inline void VecOp<SMLAGT>::CalSoftmax(const int32_t processM, const i
+     Muls(pTensor, pTensor, scaleValue, dataSize);
+     PIPE_BARRIER(PIPE_V);
+ 
+-    if constexpr (MODE != SMLAG_SCFA_MODE) {
++    if constexpr (MODE != SMLAG_SCFA_MODE && MODE != SMLAG_ORI_SPARSE_MODE) {
+         CalAttenMsk(processM, runInfo, *((float *)&ATTEN_MASK_SCALE));
+         PIPE_BARRIER(PIPE_V);
+     }
+ 
++    if constexpr (MODE == SMLAG_ORI_SPARSE_MODE) {
++        float maskVal = *((float *)&ATTEN_MASK_SCALE);
++        for (int32_t col = 0; col < actualSelS2; ++col) {
++            int32_t index = topkIndicesGm.GetValue(runInfo.indicesGmOffset + runInfo.blkCntOffset + col);
++            if (index < 0 || index >= runInfo.curS2) {
++                for (int32_t row = 0; row < processM; ++row) {
++                    pTensor.SetValue(row * actualSelS2Align + col, maskVal);
++                }
++            }
++        }
++        PIPE_BARRIER(PIPE_ALL);
++    }
++
+     // pTensor: [processM, actualSelS2Align]
+     // lseTensor: [sftBaseM, 8]
+     bool isSmallS2 = CeilDiv(actualSelS2Align, 8) < 256;
+@@ -686,7 +704,7 @@ __aicore__ inline void VecOp<SMLAGT>::CalSoftmaxGrad(const int32_t processM, con
+     Mul(pTensor, pTensor, dPTensor, dataSize);
+     PIPE_BARRIER(PIPE_V);
+ 
+-    if constexpr (MODE != SMLAG_SCFA_MODE) {
++    if constexpr (MODE != SMLAG_SCFA_MODE && MODE != SMLAG_ORI_SPARSE_MODE) {
+         CalAttenMsk(processM, runInfo, 0.0);
+         PIPE_BARRIER(PIPE_V);
+     }
+@@ -717,7 +735,7 @@ __aicore__ inline void VecOp<SMLAGT>::CalSoftmaxGrad(const int32_t processM, con
+ template <typename SMLAGT>
+ __aicore__ inline void VecOp<SMLAGT>::CalDsinks(const int32_t processM, const RunInfo &runInfo, const int32_t mOffset)
+ {
+-    if (MODE != SMLAG_SCFA_MODE && curActualRight - curActualLeft == 0) {
++    if (MODE != SMLAG_SCFA_MODE && MODE != SMLAG_ORI_SPARSE_MODE && curActualRight - curActualLeft == 0) {
+         return;
+     }
+     uint64_t tailS2 = actualSelS2Align % 64 ? actualSelS2Align % 64 : 64;
+@@ -730,7 +748,7 @@ __aicore__ inline void VecOp<SMLAGT>::CalDsinks(const int32_t processM, const Ru
+         }
+         PIPE_BARRIER(PIPE_V);
+ 
+-        if constexpr (MODE != SMLAG_SCFA_MODE) {
++        if constexpr (MODE != SMLAG_SCFA_MODE && MODE != SMLAG_ORI_SPARSE_MODE) {
+             ReduceSum(sinkTensor[i * BLOCK_FP32], dSinkSumTensor[i * actualSelS2Align], sinkTmpBuf, curActualRight);
+         } else {
+             ReduceSum(sinkTensor[i * BLOCK_FP32], dSinkSumTensor[i * actualSelS2Align], sinkTmpBuf, actualSelS2);
+@@ -1058,4 +1076,111 @@ __aicore__ inline void VecOp<SMLAGT>::ScatterAdd(const RunInfo &runInfo)
+     WaitFlag<AscendC::HardEvent::MTE3_V>(vWaitMte3);
+ }
+ 
++template <typename SMLAGT>
++__aicore__ inline void VecOp<SMLAGT>::GatherOriKV(const RunInfo& runInfo)
++{
++    uint64_t kSelectedWsAddr = runInfo.selectedKGmOffset;
++    uint64_t gmOffset = static_cast<uint64_t>(runInfo.indicesGmOffset + runInfo.blkCntOffset);
++    uint32_t s2Pair = CeilDiv(runInfo.actualSelCntOffset, 2) * 2;
++    uint32_t firstVecEnd = s2Pair / 2;
++    uint32_t curBlk = subBlockIdx == 0 ? 0 : firstVecEnd;
++    uint32_t curEnd = subBlockIdx == 0 ? firstVecEnd : static_cast<uint32_t>(runInfo.actualSelCntOffset);
++    int64_t usedS2 = runInfo.curS2;
++
++    intriParamsKey.blockCount = 1;
++    intriParamsKey.blockLen = dimDqk * sizeof(T1);
++    intriParamsKey.srcStride = 0;
++    intriParamsKey.dstStride = 0;
++    outParamK.blockCount = 1;
++    outParamK.blockLen = dimDqk * sizeof(T1);
++    outParamK.srcStride = 0;
++    outParamK.dstStride = 0;
++
++    // [fix-B2] masked 列改用常驻零缓冲 gatherTensorPong(ori_sparse 的 GatherOriKV 不用 pong):
++    // 入口置零一次并配平 V->MTE3; 循环内 masked 只读它(不再走 V Duplicate), valid 仍用 ping。
++    // 两类列物理分离 + masked 循环内不触发 V, 消除 masked 纯 V 路径跨 launch 同地址重放的 race。
++    Duplicate(gatherTensorPong, static_cast<T1>(0), dimDqk);
++    PIPE_BARRIER(PIPE_V);
++    SET_FLAG(V, MTE3, mte3WaitV);
++    WAIT_FLAG(V, MTE3, mte3WaitV);
++    SET_FLAG(MTE3, MTE2, mte2WaitMte3);
++    for (uint32_t col = curBlk; col < curEnd; ++col) {
++        WAIT_FLAG(MTE3, MTE2, mte2WaitMte3);
++        int32_t index = topkIndicesGm.GetValue(gmOffset + col);
++        bool valid = index >= 0 && index < usedS2;
++        if (valid) {
++            DataCopyPad(gatherTensorPing,
++                        oriKvGm[runInfo.oriKeyGmOffset + static_cast<int64_t>(index) * dimN2 * dimDqk], intriParamsKey,
++                        padParams);
++            SET_FLAG(MTE2, MTE3, mte3WaitMte2);
++            WAIT_FLAG(MTE2, MTE3, mte3WaitMte2);
++            DataCopyPad(selectedKWorkspaceGm[kSelectedWsAddr + static_cast<uint64_t>(col) * dimDqk], gatherTensorPing,
++                        outParamK);
++        } else {
++            DataCopyPad(selectedKWorkspaceGm[kSelectedWsAddr + static_cast<uint64_t>(col) * dimDqk], gatherTensorPong,
++                        outParamK);
++        }
++        SET_FLAG(MTE3, MTE2, mte2WaitMte3);
++    }
++    WAIT_FLAG(MTE3, MTE2, mte2WaitMte3);
++}
++
++template <typename SMLAGT>
++__aicore__ inline void VecOp<SMLAGT>::ScatterAddOri(const RunInfo& runInfo)
++{
++    int64_t s2RealSize = runInfo.actualSelectedBlockCount;
++    int64_t firstCoreKSize = s2RealSize / 2;
++    int64_t currentCoreKSize = subBlockIdx == 0 ? firstCoreKSize : s2RealSize - firstCoreKSize;
++    int64_t curS2Index = subBlockIdx == 0 ? 0 : firstCoreKSize;
++    if (currentCoreKSize <= 0) {
++        return;
++    }
++
++    constexpr int64_t UB_ROW_SIZE = 16;
++    GlobalTensor<float> dOriGm = dkWorkspaceGm[runInfo.oriKeyGmOffset];
++    int64_t currentDkSrcOffset = runInfo.scatterTaskId * MAX_CORE_NUM * selectedBlockCount * dimDAlign +
++                                 cubeBlockIdx * selectedBlockCount * dimDAlign +
++                                 subBlockIdx * firstCoreKSize * dimDAlign;
++    int64_t currentDvSrcOffset = runInfo.scatterTaskId * MAX_CORE_NUM * selectedBlockCount * dimD2Align +
++                                 cubeBlockIdx * selectedBlockCount * dimD2Align +
++                                 subBlockIdx * firstCoreKSize * dimD2Align;
++    GlobalTensor<float> dkSrcGm = mm4ResWorkspaceGm[currentDkSrcOffset];
++    GlobalTensor<float> dvSrcGm = mm5ResWorkspaceGm[currentDvSrcOffset];
++    GlobalTensor<int32_t> indicesGm = topkIndicesGm[runInfo.indicesGmOffset];
++    int64_t usedS2 = runInfo.curS2;
++
++    SetAtomicAdd<float>();
++    int64_t maxLoops = CeilDiv(currentCoreKSize, UB_ROW_SIZE);
++    SetFlag<AscendC::HardEvent::MTE3_MTE2>(mte2WaitMte3);
++    for (int64_t loop = 0; loop < maxLoops; ++loop) {
++        int64_t rows = (loop == maxLoops - 1) ? (currentCoreKSize - loop * UB_ROW_SIZE) : UB_ROW_SIZE;
++        WaitFlag<AscendC::HardEvent::MTE3_MTE2>(mte2WaitMte3);
++        LocalTensor<float> dkInUb = scatterAddTensorK;
++        LocalTensor<float> dvInUb = scatterAddTensorV;
++        DataCopy(dkInUb, dkSrcGm[loop * UB_ROW_SIZE * dimDAlign], rows * dimDAlign);
++        SetFlag<AscendC::HardEvent::MTE2_V>(vWaitMte2);
++        WaitFlag<AscendC::HardEvent::MTE2_V>(vWaitMte2);
++        Muls(dkInUb, dkInUb, (float)tilingData->opInfo.scaleValue, rows * dimDAlign);
++        DataCopy(dvInUb, dvSrcGm[loop * UB_ROW_SIZE * dimD2Align], rows * dimD2Align);
++        SetFlag<AscendC::HardEvent::MTE2_V>(vWaitMte2);
++        WaitFlag<AscendC::HardEvent::MTE2_V>(vWaitMte2);
++        PipeBarrier<PIPE_V>();
++        Add(dkInUb, dkInUb, dvInUb, rows * dimDAlign);
++        SetFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
++        WaitFlag<AscendC::HardEvent::V_MTE3>(mte3WaitV);
++        for (int64_t row = 0; row < rows; ++row) {
++            int32_t s2Idx = indicesGm.GetValue(curS2Index + row);
++            if (s2Idx >= 0 && s2Idx < usedS2) {
++                DataCopy(dOriGm[static_cast<int64_t>(s2Idx) * dimDAlign], dkInUb[row * dimDAlign], dimDAlign);
++            }
++        }
++        curS2Index += rows;
++        SetFlag<AscendC::HardEvent::MTE3_MTE2>(mte2WaitMte3);
++    }
++    WaitFlag<AscendC::HardEvent::MTE3_MTE2>(mte2WaitMte3);
++    SetAtomicNone();
++    SetFlag<AscendC::HardEvent::MTE3_V>(vWaitMte3);
++    WaitFlag<AscendC::HardEvent::MTE3_V>(vWaitMte3);
++}
++
+ } // namespace SMLAG_BASIC
+diff --git a/attention/sparse_flash_mla_grad/op_kernel/arch22/ori_sparse_smlag.h b/attention/sparse_flash_mla_grad/op_kernel/arch22/ori_sparse_smlag.h
+new file mode 100644
+index 0000000..487d955
+--- /dev/null
++++ b/attention/sparse_flash_mla_grad/op_kernel/arch22/ori_sparse_smlag.h
+@@ -0,0 +1,458 @@
++/**
++ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++
++/*!
++ * \file ori_sparse_smlag.h
++ * \brief ori_kv + ori_sparse_indices backward. cmp_kv is absent.
++ */
++
++#pragma once
++#include "lib/matmul_intf.h"
++#include "kernel_operator.h"
++#include "basic_modules/sparse_flash_mla_grad_cube_op.h"
++#include "basic_modules/sparse_flash_mla_grad_vec_op.h"
++#include "basic_modules/sparse_flash_mla_grad_common_header.h"
++#include "post.h"
++
++namespace SMLAG_BASIC {
++
++template <typename SMLAGT>
++class OriSparseAttentionGrad {
++    using TILING_CLASS = typename SMLAGT::tiling_class;
++    using T1 = typename SMLAGT::t1;
++    static constexpr bool IS_BSND = SMLAGT::is_bsnd;
++    static constexpr bool HAS_SEQUSED = SMLAGT::has_seqused;
++
++public:
++    __aicore__ inline OriSparseAttentionGrad(){};
++    __aicore__ inline void Process(GM_ADDR query, GM_ADDR ori_kv, GM_ADDR attention_out, GM_ADDR attention_out_grad,
++                                   GM_ADDR lse, GM_ADDR ori_sparse_indices, GM_ADDR ori_topk_length,
++                                   GM_ADDR cu_seqlens_q, GM_ADDR cu_seqlens_ori_kv, GM_ADDR seqused_q,
++                                   GM_ADDR seqused_ori_kv, GM_ADDR sinks, GM_ADDR dq, GM_ADDR d_ori_kv, GM_ADDR dsinks,
++                                   GM_ADDR workspace, const TILING_CLASS* __restrict tilingData);
++
++private:
++    __aicore__ inline void Init(const TILING_CLASS* __restrict tilingData);
++    __aicore__ inline void GetTndSeqLen(GM_ADDR cu_seqlens_q, GM_ADDR cu_seqlens_ori_kv, int64_t t1Idx);
++    __aicore__ inline void GetActualSelCount();
++    __aicore__ inline void UpdateGmOffset(int64_t task, int32_t loop);
++    __aicore__ inline void SaveLastInfo();
++    __aicore__ inline void CubeCompute(CubeOp<SMLAGT>& cubeOp);
++    __aicore__ inline void VecCompute(VecOp<SMLAGT>& vecOp, bool& hasPending);
++    __aicore__ inline void DrainCube(CubeOp<SMLAGT>& cubeOp, bool& hasPending);
++    __aicore__ inline void DrainVec(VecOp<SMLAGT>& vecOp, bool& hasPending);
++
++    constexpr static uint32_t CUBE_WAIT_VEC_PING = 0;
++    constexpr static uint32_t CUBE_WAIT_VEC_PONG = 1;
++    constexpr static uint32_t VEC_WAIT_CUBE_PING = 2;
++    constexpr static uint32_t VEC_WAIT_CUBE_PONG = 3;
++    constexpr static uint32_t CUBE_WAIT_VEC_GATHER_PING = 4;
++    constexpr static uint32_t CUBE_WAIT_VEC_GATHER_PONG = 5;
++    constexpr static uint32_t SCATTER_SYNC_FLAG = 6;
++
++    uint32_t cubeBlockIdx{0};
++    uint32_t subBlockIdx{0};
++    uint32_t formerCoreNum{0};
++    uint32_t processBS1ByCore{0};
++    uint32_t usedCoreNum{0};
++    uint32_t formerProcessNNum{0};
++    uint32_t remainProcessNNum{0};
++
++    int64_t dimG{0};
++    int64_t dimN2{0};
++    int64_t dimDqk{0};
++    int64_t dimDv{0};
++    int64_t dimS1{0};
++    int64_t t1Offset{0};
++    int64_t t2Offset{0};
++    int64_t curS1{0};
++    int64_t curS2{0};
++    int64_t usedS1{0};
++    int64_t usedS2{0};
++    int64_t bIndex{0};
++    int64_t s1Index{0};
++    int64_t n2Index{0};
++    int64_t loopCnt{0};
++
++    uint64_t queryGmOffset{0};
++    uint64_t dyGmOffset{0};
++    uint64_t lseGmOffset{0};
++    uint64_t oriKeyGmOffset{0};
++    uint64_t indicesGmOffset{0};
++    uint64_t mm12GmOffset{0};
++    uint64_t mm345GmOffset{0};
++    uint64_t selectedKGmOffset{0};
++
++    uint32_t mm12WorkspaceLen{0};
++    uint32_t selectedKWorkspaceLen{0};
++    int64_t selectedKWspOffset{0};
++    uint32_t mmPingPongIdx{0};
++    uint32_t selectdKPPPidx{0};
++    int32_t blkCntOffset{0};
++    int32_t lastblkCntOffset{0};
++    int32_t selectedCountOffset{0};
++    int32_t selectedBlockCount{0};
++    int32_t selectedBlockSize{1};
++    int32_t actualSelectedBlockCount{0};
++    int32_t sparseLoop{0};
++    int32_t sparseTail{0};
++    int32_t actualSelCntOffset{0};
++    int64_t scatterTaskId{0};
++
++    RunInfo runInfo[2];
++    event_t vWaitMte3Proc;
++
++    GM_ADDR oriTopkLength_{nullptr};
++    GM_ADDR sequsedQ_{nullptr};
++    GM_ADDR sequsedOriKv_{nullptr};
++    bool hasUsedSeqQ{false};
++    bool hasUsedSeqOriKV{false};
++};
++
++template <typename SMLAGT>
++__aicore__ inline void OriSparseAttentionGrad<SMLAGT>::Init(const TILING_CLASS* __restrict tilingData)
++{
++    dimS1 = tilingData->opInfo.S1;
++    dimG = tilingData->opInfo.G;
++    dimN2 = tilingData->opInfo.N2;
++    dimDqk = tilingData->opInfo.D;
++    dimDv = dimDqk;
++    selectedBlockCount = tilingData->opInfo.selectedBlockCount;
++    selectedBlockSize = tilingData->opInfo.selectedBlockSize;
++    mm12WorkspaceLen = tilingData->opInfo.mm12WorkspaceLen / 2 / sizeof(float);
++    if constexpr (IS_BSND) {
++        curS1 = tilingData->opInfo.S1;
++        curS2 = tilingData->opInfo.S2;
++    }
++    if ASCEND_IS_AIC {
++        cubeBlockIdx = GetBlockIdx();
++    }
++    if ASCEND_IS_AIV {
++        cubeBlockIdx = GetBlockIdx() / 2;
++        subBlockIdx = GetBlockIdx() % 2;
++    }
++    formerCoreNum = tilingData->opInfo.formerCoreNum;
++    usedCoreNum = tilingData->opInfo.usedCoreNum;
++    formerProcessNNum = tilingData->opInfo.formerCoreProcessNNum;
++    remainProcessNNum = tilingData->opInfo.remainCoreProcessNNum;
++    processBS1ByCore = cubeBlockIdx < formerCoreNum ? formerProcessNNum : remainProcessNNum;
++    selectedKWorkspaceLen = tilingData->opInfo.selectedKWorkspaceLen;
++    selectedKWspOffset = selectedKWorkspaceLen / sizeof(T1) / 4;
++    selectedCountOffset = tilingData->splitCoreParams.singleN;
++    if constexpr (HAS_SEQUSED) {
++        hasUsedSeqQ = tilingData->opInfo.hasUsedSeqQ;
++        hasUsedSeqOriKV = tilingData->opInfo.hasUsedSeqOriKV;
++    }
++}
++
++template <typename SMLAGT>
++__aicore__ inline void OriSparseAttentionGrad<SMLAGT>::GetTndSeqLen(GM_ADDR cu_seqlens_q, GM_ADDR cu_seqlens_ori_kv,
++                                                                    int64_t t1Idx)
++{
++    if constexpr (IS_BSND) {
++        t1Offset = t1Idx;
++        bIndex = t1Idx / curS1;
++        s1Index = t1Idx % dimS1;
++        t2Offset = bIndex * curS2;
++        usedS1 = curS1;
++        usedS2 = curS2;
++        if constexpr (HAS_SEQUSED) {
++            if (hasUsedSeqQ) {
++                usedS1 = ((__gm__ int32_t*)sequsedQ_)[bIndex];
++            }
++            if (hasUsedSeqOriKV) {
++                usedS2 = ((__gm__ int32_t*)sequsedOriKv_)[bIndex];
++            }
++        }
++        return;
++    }
++
++    int64_t curT1 = ((__gm__ int32_t*)cu_seqlens_q)[bIndex];
++    while (t1Idx >= curT1) {
++        curT1 = ((__gm__ int32_t*)cu_seqlens_q)[++bIndex];
++    }
++    if (unlikely(bIndex == 0)) {
++        t1Offset = 0;
++        t2Offset = 0;
++        curS1 = ((__gm__ int32_t*)cu_seqlens_q)[bIndex + 1];
++        curS2 = ((__gm__ int32_t*)cu_seqlens_ori_kv)[bIndex + 1];
++    } else {
++        t1Offset = ((__gm__ int32_t*)cu_seqlens_q)[bIndex - 1];
++        t2Offset = ((__gm__ int32_t*)cu_seqlens_ori_kv)[bIndex - 1];
++        curS1 = ((__gm__ int32_t*)cu_seqlens_q)[bIndex] - ((__gm__ int32_t*)cu_seqlens_q)[bIndex - 1];
++        curS2 = ((__gm__ int32_t*)cu_seqlens_ori_kv)[bIndex] - ((__gm__ int32_t*)cu_seqlens_ori_kv)[bIndex - 1];
++    }
++    s1Index = t1Idx - t1Offset;
++    int64_t batch = bIndex == 0 ? 0 : bIndex - 1;
++    usedS1 = curS1;
++    usedS2 = curS2;
++    if constexpr (HAS_SEQUSED) {
++        if (hasUsedSeqQ) {
++            usedS1 = ((__gm__ int32_t*)sequsedQ_)[batch];
++        }
++        if (hasUsedSeqOriKV) {
++            usedS2 = ((__gm__ int32_t*)sequsedOriKv_)[batch];
++        }
++    }
++}
++
++template <typename SMLAGT>
++__aicore__ inline void OriSparseAttentionGrad<SMLAGT>::GetActualSelCount()
++{
++    int64_t globalT1 = IS_BSND ? t1Offset : (t1Offset + s1Index);
++    int64_t len = ((__gm__ int32_t*)oriTopkLength_)[globalT1 * dimN2 + n2Index];
++    if (len < 0) {
++        len = 0;
++    }
++    int64_t cap = Min(static_cast<int64_t>(selectedBlockCount), usedS2);
++    actualSelectedBlockCount = static_cast<int32_t>(Min(len, cap));
++    sparseLoop = CeilDiv(static_cast<int64_t>(actualSelectedBlockCount),
++                         static_cast<int64_t>(selectedCountOffset > 0 ? selectedCountOffset : 1));
++    sparseTail = actualSelectedBlockCount % selectedCountOffset;
++    if (sparseTail == 0) {
++        sparseTail = actualSelectedBlockCount == 0 ? 0 : selectedCountOffset;
++    }
++}
++
++template <typename SMLAGT>
++__aicore__ inline void OriSparseAttentionGrad<SMLAGT>::UpdateGmOffset(int64_t task, int32_t loop)
++{
++    if constexpr (IS_BSND) {
++        queryGmOffset = t1Offset * (dimG * dimN2 * dimDqk) + n2Index * (dimG * dimDqk);
++        dyGmOffset = t1Offset * (dimG * dimN2 * dimDv) + n2Index * (dimG * dimDv);
++        indicesGmOffset = t1Offset * (dimN2 * selectedBlockCount) + n2Index * selectedBlockCount;
++        lseGmOffset = bIndex * dimN2 * dimS1 * dimG + n2Index * dimS1 * dimG + s1Index * dimG;
++    } else {
++        queryGmOffset = (t1Offset + s1Index) * (dimG * dimN2 * dimDqk) + n2Index * (dimG * dimDqk);
++        dyGmOffset = (t1Offset + s1Index) * (dimG * dimN2 * dimDv) + n2Index * (dimG * dimDv);
++        indicesGmOffset = (t1Offset + s1Index) * (dimN2 * selectedBlockCount) + n2Index * selectedBlockCount;
++        lseGmOffset = n2Index * dimS1 * dimG + (t1Offset + s1Index) * dimG;
++    }
++    oriKeyGmOffset = t2Offset * (dimN2 * dimDqk) + n2Index * dimDqk;
++    mm12GmOffset = mmPingPongIdx * mm12WorkspaceLen;
++    mm345GmOffset = mmPingPongIdx * mm12WorkspaceLen;
++    selectedKGmOffset = selectdKPPPidx * selectedKWspOffset;
++
++    if (loop == 0) {
++        blkCntOffset = 0;
++    } else {
++        blkCntOffset += actualSelCntOffset;
++    }
++    actualSelCntOffset = (loop == sparseLoop - 1) ? sparseTail : selectedCountOffset;
++
++    RunInfo& info = runInfo[mmPingPongIdx];
++    info.isOri = false;
++    info.task = task;
++    info.lseGmOffset = lseGmOffset;
++    info.blkCntOffset = blkCntOffset;
++    info.queryGmOffset = queryGmOffset;
++    info.oriKeyGmOffset = oriKeyGmOffset;
++    info.dyGmOffset = dyGmOffset;
++    info.indicesGmOffset = indicesGmOffset;
++    info.mm12GmOffset = mm12GmOffset;
++    info.mm345GmOffset = mm345GmOffset;
++    info.dqOutGmOffset = queryGmOffset;
++    info.actualSelCntOffset = actualSelCntOffset;
++    info.actualSelectedBlockCount = actualSelectedBlockCount;
++    info.lastBlockSize = selectedBlockSize;
++    info.isLastBasicBlock = (blkCntOffset + actualSelCntOffset >= actualSelectedBlockCount);
++    info.scatterTaskId = scatterTaskId;
++    info.s1Index = s1Index;
++    info.curS1 = usedS1;
++    info.curS2 = usedS2;
++    info.selectedKGmOffset = selectedKGmOffset;
++    info.selectedVGmOffset = selectedKGmOffset;
++    info.curS1g = dimG;
++    info.curS1Basic = 1;
++    info.vWaitMte3Proc = vWaitMte3Proc;
++    info.changeS1 = false;
++}
++
++template <typename SMLAGT>
++__aicore__ inline void OriSparseAttentionGrad<SMLAGT>::SaveLastInfo()
++{
++    lastblkCntOffset = blkCntOffset;
++    mmPingPongIdx = 1 - mmPingPongIdx;
++    selectdKPPPidx = (selectdKPPPidx + 1) % 4;
++    loopCnt++;
++}
++
++template <typename SMLAGT>
++__aicore__ inline void OriSparseAttentionGrad<SMLAGT>::CubeCompute(CubeOp<SMLAGT>& cubeOp)
++{
++    int64_t taskMod = runInfo[mmPingPongIdx].task & 1;
++    CrossCoreWaitFlag<2, PIPE_MTE2>(taskMod == 0 ? CUBE_WAIT_VEC_GATHER_PING : CUBE_WAIT_VEC_GATHER_PONG);
++    cubeOp.cube12Process(runInfo[mmPingPongIdx], blkCntOffset, mmPingPongIdx);
++    CrossCoreSetFlag<2, PIPE_FIX>(taskMod == 0 ? VEC_WAIT_CUBE_PING : VEC_WAIT_CUBE_PONG);
++    if (loopCnt == 0) {
++        SaveLastInfo();
++        return;
++    }
++    CrossCoreWaitFlag<2, PIPE_MTE2>(taskMod == 0 ? CUBE_WAIT_VEC_PONG : CUBE_WAIT_VEC_PING);
++    cubeOp.cube345Process(runInfo[1 - mmPingPongIdx], lastblkCntOffset, 1 - mmPingPongIdx);
++    SaveLastInfo();
++}
++
++template <typename SMLAGT>
++__aicore__ inline void OriSparseAttentionGrad<SMLAGT>::VecCompute(VecOp<SMLAGT>& vecOp, bool& hasPending)
++{
++    int64_t taskMod = runInfo[mmPingPongIdx].task & 1;
++    vecOp.GatherOriKV(runInfo[mmPingPongIdx]);
++    CrossCoreSetFlag<2, PIPE_MTE3>(taskMod == 0 ? CUBE_WAIT_VEC_GATHER_PING : CUBE_WAIT_VEC_GATHER_PONG);
++    if (hasPending) {
++        int64_t taskMod1 = runInfo[1 - mmPingPongIdx].task & 1;
++        CrossCoreWaitFlag(taskMod1 == 0 ? VEC_WAIT_CUBE_PING : VEC_WAIT_CUBE_PONG);
++        vecOp.Process(runInfo[1 - mmPingPongIdx]);
++        CrossCoreSetFlag<2, PIPE_MTE3>(taskMod1 == 0 ? CUBE_WAIT_VEC_PING : CUBE_WAIT_VEC_PONG);
++    }
++    mmPingPongIdx = 1 - mmPingPongIdx;
++    selectdKPPPidx = (selectdKPPPidx + 1) % 4;
++    hasPending = true;
++}
++
++template <typename SMLAGT>
++__aicore__ inline void OriSparseAttentionGrad<SMLAGT>::DrainCube(CubeOp<SMLAGT>& cubeOp, bool& hasPending)
++{
++    if (!hasPending) {
++        return;
++    }
++    int64_t taskMod = runInfo[1 - mmPingPongIdx].task & 1;
++    CrossCoreWaitFlag<2, PIPE_MTE2>(taskMod == 0 ? CUBE_WAIT_VEC_PING : CUBE_WAIT_VEC_PONG);
++    cubeOp.cube345Process(runInfo[1 - mmPingPongIdx], lastblkCntOffset, 1 - mmPingPongIdx);
++    hasPending = false;
++    loopCnt = 0;
++}
++
++template <typename SMLAGT>
++__aicore__ inline void OriSparseAttentionGrad<SMLAGT>::DrainVec(VecOp<SMLAGT>& vecOp, bool& hasPending)
++{
++    if (!hasPending) {
++        return;
++    }
++    int64_t taskMod = runInfo[1 - mmPingPongIdx].task & 1;
++    CrossCoreWaitFlag(taskMod == 0 ? VEC_WAIT_CUBE_PING : VEC_WAIT_CUBE_PONG);
++    vecOp.Process(runInfo[1 - mmPingPongIdx]);
++    CrossCoreSetFlag<2, PIPE_MTE3>(taskMod == 0 ? CUBE_WAIT_VEC_PING : CUBE_WAIT_VEC_PONG);
++    hasPending = false;
++}
++
++template <typename SMLAGT>
++__aicore__ inline void OriSparseAttentionGrad<SMLAGT>::Process(
++    GM_ADDR query, GM_ADDR ori_kv, GM_ADDR attention_out, GM_ADDR attention_out_grad, GM_ADDR lse,
++    GM_ADDR ori_sparse_indices, GM_ADDR ori_topk_length, GM_ADDR cu_seqlens_q, GM_ADDR cu_seqlens_ori_kv,
++    GM_ADDR seqused_q, GM_ADDR seqused_ori_kv, GM_ADDR sinks, GM_ADDR dq, GM_ADDR d_ori_kv, GM_ADDR dsinks,
++    GM_ADDR workspace, const TILING_CLASS* __restrict tilingData)
++{
++    Init(tilingData);
++    oriTopkLength_ = ori_topk_length;
++    sequsedQ_ = seqused_q;
++    sequsedOriKv_ = seqused_ori_kv;
++
++    if ASCEND_IS_AIC {
++        TPipe pipeCube;
++        CubeOp<SMLAGT> cubeOp;
++        cubeOp.Init(query, ori_kv, nullptr, attention_out_grad, workspace, tilingData, &pipeCube);
++        AllocEventID();
++        int64_t task = 0;
++        int32_t rounds = static_cast<int32_t>(processBS1ByCore);
++        for (int32_t i = 0; i < rounds; ++i) {
++            bool hasPending = false;
++            scatterTaskId = i % 2;
++            bool hasActual = cubeBlockIdx < usedCoreNum && i < static_cast<int32_t>(processBS1ByCore);
++            int64_t t1Index = static_cast<int64_t>(cubeBlockIdx) + usedCoreNum * i;
++            bool rowValid = hasActual;
++            if (hasActual) {
++                GetTndSeqLen(cu_seqlens_q, cu_seqlens_ori_kv, t1Index);
++                if constexpr (HAS_SEQUSED) {
++                    if (s1Index >= usedS1) {
++                        rowValid = false;
++                    }
++                }
++            }
++            for (n2Index = 0; n2Index < dimN2; ++n2Index) {
++                if (rowValid) {
++                    GetActualSelCount();
++                } else {
++                    sparseLoop = 0;
++                }
++                for (int32_t loop = 0; loop < sparseLoop; ++loop) {
++                    UpdateGmOffset(task, loop);
++                    CubeCompute(cubeOp);
++                    hasPending = true;
++                    task++;
++                }
++            }
++            DrainCube(cubeOp, hasPending);
++            CrossCoreSetFlag<2, PIPE_FIX>(SCATTER_SYNC_FLAG);
++            loopCnt = 0;
++        }
++        FreeEventID();
++    }
++
++    if ASCEND_IS_AIV {
++        TPipe pipeVec;
++        VecOp<SMLAGT> vecOp;
++        vecOp.Init(ori_kv, nullptr, attention_out, attention_out_grad, lse, ori_sparse_indices, sinks, dsinks,
++                   cu_seqlens_q, cu_seqlens_ori_kv, nullptr, nullptr, workspace, tilingData, &pipeVec);
++        SyncAll();
++        vWaitMte3Proc = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>());
++        SET_FLAG(MTE3, V, vWaitMte3Proc);
++
++        int64_t task = 0;
++        int32_t rounds = static_cast<int32_t>(processBS1ByCore);
++        for (int32_t i = 0; i < rounds; ++i) {
++            bool hasPending = false;
++            scatterTaskId = i % 2;
++            bool hasActual = cubeBlockIdx < usedCoreNum && i < static_cast<int32_t>(processBS1ByCore);
++            int64_t t1Index = static_cast<int64_t>(cubeBlockIdx) + usedCoreNum * i;
++            bool rowValid = hasActual;
++            RunInfo rowInfo;
++            bool hasRow = false;
++            if (hasActual) {
++                GetTndSeqLen(cu_seqlens_q, cu_seqlens_ori_kv, t1Index);
++                if constexpr (HAS_SEQUSED) {
++                    if (s1Index >= usedS1) {
++                        rowValid = false;
++                    }
++                }
++            }
++            for (n2Index = 0; n2Index < dimN2; ++n2Index) {
++                if (rowValid) {
++                    GetActualSelCount();
++                } else {
++                    sparseLoop = 0;
++                }
++                for (int32_t loop = 0; loop < sparseLoop; ++loop) {
++                    UpdateGmOffset(task, loop);
++                    VecCompute(vecOp, hasPending);
++                    rowInfo = runInfo[1 - mmPingPongIdx];
++                    hasRow = true;
++                    task++;
++                }
++            }
++            DrainVec(vecOp, hasPending);
++            CrossCoreWaitFlag<2, PIPE_MTE2>(SCATTER_SYNC_FLAG);
++            if (hasRow) {
++                vecOp.ScatterAddOri(rowInfo);
++            }
++        }
++        WAIT_FLAG(MTE3, V, vWaitMte3Proc);
++        vecOp.CopyOutDsinks();
++        SyncAll();
++        pipeVec.Destroy();
++
++        TPipe pipeCast;
++        SparseFlashMlaGradPost<T1, TILING_CLASS, true, IS_BSND ? 2 : 3, 0, SMLAG_ORI_SPARSE_MODE> opCast;
++        opCast.Init(dq, d_ori_kv, nullptr, workspace, tilingData, &pipeCast);
++        opCast.Process();
++    }
++}
++
++} // namespace SMLAG_BASIC
+diff --git a/attention/sparse_flash_mla_grad/op_kernel/arch22/post.h b/attention/sparse_flash_mla_grad/op_kernel/arch22/post.h
+index 4ab4a5d..08abbb7 100644
+--- a/attention/sparse_flash_mla_grad/op_kernel/arch22/post.h
++++ b/attention/sparse_flash_mla_grad/op_kernel/arch22/post.h
+@@ -312,7 +312,7 @@ __aicore__ inline void SparseFlashMlaGradPost<OUT_TYPE, TILING_TYPE, CAST_DV, LA
+     WaitFlag<HardEvent::V_MTE2>(0);
+     PIPE_BARRIER(PIPE_ALL);
+ 
+-    if constexpr (MODE != SMLAG_SWA_MODE) {
++    if constexpr (MODE == SMLAG_CFA_MODE || MODE == SMLAG_SCFA_MODE) {
+         // init cmpKv
+         uint64_t cmpKvBegin = cBlockIdx * cmpKvPostBlockFactor * cmpKvPostBaseNum;
+         uint64_t cmpKvEnd = (cBlockIdx + 1) * cmpKvPostBlockFactor * cmpKvPostBaseNum;
+diff --git a/attention/sparse_flash_mla_grad/op_kernel/sparse_flash_mla_grad.cpp b/attention/sparse_flash_mla_grad/op_kernel/sparse_flash_mla_grad.cpp
+index 5c7875b..a318584 100644
+--- a/attention/sparse_flash_mla_grad/op_kernel/sparse_flash_mla_grad.cpp
++++ b/attention/sparse_flash_mla_grad/op_kernel/sparse_flash_mla_grad.cpp
+@@ -22,6 +22,7 @@
+ #include "sparse_flash_mla_grad_template_tiling_key.h"
+ #include "arch22/sfag_basic.h"
+ #include "arch22/smlag_basic.h"
++#include "arch22/ori_sparse_smlag.h"
+ #endif
+ #include "kernel_operator.h"
+ using namespace AscendC;
+@@ -60,6 +61,16 @@ __global__ __aicore__ void sparse_flash_mla_grad(
+                    d_ori_kv, d_cmp_kv, d_sinks, cmp_softmax_l1_norm, user, tilingData); \
+     } while (0)
+ 
++#define INVOKE_SMLAG_ORI_SPARSE_IMPL(...) \
++    do { \
++        __gm__ uint8_t* user = GetUserWorkspace(workspace); \
++        GET_TILING_DATA_WITH_STRUCT(SparseFlashMlaGradTilingData, tiling_data_in, tiling_data); \
++        const SparseFlashMlaGradTilingData* __restrict tilingData = &tiling_data_in; \
++        SMLAG_BASIC::OriSparseAttentionGrad<SMLAG_BASIC::SMLAG_TYPE<SparseFlashMlaGradTilingData, __VA_ARGS__>> op; \
++        op.Process(query, ori_kv, out, d_out, lse, ori_sparse_indices, ori_topk_length, cu_seqlens_q, \
++                   cu_seqlens_ori_kv, seqused_q, seqused_ori_kv, sinks, d_query, d_ori_kv, d_sinks, user, tilingData); \
++    } while (0)
++
+ template <int LAYOUT, int MODE, bool HAS_SEQUSED>
+ __global__ __aicore__ void sparse_flash_mla_grad(
+     __gm__ uint8_t *query, __gm__ uint8_t *d_out, __gm__ uint8_t *out, __gm__ uint8_t *lse, __gm__ uint8_t *ori_kv,
+@@ -74,7 +85,13 @@ __global__ __aicore__ void sparse_flash_mla_grad(
+     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+ 
+     if constexpr (ORIG_DTYPE_QUERY == DT_FLOAT16) {
+-        if (MODE == SMLAG_SCFA_MODE) {
++        if (MODE == SMLAG_ORI_SPARSE_MODE) {
++            if (LAYOUT == SMLAG_LAYOUT_BSND) {
++                INVOKE_SMLAG_ORI_SPARSE_IMPL(half, true, SMLAG_ORI_SPARSE_MODE, HAS_SEQUSED);
++            } else {
++                INVOKE_SMLAG_ORI_SPARSE_IMPL(half, false, SMLAG_ORI_SPARSE_MODE, HAS_SEQUSED);
++            }
++        } else if (MODE == SMLAG_SCFA_MODE) {
+             if (LAYOUT == SMLAG_LAYOUT_BSND) {
+                 INVOKE_SMLAG_BASIC_IMPL(SMLAG_BASIC::SelectedAttentionGradBasic, half, true, SMLAG_SCFA_MODE,
+                                         HAS_SEQUSED);
+@@ -91,7 +108,13 @@ __global__ __aicore__ void sparse_flash_mla_grad(
+         }
+     }
+     if constexpr (ORIG_DTYPE_QUERY == DT_BF16) {
+-        if (MODE == SMLAG_SCFA_MODE) {
++        if (MODE == SMLAG_ORI_SPARSE_MODE) {
++            if (LAYOUT == SMLAG_LAYOUT_BSND) {
++                INVOKE_SMLAG_ORI_SPARSE_IMPL(bfloat16_t, true, SMLAG_ORI_SPARSE_MODE, HAS_SEQUSED);
++            } else {
++                INVOKE_SMLAG_ORI_SPARSE_IMPL(bfloat16_t, false, SMLAG_ORI_SPARSE_MODE, HAS_SEQUSED);
++            }
++        } else if (MODE == SMLAG_SCFA_MODE) {
+             if (LAYOUT == SMLAG_LAYOUT_BSND) {
+                 INVOKE_SMLAG_BASIC_IMPL(SMLAG_BASIC::SelectedAttentionGradBasic, bfloat16_t, true, SMLAG_SCFA_MODE,
+                                         HAS_SEQUSED);
+diff --git a/attention/sparse_flash_mla_grad/op_kernel/sparse_flash_mla_grad_template_tiling_key.h b/attention/sparse_flash_mla_grad/op_kernel/sparse_flash_mla_grad_template_tiling_key.h
+index 8f22123..1ebd103 100644
+--- a/attention/sparse_flash_mla_grad/op_kernel/sparse_flash_mla_grad_template_tiling_key.h
++++ b/attention/sparse_flash_mla_grad/op_kernel/sparse_flash_mla_grad_template_tiling_key.h
+@@ -23,6 +23,7 @@
+ #define SMLAG_SWA_MODE 0
+ #define SMLAG_CFA_MODE 1
+ #define SMLAG_SCFA_MODE 2
++#define SMLAG_ORI_SPARSE_MODE 3
+ #define ASCENDC_TPL_4_BW 4
+ 
+ // 模板参数支持的范围定义
+@@ -30,14 +31,14 @@ ASCENDC_TPL_ARGS_DECL(SparseFlashMlaGrad, // 算子OpType
+                       ASCENDC_TPL_UINT_DECL(LAYOUT, ASCENDC_TPL_4_BW, ASCENDC_TPL_UI_LIST, SMLAG_LAYOUT_BSND,
+                                             SMLAG_LAYOUT_TND),
+                       ASCENDC_TPL_UINT_DECL(MODE, ASCENDC_TPL_4_BW, ASCENDC_TPL_UI_LIST, SMLAG_SWA_MODE, SMLAG_CFA_MODE,
+-                                            SMLAG_SCFA_MODE),
++                                            SMLAG_SCFA_MODE, SMLAG_ORI_SPARSE_MODE),
+                       ASCENDC_TPL_BOOL_DECL(HAS_SEQUSED, 0, 1), );
+ 
+ // 支持的模板参数组合
+ // 用于调用GET_TPL_TILING_KEY获取TilingKey时，接口内部校验TilingKey是否合法
+ ASCENDC_TPL_SEL(ASCENDC_TPL_ARGS_SEL(
+                     ASCENDC_TPL_UINT_SEL(LAYOUT, ASCENDC_TPL_UI_LIST, SMLAG_LAYOUT_BSND, SMLAG_LAYOUT_TND),
+-                    ASCENDC_TPL_UINT_SEL(MODE, ASCENDC_TPL_UI_LIST, SMLAG_SWA_MODE, SMLAG_CFA_MODE, SMLAG_SCFA_MODE),
++                    ASCENDC_TPL_UINT_SEL(MODE, ASCENDC_TPL_UI_LIST, SMLAG_SWA_MODE, SMLAG_CFA_MODE, SMLAG_SCFA_MODE, SMLAG_ORI_SPARSE_MODE),
+                     ASCENDC_TPL_BOOL_SEL(HAS_SEQUSED, 0, 1), ), );
+ 
+ #endif // TEMPLATE_TILING_KEY
+diff --git a/attention/sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp b/attention/sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp
+index f2b0742..85106f2 100644
+--- a/attention/sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp
++++ b/attention/sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp
+@@ -1537,6 +1537,10 @@ bool SparseFlashMlaMetadataCpuKernel::BalanceSchedule(SplitResult &splitRes)
+     splitRes.maxCost = INT64_MAX;
+     splitRes.usedCoreNum = 1U;
+ 
++    // A2/A3 TND explicit-index forward has no flash-decode kernel.
++    if (ProcessSocVersion() == ValidSocVersion::ASCEND910) {
++        supportFd_ = false;
++    }
+     CalcSplitPlan(splitRes.maxCost, splitContext, splitRes);
+     // 3、存在FD任务，对FD进行负载均衡分配
+     if (splitRes.numOfFdHead > 0U) {

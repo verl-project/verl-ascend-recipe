@@ -1,0 +1,179 @@
+diff --git a/megatron/core/dist_checkpointing/strategies/nvrx.py b/megatron/core/dist_checkpointing/strategies/nvrx.py
+index e4b1c1a..55dc580 100644
+--- a/megatron/core/dist_checkpointing/strategies/nvrx.py
++++ b/megatron/core/dist_checkpointing/strategies/nvrx.py
+@@ -3,6 +3,7 @@
+ """Helpers for interacting with the experimental nvidia-resiliency-ext API."""
+ 
+ from importlib import import_module
++from importlib.metadata import PackageNotFoundError, version as distribution_version
+ from typing import Any, Callable, Dict
+ 
+ try:
+@@ -41,9 +42,8 @@ def has_nvrx_async_support() -> bool:
+         getattr(state_dict_saver, "save_state_dict_async_finalize", None),
+         getattr(state_dict_saver, "save_state_dict_async_plan", None),
+     )
+-    assert (
+-        is_nvrx_min_version()
+-    ), f"Minimum required nvidia-resiliency-ext package version is {NVRX_MIN_VERSION}."
++    if not is_nvrx_min_version():
++        return False
+ 
+     return all(symbol is not None for symbol in required_symbols) and hasattr(
+         filesystem_async, "_results_queue"
+@@ -82,6 +82,12 @@ def is_nvrx_min_version(version: str = NVRX_MIN_VERSION) -> bool:
+     except (ImportError, ModuleNotFoundError):
+         HAVE_NVRX = False
+ 
+-    nvrx_version = str(nvrx.__version__) if HAVE_NVRX else "0.0.0"
++    nvrx_version = getattr(nvrx, "__version__", None) if HAVE_NVRX else None
++    if HAVE_NVRX and nvrx_version is None:
++        try:
++            nvrx_version = distribution_version("nvidia-resiliency-ext")
++        except PackageNotFoundError:
++            nvrx_version = None
++    nvrx_version = str(nvrx_version or "0.0.0")
+ 
+     return PkgVersion(nvrx_version) >= PkgVersion(version)
+diff --git a/megatron/core/distributed/finalize_model_grads.py b/megatron/core/distributed/finalize_model_grads.py
+index 778d1b7..c754c77 100644
+--- a/megatron/core/distributed/finalize_model_grads.py
++++ b/megatron/core/distributed/finalize_model_grads.py
+@@ -351,17 +351,22 @@ def _update_router_expert_bias(
+     # For hybrid models with both MoE and Dense layers, this list can be empty.
+     if len(expert_bias_list) == 0:
+         return
+-    stacked_tokens_per_expert = torch.stack(tokens_per_expert_list, dim=0)
+-    stacked_expert_bias = torch.stack(expert_bias_list, dim=0)
+-    stacked_updated_expert_bias = get_updated_expert_bias(
+-        stacked_tokens_per_expert,
+-        stacked_expert_bias,
+-        config.moe_router_bias_update_rate,
+-        tp_dp_cp_group=tp_dp_cp_group,
+-    )
+-
+-    for expert_bias, updated_expert_bias in zip(expert_bias_list, stacked_updated_expert_bias):
+-        expert_bias.copy_(updated_expert_bias)
++    # Mixed expert widths cannot be stacked into a single tensor.
++    groups = {}
++    for tokens, bias in zip(tokens_per_expert_list, expert_bias_list):
++        groups.setdefault(tuple(bias.shape), []).append((tokens, bias))
++    for shape in sorted(groups):
++        pairs = groups[shape]
++        stacked_tokens_per_expert = torch.stack([tokens for tokens, _ in pairs], dim=0)
++        stacked_expert_bias = torch.stack([bias for _, bias in pairs], dim=0)
++        stacked_updated_expert_bias = get_updated_expert_bias(
++            stacked_tokens_per_expert,
++            stacked_expert_bias,
++            config.moe_router_bias_update_rate,
++            tp_dp_cp_group=tp_dp_cp_group,
++        )
++        for (_, expert_bias), updated_expert_bias in zip(pairs, stacked_updated_expert_bias):
++            expert_bias.copy_(updated_expert_bias)
+ 
+ 
+ def _allreduce_non_tensor_model_parallel_grads(
+@@ -442,6 +447,7 @@ maintain for legacy tests. We can remove this proxy in mcore 0.14.
+ _allreduce_layernorm_grads = _allreduce_non_tensor_model_parallel_grads
+ 
+ 
++@__import__("dsv4_perf_timer").phase("finalize_model_grads")
+ def finalize_model_grads(
+     model: List[torch.nn.Module],
+     num_tokens: Optional[torch.Tensor] = None,
+diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
+index c87ccd5..b6c132a 100644
+--- a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
++++ b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
+@@ -80,6 +80,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
+         self._init_sub_optimizers()
+         self._register_load_state_dict_hooks()
+ 
++    @__import__("dsv4_perf_timer").phase("optimizer_grad_d2h")
+     def _set_sub_optimizer_grads(self):
+         if self.param_update_in_fp32:
+             for param in self.param_to_fp32_param:
+@@ -147,6 +148,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
+             elif self.param_update_in_fp32:
+                 optimizer.register_step_post_hook(fp32_param_copy_back_gpu_hook_closure())
+ 
++    @__import__("dsv4_perf_timer").phase("hybrid_optimizer_step")
+     def step(self, closure=None):
+         """
+         Override the step method to perform the following operations:
+diff --git a/megatron/core/recompute.py b/megatron/core/recompute.py
+index d852afe..f4d8297 100644
+--- a/megatron/core/recompute.py
++++ b/megatron/core/recompute.py
+@@ -48,6 +48,14 @@ def checkpointed_forward(
+     """
+     if extract_layer_indices is None:
+         extract_layer_indices = set()
++    # Capture token IDs per invocation: pipeline microbatches can overlap in backward.
++    dsv4_router = None
++    dsv4_ids = None
++    if hasattr(self.config, "csa_window_size"):
++        from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash import router as dsv4_router
++        dsv4_ids = dsv4_router._get_input_ids()
++        if dsv4_ids is None:
++            raise RuntimeError("DSV4 checkpoint requires current microbatch token IDs")
+     intermediate_hidden_states: List[Tensor] = []
+ 
+     def custom(start: int, end: int):
+@@ -103,6 +111,16 @@ def checkpointed_forward(
+                     hidden_states = hidden_states[0]
+             return hidden_states, context
+ 
++        if dsv4_router is not None:
++            original_forward = custom_forward
++
++            def custom_forward(*args, **kwargs):
++                previous = dsv4_router._get_input_ids()
++                dsv4_router.stash_input_ids(dsv4_ids)
++                try:
++                    return original_forward(*args, **kwargs)
++                finally:
++                    dsv4_router._STASHED_INPUT_IDS = previous
+         return custom_forward
+ 
+     def chunk_runner(start: int, end: int, use_checkpoint: bool):
+diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
+index ca004bd..ccb3553 100644
+--- a/megatron/core/transformer/moe/moe_utils.py
++++ b/megatron/core/transformer/moe/moe_utils.py
+@@ -1125,7 +1125,12 @@ def maybe_move_tensor_to_cpu(
+         torch.Tensor: The tensor moved to CPU.
+     """
+     if torch.is_tensor(tensor) and tensor.is_cuda:
+-        cpu_tensor = tensor.to(torch.device("cpu"), non_blocking=True)
++        if tensor.device.type in ("npu", "privateuseone"):
++            # NPU async .to(cpu) requests pinned storage for every dispatch.
++            cpu_tensor = torch.empty_like(tensor, device="cpu", pin_memory=False)
++            cpu_tensor.copy_(tensor, non_blocking=False)
++        else:
++            cpu_tensor = tensor.to(torch.device("cpu"), non_blocking=True)
+         if as_numpy:
+             cpu_tensor = cpu_tensor.numpy()
+         if record_stream:
+diff --git a/megatron/core/transformer/transformer_layer.py b/megatron/core/transformer/transformer_layer.py
+index ddd1e7d..0af7733 100644
+--- a/megatron/core/transformer/transformer_layer.py
++++ b/megatron/core/transformer/transformer_layer.py
+@@ -417,8 +417,15 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
+                 "Consider migrating the `mlp` submodule spec to a direct call of the "
+                 "`as_mlp_submodule` classmethod instead.",
+             )
++        mlp_config = self.config
++        hash_experts = getattr(self.config, "hash_n_routed_experts", self.config.num_moe_experts)
++        if (not self.is_mtp_layer and self.layer_number <= getattr(self.config, "num_hash_layers", 0)
++                and hash_experts != self.config.num_moe_experts):
++            import copy
++            mlp_config = copy.copy(self.config)
++            mlp_config.num_moe_experts = hash_experts
+         self.mlp = submodules.mlp(
+-            config=self.config,
++            config=mlp_config,
+             pg_collection=pg_collection,
+             is_mtp_layer=self.is_mtp_layer,
+             name=(name + ".mlp") if name is not None else None,

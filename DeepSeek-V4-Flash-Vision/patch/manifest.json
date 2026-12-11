@@ -1,73 +1,93 @@
 {
-  "patch": "deepseek-v4-vision.patch",
-  "sha256": "b7e2fc020ee3d7b4f0d76bd4d8889bd8770cad72410e1c30e5886a79b0982aa8",
-  "apply_from": "workspace containing the directories below",
+  "apply_from": "each component's directory; patch paths are relative to that directory",
   "components": [
     {
       "directory": "vllm-ascend",
       "base_commit": "c09d3e20b9c45c80b34ae3781440d90904a44023",
       "files": 14,
-      "purpose": "Vision Attention, FP32 wo_b reduction, Graph scheduling and CaMem chunk offload"
+      "purpose": "Vision Attention, FP32 wo_b reduction, Graph scheduling and CaMem chunk offload",
+      "patch": "vllm-ascend.patch",
+      "sha256": "aa60cabfc241efd688f0be60dc6f1f4fc05cb4d58e0656c6cb0f21918671ed29"
     },
     {
       "directory": "vllm",
       "base_commit": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
       "files": 7,
-      "purpose": "Atomic image prefill, transport headers and rollout sleep/wake"
+      "purpose": "Atomic image prefill, transport headers and rollout sleep/wake",
+      "patch": "vllm.patch",
+      "sha256": "39732767de9ac346ffc87ce8b32c5499dd82f10cac36c9ecbef36c5cfd3412b0"
     },
     {
       "directory": "mindspeed-bridge",
       "base_commit": "a9c71e9343cad479e600cefabb560ed23577bbbe",
       "files": 21,
-      "purpose": "Full Vision model, packing and Actor Attention; optional TND adapter"
+      "purpose": "Full Vision model, packing and Actor Attention; optional TND adapter",
+      "patch": "mindspeed-bridge.patch",
+      "sha256": "1ec4437e8370c7af99560b42a0750390cd80df292961d955a12e3643746fdce3"
     },
     {
       "directory": "megatron-lm",
       "base_commit": "ba7b5ebce12af60627a80985792a1449ce45f46c",
       "files": 6,
-      "purpose": "Recomputation, gradients, optimizer CPU offload and MoE metadata"
+      "purpose": "Recomputation, gradients, optimizer CPU offload and MoE metadata",
+      "patch": "megatron-lm.patch",
+      "sha256": "1ed21d14846994d50e386c59aa02e475a3d672f13ddff14ee40b663efaec0d19"
     },
     {
       "directory": "verl",
       "base_commit": "b151d444f4a7ebd9ed54cdbf0242ff572b9d7424",
       "files": 30,
-      "purpose": "Vision processor, numerical guards, Eager/Graph lifecycle and weight synchronization"
+      "purpose": "Vision processor, numerical guards, Eager/Graph lifecycle and weight synchronization",
+      "patch": "verl.patch",
+      "sha256": "ee554a7b56ba75f903092befcacdcadb3710c28c902b69a8576c258030620003"
     },
     {
       "directory": "megatron-bridge",
       "base_commit": "fcbb6031103d0ca845c1a54d4fee55ecfcca17b6",
       "files": 1,
-      "purpose": "Vision expert weight conversion"
+      "purpose": "Vision expert weight conversion",
+      "patch": "megatron-bridge.patch",
+      "sha256": "fc15fba76a38f3545694d0871fc247bc4cfd88005e3bf38dc541ab135c16bb9d"
     },
     {
       "directory": "transformer-engine-npu",
       "base_commit": "3fa460a4065920e71ef482b6fe03de46003f36e6",
       "files": 1,
-      "purpose": "Empty-token GEMM and empty weight-gradient handling"
+      "purpose": "Empty-token GEMM and empty weight-gradient handling",
+      "patch": "transformer-engine-npu.patch",
+      "sha256": "daeebb1e8d57fb62a95130e6793b515a2214eb2a8319866eec3ecedc62260a65"
     },
     {
       "directory": "bootstrap",
       "base_commit": null,
       "files": 1,
-      "purpose": "Optional TND worker operator environment binding"
+      "purpose": "Optional TND worker operator environment binding",
+      "patch": "bootstrap.patch",
+      "sha256": "081e447673bced7b6e211477bd26cb39912fcf38e55c7d6d0ca2b739a9884968"
     },
     {
       "directory": "ops-transformer",
       "base_commit": "8fbf1ffea0cf0c401407fdf202743a75e0a427b7",
       "files": 20,
-      "purpose": "Optional TND forward/backward operator source; disabled by the launcher"
+      "purpose": "Optional TND forward/backward operator source; disabled by the launcher",
+      "patch": "ops-transformer.patch",
+      "sha256": "a7da435c2b961a19d155dcc19715c4b8604ecba24ff4398b0f2a6a89e62d7b2e"
     },
     {
       "directory": "transfer-queue",
       "base_commit": "06ad9c9022d49bb4791289edb3b50951fe665e9f",
       "files": 3,
-      "purpose": "Ray configuration serialization and transfer failure handling"
+      "purpose": "Ray configuration serialization and transfer failure handling",
+      "patch": "transfer-queue.patch",
+      "sha256": "5229cab179c1324b46149492374311cda00b21f14dd15b21c9705ca6e0e645d2"
     },
     {
       "directory": "processor",
       "base_commit": null,
       "files": 3,
-      "purpose": "Checkpoint-side Vision tokenizer and image processor sources"
+      "purpose": "Checkpoint-side Vision tokenizer and image processor sources",
+      "patch": "processor.patch",
+      "sha256": "4235877e39576440520aa1f3ec156bc6fd4793d3110728f79f174ac049184812"
     }
   ]
 }

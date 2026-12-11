@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # GRPO | DeepSeek-V4-Flash-Vision | Megatron training | vLLM V1 Eager/Graph | Ascend NPU
 # Four nodes, 16 NPUs per node; actor TP1/PP4/EP16, rollout TP8/DP8/EP64.
-# Apply patch/deepseek-v4-vision.patch and prepare CANN/dependencies on all four nodes.
+# Apply dependency patches from patch/manifest.json and prepare CANN on all four nodes.
 # Start Ray first; use the same absolute source/model/data paths on every node.
 
 set -euo pipefail

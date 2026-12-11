@@ -1,6 +1,6 @@
 # DeepSeek V4 Flash Vision on Ascend
 
-更新日期：2026-12-10。
+更新日期：2026-12-11。
 
 支持 **43 层、256 routed experts 的完整 BF16 DeepSeek V4 Flash Vision 模型**，使用 Megatron / MindSpeed-Bridge 训练、vLLM-Ascend Rollout，在四机、64 个逻辑 NPU 上运行 GRPO。
 
@@ -25,11 +25,23 @@
 README.md
 run.sh
 patch/
-  deepseek-v4-vision.patch
   manifest.json
+  verl.patch
+  mindspeed-bridge.patch
+  vllm.patch
+  vllm-ascend.patch
+  megatron-lm.patch
+  megatron-bridge.patch
+  transformer-engine-npu.patch
+  transfer-queue.patch
+  processor.patch
+  bootstrap.patch
+  ops-transformer.patch
 ```
 
-只应用 **一份补丁**，然后运行 **一个脚本**。[manifest](patch/manifest.json) 列出各仓库的基线 commit、修改文件数和功能，以及整份补丁的 SHA256。补丁已合并模型支持、训推一致性、Graph、权重同步和内存修复，不需要叠加其他补丁。
+**每个依赖一份补丁**，分别在对应仓库根目录应用，然后运行同一个 `run.sh`。[manifest](patch/manifest.json) 列出每个补丁的文件名、SHA256、目标目录、源码基线 commit、修改文件数和功能。各依赖的补丁已经包含其所需的模型支持、训推一致性、Graph、权重同步和内存修复。
+
+例如，`verl.patch` 只修改 verl，`mindspeed-bridge.patch` 只修改 MindSpeed-Bridge。`bootstrap.patch` 和 `processor.patch` 用于新增的辅助目录；`ops-transformer.patch` 保留可选 TND 算子源码，默认启动不启用 TND。
 
 ## 环境准备
 
@@ -41,6 +53,7 @@ patch/
 | Python / Driver | 3.12.16 / 26.2.rc1 |
 | CANN / ATB | 9.2.1 / 9.2.1 |
 | torch / torch_npu | 2.10.0+cpu / 2.10.0.post7 |
+| verl | 源码基线 `b151d444f4a7ebd9ed54cdbf0242ff572b9d7424` |
 | vLLM / vLLM-Ascend | 0.30.0 版本元数据；使用 manifest 中的源码基线 |
 | MindSpeed / MindSpeed-Bridge | 0.18.0 / 0.5.0 |
 | Megatron Core / Bridge | 0.18.0 / 0.5.0 |
@@ -54,18 +67,27 @@ patch/
 
 ## 应用补丁
 
-在每个节点上 source CANN，并从包含 manifest 所列目录的工作目录应用补丁。以下路径均为部署占位路径，请替换为实际位置：
+在每个节点上 source CANN，并在 manifest 指定的各依赖目录中应用对应补丁。以下路径均为部署占位路径，请替换为实际位置：
 
 ```bash
 source /usr/local/Ascend/cann-9.2.1/set_env.sh
 export DSV4_WORKSPACE=/workspace/dsv4-vision
 export RECIPE=/path/to/verl-ascend-recipe/DeepSeek-V4-Flash-Vision
-cd "$DSV4_WORKSPACE"
-git apply --check "$RECIPE/patch/deepseek-v4-vision.patch"
-git apply "$RECIPE/patch/deepseek-v4-vision.patch"
+set -e
+components=(verl mindspeed-bridge vllm vllm-ascend megatron-lm megatron-bridge
+            transformer-engine-npu transfer-queue processor bootstrap ops-transformer)
+mkdir -p "$DSV4_WORKSPACE/processor" "$DSV4_WORKSPACE/bootstrap"
+
+# 先检查所有补丁，再逐仓库应用
+for component in "${components[@]}"; do
+  git -C "$DSV4_WORKSPACE/$component" apply --check "$RECIPE/patch/$component.patch"
+done
+for component in "${components[@]}"; do
+  git -C "$DSV4_WORKSPACE/$component" apply "$RECIPE/patch/$component.patch"
+done
 ```
 
-补丁按工作目录中的仓库名称定位文件，不是在 recipe 仓库内应用。共享源码只需应用一次；独立源码目录需逐节点应用。补丁包含 `processor/` 下三个 Python 文件，还需补齐 checkpoint 对应的 tokenizer 和 processor 配置，形成可加载的完整 processor 目录。
+每个补丁的文件路径均相对于其目标目录，例如 `git -C "$DSV4_WORKSPACE/verl" apply "$RECIPE/patch/verl.patch"`。共享源码只需应用一次；独立源码目录需逐节点应用。`processor.patch` 包含三个 Python 文件，还需补齐 checkpoint 对应的 tokenizer 和 processor 配置，形成可加载的完整 processor 目录。
 
 准备完整 BF16 模型，以及 verl 格式的 CountBenchQA `train.parquet`、`val.parquet`，包含 `prompt`、`images`、`reward_model.ground_truth`。补丁包含 CountBenchQA 的整数答案 reward；缺少真实标签会报错，不会自动填充标签。
 
