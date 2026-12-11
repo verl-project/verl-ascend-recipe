@@ -1113,13 +1113,17 @@ async def _mgr_update_weights(self, global_steps: int = None):
                 # before another attempt can reuse either one.
                 survivor_ids = {snapshot.replica_id for snapshot in retry_members}
                 survivors = [
-                    entry.ref for entry in getattr(self, "_hccl_transfers", ())
+                    entry.ref
+                    for entry in getattr(self, "_hccl_transfers", ())
                     if entry.member.side == "trainer" or entry.member.replica_id in survivor_ids
                 ]
                 if survivors:
                     _, pending = await asyncio.to_thread(
-                        ray.wait, survivors, num_returns=len(survivors),
-                        timeout=self.fault_tolerance.weight_sync_transfer_timeout_s, fetch_local=False,
+                        ray.wait,
+                        survivors,
+                        num_returns=len(survivors),
+                        timeout=self.fault_tolerance.weight_sync_transfer_timeout_s,
+                        fetch_local=False,
                     )
                     if pending:
                         raise RuntimeError("surviving workers did not finish the cancelled HCCL transfer") from failure
@@ -1404,7 +1408,11 @@ if HCCLCheckpointEngine is not None:
         self.world_size = world_size
         if self.pyhccl is None:
             self.pyhccl = HcclProcess(
-                self.bucket_size, self.device, master_metadata, rank, world_size,
+                self.bucket_size,
+                self.device,
+                master_metadata,
+                rank,
+                world_size,
                 partial(cancellation_ready, cancel_signal[0]),
             )
             self.topic = f"bucket_metadata_{self._reset_count}"

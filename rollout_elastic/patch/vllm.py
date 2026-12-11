@@ -483,11 +483,13 @@ if BucketedWeightSender is not None:
         except HcclProcessError:
             # The receiver already imported our buffer. End its receive loop
             # and wait for its acknowledgement before releasing the buffer.
-            self.socket.send_pyobj({
-                "attempt_id": self.attempt_id,
-                "target_version": self.target_version,
-                "aborted": True,
-            })
+            self.socket.send_pyobj(
+                {
+                    "attempt_id": self.attempt_id,
+                    "target_version": self.target_version,
+                    "aborted": True,
+                }
+            )
             self.socket.recv()
             raise
         finally:

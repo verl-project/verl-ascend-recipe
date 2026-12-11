@@ -2,11 +2,9 @@
 
 import ast
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 import functools
 import multiprocessing
 import os
-from pathlib import Path
 import shutil
 import socket
 import sys
@@ -14,11 +12,13 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-import torch
 import ray
+import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "workers/rollout/fault_tolerance"))
 import hccl_process
@@ -29,12 +29,15 @@ native_serve = hccl_process._serve
 def load_patches(filename, names, namespace):
     source = Path(__file__).parents[1] / f"patch/{filename}.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
-    functions = [fn for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
-                 and fn.name in names]
+    functions = [
+        fn for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name in names
+    ]
     for fn in functions:
         fn.decorator_list = []
-    module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
-                              *functions], type_ignores=[])
+    module = ast.Module(
+        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *functions],
+        type_ignores=[],
+    )
     exec(compile(ast.fix_missing_locations(module), str(source), "exec"), namespace)
     return namespace
 
@@ -87,7 +90,11 @@ class CommWorker:
         target = functools.partial(cpu_collective, EntryMarker(entered), block)
         with patch.object(hccl_process, "_serve", target):
             group = hccl_process.HcclProcess(
-                32, 0, SimpleNamespace(dist_ip="localhost", dist_port=0), 1, 2,
+                32,
+                0,
+                SimpleNamespace(dist_ip="localhost", dist_port=0),
+                1,
+                2,
                 functools.partial(hccl_process.cancellation_ready, signal_refs[0]),
             )
         try:
@@ -113,7 +120,9 @@ class TestHcclRecovery(unittest.TestCase):
             self.assertIs(generation, actor.options.return_value.remote.return_value)
 
     def test_isolated_broadcast_owns_completion_on_actor_thread(self):
-        patches = load_patches("checkpoint", {"init_broadcast", "wait_broadcast"}, {"HcclProcess": hccl_process.HcclProcess})
+        patches = load_patches(
+            "checkpoint", {"init_broadcast", "wait_broadcast"}, {"HcclProcess": hccl_process.HcclProcess}
+        )
         for isolated in (True, False):
             group = Mock(spec=hccl_process.HcclProcess) if isolated else object()
             operation = Mock(pyhccl=group)
@@ -146,9 +155,12 @@ class TestHcclRecovery(unittest.TestCase):
                     sock.bind(("127.0.0.1", 0))
                     port = sock.getsockname()[1]
                 metadata = SimpleNamespace(dist_ip="127.0.0.1", dist_port=port)
-                def create(rank):
-                    return hccl_process.HcclProcess(4096, rank, metadata, rank, size,
-                                                    lambda: signal.is_set() or time.monotonic() > deadline)
+
+                def create(rank, metadata=metadata, size=size, signal=signal, deadline=deadline):
+                    return hccl_process.HcclProcess(
+                        4096, rank, metadata, rank, size, lambda: signal.is_set() or time.monotonic() > deadline
+                    )
+
                 groups = []
                 try:
                     with patch.object(hccl_process, "_serve", functools.partial(mark_hccl_entry, markers)):
@@ -200,7 +212,7 @@ class TestHcclRecovery(unittest.TestCase):
             asyncio.run(namespace["async_send_weights"](sender, broken_transfer()))
         sender.socket.recv.assert_called_once()
         sender._cleanup.assert_called_once()
-        envelope, = sender.socket.send_pyobj.call_args.args
+        (envelope,) = sender.socket.send_pyobj.call_args.args
         for attempt_id in (1, 2):
             receiver = Mock()
             receiver.socket.recv_pyobj.return_value = envelope
@@ -219,9 +231,11 @@ class TestHcclRecovery(unittest.TestCase):
         self.addCleanup(modules.cleanup)
         shutil.copy(hccl_process.__file__, modules.name)
         paths = [str(Path(__file__).parent.resolve()), modules.name]
-        ray.init(num_cpus=1, include_dashboard=False, runtime_env={
-            "env_vars": {"PYTHONPATH": os.pathsep.join([*paths, os.environ.get("PYTHONPATH", "")])}
-        })
+        ray.init(
+            num_cpus=1,
+            include_dashboard=False,
+            runtime_env={"env_vars": {"PYTHONPATH": os.pathsep.join([*paths, os.environ.get("PYTHONPATH", "")])}},
+        )
         try:
             worker = CommWorker.remote()
             original_pid = ray.get(worker.reset.remote(), timeout=60)
@@ -258,7 +272,12 @@ class TestHcclRecovery(unittest.TestCase):
             target = functools.partial(cpu_collective, entered, block)
             with patch.object(hccl_process, "_serve", target):
                 group = hccl_process.HcclProcess(
-                    bucket.numel(), 0, metadata, 1, 2, lambda: block and entered.is_set(),
+                    bucket.numel(),
+                    0,
+                    metadata,
+                    1,
+                    2,
+                    lambda block=block: block and entered.is_set(),
                 )
             try:
                 group.command("barrier")

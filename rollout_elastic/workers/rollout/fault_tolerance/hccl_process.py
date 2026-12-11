@@ -61,6 +61,7 @@ def _serve(parent_pid, pipe, host_bucket, device, address, port, rank, world_siz
 
         import torch
         import torch_npu  # noqa: F401
+
         from verl.utils.distributed import stateless_init_process_group
 
         torch.npu.set_device(device)
@@ -107,8 +108,16 @@ class HcclProcess:
         self.pipe, child_pipe = ctx.Pipe()
         self.process = ctx.Process(
             target=_serve,
-            args=(os.getpid(), child_pipe, self.host_bucket, device, metadata.dist_ip,
-                  metadata.dist_port, rank, world_size),
+            args=(
+                os.getpid(),
+                child_pipe,
+                self.host_bucket,
+                device,
+                metadata.dist_ip,
+                metadata.dist_port,
+                rank,
+                world_size,
+            ),
             daemon=True,
         )
         try:
