@@ -1,0 +1,48 @@
+{
+  "components": [
+    {
+      "directory": "vllm-ascend",
+      "base_commit": "c09d3e20b9c45c80b34ae3781440d90904a44023",
+      "files": 14,
+      "purpose": "Vision prefill, BF16 projections, C4 pages, EP graph scheduling, CaMem and weight reload",
+      "patch": "vllm-ascend.patch",
+      "sha256": "f23f5e9c23fec153da997e37433afb937a2ec77416103e9ecc5b6d23653787dc"
+    },
+    {
+      "directory": "mindspeed-bridge",
+      "base_commit": "626fd9220ad09e51babcd2f3b1306af394f3fed1",
+      "files": 8,
+      "purpose": "Vision attention windows, image inputs and microbatch-bound expert routing",
+      "patch": "mindspeed-bridge.patch",
+      "sha256": "601312b6e2460cb9551debb7b951a855ed1089df64bf0c637722df9ce66c882b",
+      "branch": "26.3.0_v0.5.0"
+    },
+    {
+      "directory": "verl",
+      "base_commit": "b151d444f4a7ebd9ed54cdbf0242ff572b9d7424",
+      "files": 11,
+      "purpose": "Vision processor and token wiring, Actor inputs, consistency check and colocated weight update",
+      "patch": "verl.patch",
+      "sha256": "06c34ed4e300a1013a4d227f2a5fe95adb911772c056b10c7b666c77c75b8714"
+    },
+    {
+      "directory": "transformer-engine-npu",
+      "base_commit": "3fa460a4065920e71ef482b6fe03de46003f36e6",
+      "files": 1,
+      "purpose": "Zero-token GEMM output and empty weight-gradient handling on Ascend",
+      "patch": "transformer-engine-npu.patch",
+      "sha256": "daeebb1e8d57fb62a95130e6793b515a2214eb2a8319866eec3ecedc62260a65"
+    }
+  ],
+  "unpatched_dependencies": {
+    "vllm": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
+    "megatron-lm": "ba7b5ebce12af60627a80985792a1449ce45f46c",
+    "megatron-bridge": "fcbb6031103d0ca845c1a54d4fee55ecfcca17b6",
+    "transfer-queue": "06ad9c9022d49bb4791289edb3b50951fe665e9f"
+  },
+  "processor_sha256": {
+    "encoding_dsv4.py": "b4bbb74bbb11a9c8ada04daa30cc7de7dba3abba08e9ade06d38b51a3d0d1701",
+    "image_processor.py": "cac2ff6af15207ce53d0319dc52c6ed1fa5f4fed21f75795fe0fc014632e9086",
+    "processing_deepseek_v4.py": "16d3b917082275f5f807f1dcf82431361b60c18ea13158c4725972398756bc2a"
+  }
+}

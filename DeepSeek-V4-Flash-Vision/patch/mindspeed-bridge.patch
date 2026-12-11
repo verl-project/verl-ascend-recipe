@@ -1,0 +1,407 @@
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py
+index ff9166f..f68994d 100644
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py
+@@ -283,6 +283,13 @@ class DSv4HybridAttention(Attention):
+         inference_params=None,
+     ):
+         """Forward pass for DeepSeek-v4 Hybrid Attention"""
++        # Megatron retains this per-forward object in its checkpoint closure.
++        # Restore this microbatch's IDs before its MoE runs, including during backward.
++        ids = getattr(packed_seq_params, "dsv4_router_input_ids", None)
++        if ids is not None:
++            from .router import stash_input_ids
++
++            stash_input_ids(ids)
+         assert rotary_pos_emb is None, "Rotary position embeddings should not be passed into DSv4HybridAttention."
+         assert attention_bias is None, "Attention bias should not be passed into DSv4HybridAttention."
+         assert rotary_pos_cos is None and rotary_pos_sin is None, "DSv4HybridAttention does not support Flash Decoding"
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
+index 9124060..7b36439 100644
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
+@@ -1297,7 +1297,12 @@ class CompressedSparseAttention(MegatronModule):
+         Returns:
+             output: [sq, b, np * v_head_dim]
+         """
+-        if attention_mask is not None:
++        dense_vision_bounds = (
++            attention_mask is not None and attention_mask.dtype == torch.int32
++            and attention_mask.shape == (query.size(1), query.size(0), 2)
++            and packed_seq_params is None and self.pg_collection.cp.size() == 1
++        )
++        if attention_mask is not None and not dense_vision_bounds:
+             raise ValueError(
+                 "CompressedSparseAttention supports only an implicit causal mask in the "
+                 "native SBHD slice; use PackedSeqParams for padding and document boundaries."
+@@ -1317,9 +1322,20 @@ class CompressedSparseAttention(MegatronModule):
+             return forward_csa_kvallgather(self, query, key, x, qr, packed_seq_params)
+ 
+         x_prefix = not_none(x) if self.compress_ratio > 1 else None
+-        return self._forward_sequence(query, key.squeeze(-2), x, qr, x_prefix)
+-
+-    def _forward_sequence(self, query, kv, x, qr, x_prefix, loss_weight=1.0):
++        vision_window = None
++        if dense_vision_bounds:
++            start, end = attention_mask.unbind(-1)
++            rows = torch.arange(query.size(0), dtype=torch.int32, device=query.device)
++            causal_left = (rows - self.window_size + 1).clamp_min(0)
++            left = torch.where(start >= 0, torch.minimum(causal_left, start), causal_left)
++            right = torch.maximum(rows, end)
++            width = int((right - left + 1).max().item())
++            offsets = torch.arange(width, dtype=torch.int32, device=query.device)
++            keys = left.unsqueeze(-1) + offsets
++            vision_window = keys.masked_fill(keys > right.unsqueeze(-1), -1).contiguous()
++        return self._forward_sequence(query, key.squeeze(-2), x, qr, x_prefix, vision_window=vision_window)
++
++    def _forward_sequence(self, query, kv, x, qr, x_prefix, loss_weight=1.0, vision_window=None):
+         """One document's local queries and complete causal prefix; no collectives.
+ 
+         Global packed boundaries are consumed by forward_csa_kvallgather. These buffers
+@@ -1355,7 +1371,9 @@ class CompressedSparseAttention(MegatronModule):
+         # no query-offset input, so its compressed-causal mask would be wrong.
+ 
+         # --- Step 3: Window indices ---
+-        window_idxs = get_window_topk_idxs(self.window_size, b, sq, query.device, q_offset)
++        window_idxs = vision_window
++        if window_idxs is None:
++            window_idxs = get_window_topk_idxs(self.window_size, b, sq, query.device, q_offset)
+ 
+         # --- Step 4: Compressed indices ---
+         indexer_loss = None
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_kvallgather_context_parallel.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_kvallgather_context_parallel.py
+index 94fbba5..2779c94 100644
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_kvallgather_context_parallel.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_kvallgather_context_parallel.py
+@@ -59,6 +59,23 @@ def forward_csa_kvallgather(attention, query, key, x, qr, packed_seq_params=None
+     return attention._forward_sequence(query, kv, x, qr, x_prefix)
+ 
+ 
++def _layer0_image_window(spans, start, end, window, device):
++    local = [(a - start, b - start) for a, b in spans if a < end and b > start]
++    if not local:
++        return None
++    length = end - start
++    rows = torch.arange(length, device=device)
++    left, right = (rows - (window - 1)).clamp_min(0), rows.clone()
++    for a, b in local:
++        if not 0 <= a < b <= length:
++            raise ValueError("Vision attention span crosses a packed document boundary")
++        left[a:b] = left[a:b].clamp_max(a)
++        right[a:b] = b - 1
++    width = min(length, window + max(b - a for a, b in local) - 1)
++    keys = left[:, None] + torch.arange(width, device=device)
++    return torch.where(keys <= right[:, None], keys, -1).int().unsqueeze(0).contiguous()
++
++
+ def _forward_packed(attention, query, key, x, qr, packed_seq_params):
+     """Execute document-local attention over contiguous global CP shards.
+ 
+@@ -95,6 +112,9 @@ def _forward_packed(attention, query, key, x, qr, packed_seq_params):
+     zero = gathered.reshape(-1)[:0].sum() + query.reshape(-1)[:0].sum()
+     output = query.new_zeros((sq, 1, heads * head_dim)) + zero
+     used_compressor = False
++    spans = ()
++    if cp_size == 1:
++        spans = getattr(packed_seq_params, "dsv4_layer0_image_spans", ())
+     for start, valid_end, _ in layout.segments:
+         begin, end = max(start, lo), min(valid_end, hi)
+         if begin >= end:
+@@ -115,6 +135,7 @@ def _forward_packed(attention, query, key, x, qr, packed_seq_params):
+             None if qr is None else qr[local],
+             None if x_global is None else x_global[prefix],
+             loss_weight=loss_weight,
++            vision_window=_layer0_image_window(spans, start, end, attention.window_size, query.device) if spans else None,
+         )
+     if torch.is_grad_enabled():
+         # Short documents/padding-only ranks can skip entire modules. Keep
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
+index ae4447a..55d52ce 100644
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
+@@ -125,15 +125,34 @@ class Dsv4HashRouter(TopKRouter):
+ 
+     def __init__(self, config, pg_collection=None, is_mtp_layer=False):
+         super().__init__(config, pg_collection=pg_collection, is_mtp_layer=is_mtp_layer)
++        vision = getattr(config, "vision_config", None)
++        self._dsv4_vision_routing = vision is not None and getattr(vision, "vision_n_layers", 0) > 0
++        if self._dsv4_vision_routing:
++            self.register_buffer("bias_vl", torch.zeros(config.num_moe_experts, dtype=torch.float32))
+         if not hasattr(self, "tid2eid"):
+             self.register_buffer("tid2eid", torch.zeros(config.vocab_size, self.topk, dtype=torch.long))
+ 
++    def _apply(self, fn, recurse=True):
++        # Float16Module converts buffers before HF loading; retain bias precision.
++        bias = getattr(self, "bias_vl", None)
++        result = super()._apply(fn, recurse=recurse)
++        if bias is not None:
++            self.bias_vl = bias.to(device=self.bias_vl.device, dtype=torch.float32)
++        return result
++
++    def _maintain_float32_expert_bias(self):
++        super()._maintain_float32_expert_bias()
++        if hasattr(self, "bias_vl") and self.bias_vl.dtype != torch.float32:
++            self.bias_vl.data = self.bias_vl.data.float()
++
+     def routing(self, logits, padding_mask=None):
+-        if not _is_hash_layer(self):
++        is_hash = _is_hash_layer(self)
++        vision = getattr(self, "_dsv4_vision_routing", False)
++        if not is_hash and not vision:
+             return super().routing(logits, padding_mask)
+         input_ids = _get_input_ids()
+         if input_ids is None:
+-            return super().routing(logits, padding_mask)
++            raise RuntimeError("DSV4 table/vision routing requires forward input_ids")
+         # Entered with [seq, bs, E]; flatten as the original routing does
+         # (row i = (s=i//bs, b=i%bs)).
+         seq, bsz = logits.shape[:2]
+@@ -142,7 +161,34 @@ class Dsv4HashRouter(TopKRouter):
+         # input_ids is [bs, seq] — transpose and flatten so row i matches;
+         # sentinel image-block ids (vocab_size + type) are out of the table
+         # range, so mask them to 0 like the official VL router does.
+-        ids = input_ids.t().reshape(-1)[:T]
++        ids = input_ids.t().reshape(-1)
++        if ids.numel() != T:
++            raise ValueError(f"DSV4 routing ids/logits mismatch: {ids.numel()} != {T}")
++        if vision:
++            if self.config.moe_expert_capacity_factor is not None or self.is_aux_loss_enabled():
++                raise ValueError("DSV4 vision routing requires dropless dispatch and no auxiliary balancing loss")
++            if self.score_function != "sqrtsoftplus":
++                raise ValueError("DSV4 vision routing requires sqrtsoftplus scoring")
++            logits = self.apply_z_loss(logits, padding_mask=None if padding_mask is None else padding_mask.reshape(-1))
++            scores = F.softplus(logits.float()).sqrt()
++            # The processor uses five in-vocabulary image sentinels.
++            image_mask = ((ids >= 129257) & (ids < 129262)) | (ids >= self.tid2eid.size(0))
++            text_bias = self.expert_bias if self.expert_bias is not None else torch.zeros_like(self.bias_vl)
++            bias = torch.where(image_mask[:, None], self.bias_vl[None, :], text_bias[None, :])
++            dynamic = (scores + bias).topk(self.topk, dim=-1).indices
++            if is_hash:
++                lookup = self.tid2eid[torch.where(image_mask, 0, ids).long()].long()
++                indices = torch.where(image_mask[:, None], dynamic, lookup)
++            else:
++                indices = dynamic
++            per_slot_probs, _ = _topk_probs_with_indices(
++                logits, self.topk, indices, self.config.moe_router_pre_softmax,
++                self.score_function, self.config.moe_router_topk_scaling_factor,
++            )
++            result = self._routing_map_from_slots(logits, indices, per_slot_probs)
++            if not is_hash:
++                self._apply_expert_bias(result[1], padding_mask=None if padding_mask is None else padding_mask.reshape(-1))
++            return result
+         if ids.numel() and bool((ids >= self.tid2eid.size(0)).any()):
+             ids = torch.where(ids >= self.tid2eid.size(0), torch.zeros_like(ids), ids)
+         indices = self.tid2eid[ids.long()].long()  # [T, topk]
+@@ -155,6 +201,10 @@ class Dsv4HashRouter(TopKRouter):
+             scaling_factor=self.config.moe_router_topk_scaling_factor,
+         )
+ 
++        return self._routing_map_from_slots(logits, indices, per_slot_probs)
++
++    def _routing_map_from_slots(self, logits, indices, per_slot_probs):
++        T = logits.shape[0]
+         # The official table allows the SAME expert twice in a token's top-k;
+         # duplicate slots would collapse in the (token, expert) routing map and
+         # break the all_to_all split (T*topk rows vs fewer map entries), so
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py
+index bb55037..44c080f 100644
+--- a/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py
+@@ -272,6 +272,8 @@ def _get_vision_mappings() -> list[MegatronParamMapping]:
+     top-level image_* params.
+     """
+     return [
++        ReplicatedMapping("language_model.decoder.layers.*.mlp.router.bias_vl",
++                          "layers.*.ffn.gate.bias_vl"),
+         # Whole tower (patch_embed / blocks / norm), 1:1 key shapes. Patterns
+         # must stay narrow: the registry resolves FIRST match, so a broad
+         # ``vision_tower.**`` would swallow the aligner mappings (whose
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/attn_fused.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/attn_fused.py
+index 6744c31..661d2b6 100644
+--- a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/attn_fused.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/attn_fused.py
+@@ -57,28 +57,14 @@ def _torch_npu():
+ 
+ 
+ def fused_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, n_heads: int, scale: float) -> torch.Tensor:
+-    """Bidirectional attention over one image block (TND layout, no mask).
+-
+-    ``q``/``k``/``v`` are ``[n, heads, head_dim]`` with a single sequence;
+-    ``sparse_mode=0`` and no mask = full bidirectional attention, which is what
+-    the official ``scaled_dot_product_attention`` call computes.
+-    """
+-    seq_lens = [q.size(0)]
+-    return _torch_npu().npu_fusion_attention(
+-        q.contiguous(),
+-        k.contiguous(),
+-        v.contiguous(),
+-        head_num=n_heads,
+-        input_layout="TND",
+-        atten_mask=None,
+-        scale=scale,
+-        keep_prob=1.0,
+-        pre_tockens=2147483647,
+-        next_tockens=2147483647,
+-        actual_seq_qlen=seq_lens,
+-        actual_seq_kvlen=seq_lens,
+-        sparse_mode=0,
+-    )[0]
++    """Match the native inference BSND v3 result on real image grids."""
++    return torch.ops.npu.npu_fusion_attention_v3(
++        q.contiguous().unsqueeze(0),
++        k.contiguous().unsqueeze(0),
++        v.contiguous().unsqueeze(0),
++        n_heads, "BSND", None, None, None, scale, 1.0,
++        2147483647, 2147483647, 0, None, None, None, 0, True, False,
++    )[0].squeeze(0)
+ 
+ 
+ __all__ = ["fused_attention", "fused_enabled", "set_fused_enabled"]
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
+index 1da460d..1bf15f0 100644
+--- a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
+@@ -35,6 +35,7 @@ from megatron.core import tensor_parallel
+ from megatron.core.transformer import MegatronModule
+ 
+ from . import attn_fused, rmsnorm_fused, rope_fused, swiglu_fused
++from .image_records import image_records, image_span
+ 
+ 
+ # Official sentinel type ids (image_processor.py: IMAGE_START..IMAGE_END = 0..4).
+@@ -89,8 +90,8 @@ class DeepSeekViTAttention(nn.Module):
+     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+         n = x.size(0)
+         q, k, v = (t.view(n, self.n_heads, self.head_dim) for t in self.wqkv(x).chunk(3, dim=-1))
+-        q = _apply_rotary(q, cos, sin)
+-        k = _apply_rotary(k, cos, sin)
++        q = rope_fused.fused_rotary_mul(q, cos, sin)
++        k = rope_fused.fused_rotary_mul(k, cos, sin)
+         if attn_fused.fused_enabled():
+             # Fused arm: one npu_fusion_attention kernel per image block (TND,
+             # no mask = bidirectional; model.use_fused_vision_attn).
+@@ -122,10 +123,7 @@ class DeepSeekViTMLP(nn.Module):
+         gate_up = self.w1(x)
+         # Fused arm: npu_swiglu splits the concatenated gate/up projection
+         # itself (model.use_fused_swiglu; eager chunk below).
+-        if swiglu_fused.fused_enabled():
+-            return self.w2(swiglu_fused.fused_swiglu(gate_up))
+-        a, b = gate_up.chunk(2, dim=-1)
+-        return self.w2(F.silu(a) * b)
++        return self.w2(swiglu_fused.fused_swiglu(gate_up))
+ 
+ 
+ class DeepSeekViTBlock(nn.Module):
+@@ -224,6 +222,8 @@ class DeepSeekAligner(nn.Module):
+ class DeepSeekV4FlashVisionModel(MegatronModule):
+     """Official DeepSeek vision tower + aligner + DeepSeek-V4-Flash text backbone."""
+ 
++    build_image_records = staticmethod(image_records)
++
+     def __init__(self, config, language_model, vision_config, pre_process: bool, post_process: bool) -> None:
+         super().__init__(config=config)
+         self.pre_process = pre_process
+@@ -316,6 +316,14 @@ class DeepSeekV4FlashVisionModel(MegatronModule):
+         images: list | None = None,
+         **kwargs,
+     ):
++        from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.router import stash_input_ids
++        if packed_seq_params is not None:
++            packed_seq_params.dsv4_router_input_ids = input_ids.detach()
++        elif (self.training and torch.is_grad_enabled()
++              and self.config.pipeline_model_parallel_size > 1
++              and self.config.recompute_granularity == "full"):
++            raise ValueError("Vision PP training with full recomputation requires per-microbatch THD metadata")
++        stash_input_ids(input_ids)
+         if self.pre_process:
+             # Embedding zero-masks out-of-range ids (image blocks are
+             # vocab_size + type); overwritten with the encoded blocks below.
+@@ -372,6 +380,28 @@ class DeepSeekV4FlashVisionModel(MegatronModule):
+                     decoder_input,
+                     group=self.language_model.pg_collection.tp,
+                 ).contiguous()
++        import os
++        if packed_seq_params is not None and self.language_model.pg_collection.cp.size() == 1:
++            spans = []
++            if images and any(images):
++                if input_ids.shape[0] != 1 or len(images) != 1:
++                    raise ValueError("Packed Vision image records must index a single packed token buffer")
++                spans = [image_span(image) for image in images[0]]
++            packed_seq_params.dsv4_layer0_image_spans = tuple(spans)
++        if (os.environ.get("DSV4_DENSE_IMAGE_WINDOW") == "1"
++                and packed_seq_params is None and images and any(images)
++                and self.language_model.pg_collection.cp.size() == 1):
++            if attention_mask is not None or len(images) != input_ids.size(0):
++                raise ValueError("Dense Vision probe requires unmasked, batch-aligned image records")
++            bounds = torch.full((*input_ids.shape, 2), -1, dtype=torch.int32)
++            for row, records in enumerate(images):
++                for image in records:
++                    start, end = image_span(image)
++                    if not 0 <= start < end <= input_ids.size(1):
++                        raise ValueError("Dense Vision image span is outside the token buffer")
++                    bounds[row, start:end, 0] = start
++                    bounds[row, start:end, 1] = end - 1
++            attention_mask = bounds.to(input_ids.device)
+         out = self.language_model(
+             # decoder_input bypasses the embedding, but raw input_ids must
+             # still flow through — the MTP stack expands next-token embeddings
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/image_records.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/image_records.py
+new file mode 100644
+index 0000000..70e36b1
+--- /dev/null
++++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/image_records.py
+@@ -0,0 +1,54 @@
++"""Adapt packed processor tensors to the Vision model's per-image input records."""
++
++SENTINEL_BASE = 129257
++START, PAD, IMAGE, NEWLINE, END = range(5)
++
++
++def image_span(record):
++    """Return the bidirectional [start, end) interval, excluding leading padding."""
++    types = record["types"]
++    starts = (types == START).nonzero().flatten().tolist()
++    ends = (types == END).nonzero().flatten().tolist()
++    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
++        raise ValueError("Vision attention requires one complete span per image")
++    offset = int(record["start"])
++    return offset + starts[0], offset + ends[0] + 1
++
++
++def image_records(features, ids):
++    rows = ids.reshape(-1, ids.shape[-1])
++    images = [[] for _ in range(len(rows))]
++    grids = features["vit_grid"]
++    if len(features["llm_grid"]) != len(grids):
++        raise ValueError("ViT and language-model image grids have different lengths")
++    image_index = patch_offset = perm_offset = 0
++    for row, tokens in enumerate(rows):
++        if image_index == len(grids):
++            break
++        values = tokens.tolist()
++        for pos, token in enumerate(values):
++            if token != SENTINEL_BASE + START or image_index == len(grids):
++                continue
++            first = pos
++            while first and values[first - 1] == SENTINEL_BASE + PAD:
++                first -= 1
++            try:
++                last = values.index(SENTINEL_BASE + END, pos + 1) + 1
++            except ValueError as error:
++                raise ValueError("Incomplete image block in Actor input") from error
++            h, w = map(int, grids[image_index])
++            lh, lw = map(int, features["llm_grid"][image_index])
++            types = tokens[first:last] - SENTINEL_BASE
++            if values[pos:last].count(SENTINEL_BASE + IMAGE) != lh * lw:
++                raise ValueError("Image token count disagrees with the processor grid")
++            images[row].append(dict(
++                start=first, n_vit_h=h, n_vit_w=w, types=types,
++                patches=features["patches"][patch_offset:patch_offset + h * w].to(ids.device),
++                perm=features["perm"][perm_offset:perm_offset + lh * lw].to(ids.device),
++            ))
++            patch_offset += h * w
++            perm_offset += lh * lw
++            image_index += 1
++    if image_index != len(grids) or patch_offset != len(features["patches"]) or perm_offset != len(features["perm"]):
++        raise ValueError("Actor image blocks and processor features are misaligned")
++    return images
