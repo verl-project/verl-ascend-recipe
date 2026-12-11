@@ -3,6 +3,7 @@
 These tasks explore how to train and fine-tune language models with verl on Ascend NPUs.
 Browse by topic, or look for the issue number at the start of a task folder.
 Each task links to its guide, launcher, original discussion, and merged PR.
+To add a merged recipe to this index, follow the [archiving guide](ARCHIVING.md).
 
 - [Policy updates and rewards](#policy-updates-and-rewards)
 - [Distillation and supervised fine-tuning](#distillation-and-supervised-fine-tuning)
