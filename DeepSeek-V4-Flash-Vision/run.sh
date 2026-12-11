@@ -9,13 +9,14 @@ set -euo pipefail
 WORKSPACE="${DSV4_WORKSPACE:-/workspace/dsv4-vision}"
 MODEL_PATH="${MODEL_PATH:-/models/DeepSeek-V4-Flash-Vision-Exp-bf16}"
 DATA_DIR="${DATA_DIR:-/datasets/countbenchqa}"
-export DSV4_PROCESSOR_DIR="${DSV4_PROCESSOR_DIR:-$WORKSPACE/processor}"
-export PYTHONPATH="$WORKSPACE/bootstrap:$WORKSPACE/verl:$WORKSPACE/mindspeed-bridge:$WORKSPACE/megatron-lm:$WORKSPACE/megatron-bridge:$WORKSPACE/transformer-engine-npu:$WORKSPACE/vllm:$WORKSPACE/vllm-ascend:$WORKSPACE/transfer-queue${PYTHONPATH:+:$PYTHONPATH}"
+RECIPE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+export DSV4_PROCESSOR_DIR="${DSV4_PROCESSOR_DIR:-$MODEL_PATH}"
+export PYTHONPATH="$WORKSPACE/verl:$WORKSPACE/mindspeed-bridge:$WORKSPACE/megatron-lm:$WORKSPACE/megatron-bridge/src:$WORKSPACE/transformer-engine-npu:$WORKSPACE/vllm:$WORKSPACE/vllm-ascend:$WORKSPACE/transfer-queue${PYTHONPATH:+:$PYTHONPATH}"
+export DSV4_VISION_RL=1
 
 export OMP_NUM_THREADS=1 PYTHONHASHSEED=0
 export VERL_USE_MEGATRON_ADAPTOR=enabled MINDSPEED_BRIDGE_AUTOREG_MODE=on
 export VLLM_USE_V2_MODEL_RUNNER=0
-export DSV4_TND_TRAIN_OPP=0
 export TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT=600 TQ_NUM_THREADS=8
 
 # Select the execution mode before engine creation; do not toggle a live engine.
@@ -61,7 +62,6 @@ ACTOR=(
     +actor_rollout_ref.actor.megatron.override_transformer_config.use_fused_rope=False
     +actor_rollout_ref.actor.megatron.override_transformer_config.use_fused_swiglu=False
     +actor_rollout_ref.actor.megatron.override_transformer_config.use_fused_mhc=False
-    +actor_rollout_ref.actor.megatron.override_transformer_config.use_fused_split_mhc_pre=False
     +actor_rollout_ref.actor.megatron.override_transformer_config.moe_fb_overlap=False
     +actor_rollout_ref.actor.megatron.override_transformer_config.apply_dsa_kernel_fusion=False
     +actor_rollout_ref.actor.megatron.override_transformer_config.dsa_indexer_loss_coeff=0.0
@@ -166,12 +166,9 @@ RAY=(
     '++ray_kwargs.ray_init.runtime_env.env_vars.MINDSPEED_BRIDGE_AUTOREG_MODE="on"'
     "++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_PROCESSOR_DIR=\"${DSV4_PROCESSOR_DIR}\""
     '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_USE_V2_MODEL_RUNNER="0"'
-    '++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_TND_TRAIN_OPP="0"'
+    '++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_VISION_RL="1"'
     '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_USE_V1="1"'
     '++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_DENSE_IMAGE_WINDOW="1"'
-    ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ASCEND_V2_RATIO4=all
-    '++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_FORCE_MOE_ALLTOALL="0"'
-    '++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_XFER_SENDER_EXPERT_FILTER="1"'
     '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_RANDOMIZE_DP_DUMMY_INPUTS="1"'
     '++ray_kwargs.ray_init.runtime_env.env_vars.VERL_FAIL_ON_NONFINITE_GRAD="1"'
     '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_ASCEND_ENABLE_FLASHCOMM="1"'
@@ -188,7 +185,7 @@ PYTHONUNBUFFERED=1 python3 -m verl.trainer.main_ppo \
     model_engine=megatron \
     algorithm.adv_estimator=grpo \
     algorithm.use_kl_in_reward=False \
-    reward.custom_reward_function.path="$WORKSPACE/verl/countbenchqa_reward.py" \
+    reward.custom_reward_function.path="$RECIPE_DIR/countbenchqa_reward.py" \
     reward.custom_reward_function.name=compute_score \
     "${DATA[@]}" \
     "${MODEL[@]}" \
@@ -198,4 +195,4 @@ PYTHONUNBUFFERED=1 python3 -m verl.trainer.main_ppo \
     "${TRAINER[@]}" \
     "${TRANSFER_QUEUE[@]}" \
     "${RAY[@]}" \
-    "$@"
+    "$@" 2>&1 | tee "$DSV4_PERF_DIR/trainer.log"
