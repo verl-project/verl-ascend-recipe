@@ -161,7 +161,7 @@ ACTOR=(
     "+${ACTOR_TURBO}.memory.recompute=True"
     "+${ACTOR_TURBO}.memory.recompute_plan=${RECOMPUTE_PLAN}"
     # "+${ACTOR_TURBO}.memory.swap_plan.capacity_mb=32"
-    #"+${ACTOR_TURBO}.memory.swap_plan.pin_memory=False"
+    "+${ACTOR_TURBO}.memory.swap_plan.pin_memory=False"
     # FSDPTurbo CP
     "${ACTOR_TURBO}.distributed.ulysses_parallel_size=${SP_SIZE}"
     "++${ACTOR_TURBO}.distributed.kv_allgather_parallel_size=${KV_CP_SIZE}"
