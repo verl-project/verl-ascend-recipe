@@ -2,6 +2,74 @@
 
 `verl--ascend-recipe` hosts ascend specified recipes based on [verl](https://github.com/verl-project/verl) contributed by the community.
 
+## Project navigation
+
+Browse the top-level directories by task, or jump to [Usage](#usage) for the setup commands.
+
+### Platform and training guides
+
+| Directory | What you can find here |
+| --- | --- |
+| [`verl_ascend_practice/`](./verl_ascend_practice/) | Start here for Qwen3 SFT and RL on A2/A3. Includes GSM8K examples, training scripts, and experiment reports. |
+| [`Ascend_950/`](./Ascend_950/) | Set up Ascend 950, run Qwen performance examples, or train MiniMax H3 Image with DiffusionNFT and LoRA. |
+
+### Model recipes
+
+| Directory | What you can find here |
+| --- | --- |
+| [`DeepSeek-V4-Flash/`](./DeepSeek-V4-Flash/) | Installation guides, patches, and examples for DeepSeek-V4-Flash RL training. |
+| [`GLM5/`](./GLM5/) | Multi-node GLM5 GRPO with Megatron and vLLM. The vLLM 0.18.0 and 0.23.0 setups have separate guides. |
+| [`Kimi-K3/`](./Kimi-K3/) | Multimodal GRPO for Kimi K3 on A3 with FSDPTurbo and vLLM-Ascend. |
+| [`Qwen3.8-Flash-Next/`](./Qwen3.8-Flash-Next/) | GRPO for Qwen3.8 Flash Next with VeOmni for training and vLLM for rollout. |
+| [`r1_ascend/`](./r1_ascend/) | R1-Zero-style training of DeepSeek-V3-Base with GRPO and rule-based rewards on DeepScaleR. |
+
+### Training algorithms and distillation
+
+| Directory | What you can find here |
+| --- | --- |
+| [`dapo/`](./dapo/) | DAPO trainer, dataset preparation, and launch scripts for dense, MoE, and vision-language models. |
+| [`dppo/`](./dppo/) | DPPO training for Qwen3-30B-A3B with Megatron. |
+| [`grpo/`](./grpo/) | GRPO examples including LoRA, adapter merging, router replay, and model-specific launch scripts. |
+| [`grpo_mindspeed_mm/`](./grpo_mindspeed_mm/) | Multimodal GRPO examples for Qwen3.5 with the MindSpeed-MM backend. |
+| [`mopd/`](./mopd/) | Multi-teacher on-policy distillation for Qwen3-0.6B with FSDP. |
+| [`opd/`](./opd/) | On-policy distillation for Qwen text and vision-language models with Megatron and vLLM-Ascend. |
+| [`reinforce_plus_plus/`](./reinforce_plus_plus/) | REINFORCE++ launch script for Qwen3-8B with FSDP2 and an accompanying tuning report. |
+| [`sft/`](./sft/) | Supervised fine-tuning of DeepSeek-Coder-6.7B-Instruct with FSDP. |
+| [`true_on_policy/`](./true_on_policy/) | Patches and scripts for aligning training and rollout behavior in GRPO, GSPO, and DAPO. |
+
+### Performance and reliability
+
+| Directory | What you can find here |
+| --- | --- |
+| [`adaptive_spec/`](./adaptive_spec/) | Adjusts speculative decoding depth during rollout using batch size, context length, and token acceptance. |
+| [`dapo_predictor/`](./dapo_predictor/) | Predicts response lengths and schedules longer DAPO rollout requests first. |
+| [`fault_recover/`](./fault_recover/) | Resumes interrupted rollout requests using tokens saved before the failure. |
+| [`flash_rl_ascend/`](./flash_rl_ascend/) | Flash-RL online quantization for INT8 rollout, with a Qwen3-30B example. |
+| [`low_precision/`](./low_precision/) | MXFP8 GRPO training recipes for the FSDP Turbo and Megatron backends. |
+| [`pd_disaggregation/`](./pd_disaggregation/) | Installation and patches for running prefill and decode separately with vLLM-Ascend. |
+| [`rollout_elastic/`](./rollout_elastic/) | Retries failed rollout requests and weight transfers, and replaces failed rollout replicas. |
+| [`small_for_large/`](./small_for_large/) | Tools and examples for pruning MoE models to test large-model training workflows at smaller scale. |
+
+### Tool use and kernel generation
+
+| Directory | What you can find here |
+| --- | --- |
+| [`drkernel/`](./drkernel/) | Trains models to generate Triton kernels with RL, using an NPU adaptation of KernelGYM for rewards. |
+| [`retool/`](./retool/) | Trains models to use code execution tools through SFT and RL, with sandbox configurations. |
+| [`triton_kernel_generation/`](./triton_kernel_generation/) | Data preparation and SFT scripts for training models to generate Triton kernels for Ascend NPUs. |
+| [`uniagent/`](./uniagent/) | Agent training guides and sandbox setup, including a Claude Code example on SWE-Rebench. |
+
+### Tests and repository tooling
+
+| Directory | What you can find here |
+| --- | --- |
+| [`baseline/`](./baseline/) | A2/A3 nightly reference logs and a script for comparing NPU training metrics against them. |
+| [`tests/`](./tests/) | Repository-level tests for the Ascend CI coverage scanner and the FSDP Turbo recipe. |
+| [`.github/`](./.github/) | GitHub Actions workflows for pre-commit checks and unit tests. |
+| [`.agent/`](./.agent/) | Shared skill and scripts for comparing Ascend NPU test coverage with CPU/GPU CI workflows. |
+| [`.claude/`](./.claude/) | Claude Code entry point for the shared Ascend CI coverage scanner. |
+| [`.codex/`](./.codex/) | Codex entry point for the shared Ascend CI coverage scanner. |
+
 ## Usage
 
 `verl-recipe` can be used as a submodule of `verl`:
