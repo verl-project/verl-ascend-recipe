@@ -48,6 +48,30 @@ def config_with_ft(enabled):
 
 
 class TestNativeDispatch(unittest.TestCase):
+    def test_ft_manager_requires_a_trainer_node(self):
+        ray = Mock()
+        ray.get_runtime_context.return_value.get_node_id.return_value = "owner"
+        ns = {"ray": ray, "OmegaConf": ConfigAccess, "_ft_check_ray_label_support": Mock()}
+        load_functions(
+            "experimental.py", {"_ft_placement_enabled", "_ft_cache_label_config", "_ft_check_manager_host"}, ns
+        )
+        config = config_with_ft(True)
+        placement = SimpleNamespace(enabled=True)
+        config.async_training.fault_tolerance.placement = placement
+        for role in ("rollout", None, "trainer"):
+            ray.nodes.return_value = [{"NodeID": "owner", "Alive": True, "Labels": {"verl.io/role": role}}]
+            if role == "trainer":
+                ns["_ft_check_manager_host"](config)
+            else:
+                with self.assertRaises(RuntimeError):
+                    ns["_ft_check_manager_host"](config)
+        for key, value in (("enabled", False), ("node_label_key", ""), ("rollout_label_value", "trainer")):
+            setattr(placement, key, value)
+            with self.assertRaises(ValueError):
+                ns["_ft_check_manager_host"](config)
+            delattr(placement, key)
+        ns["_ft_check_manager_host"](config_with_ft(False))
+
     def test_client_dispatch_preserves_ft_body_and_trace_when_enabled(self):
         namespace = {"functools": functools}
         load_functions("llm_server.py", {"_native_when_ft_disabled"}, namespace)

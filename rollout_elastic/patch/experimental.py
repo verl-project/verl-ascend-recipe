@@ -271,6 +271,7 @@ def _sep_trainer_init_workers(self):
 
     from verl.utils.config import omega_conf_to_dataclass
 
+    _ft_check_manager_host(self.config)
     self.checkpoint_manager = CheckpointEngineManager(
         config=omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine),
         actor_wg=self.actor_rollout_wg,
@@ -986,6 +987,7 @@ async def _async_trainer_setup_checkpoint_manager(self):
     except Exception:
         lb_handle = None
 
+    _ft_check_manager_host(self.config)
     self.checkpoint_manager = CheckpointEngineManager(
         config=checkpoint_engine_config,
         actor_wg=self.actor_wg,
@@ -1227,12 +1229,14 @@ def _async_main_initialize_components(self, config) -> None:
 
 
 def _ft_placement_enabled(config) -> bool:
-    """Placement is opt-out: on whenever fault tolerance is enabled."""
+    """Require role isolation whenever fault tolerance is enabled."""
     if config is None:
         return False
     if not OmegaConf.select(config, "async_training.fault_tolerance.enabled", default=False):
         return False
-    return OmegaConf.select(config, "async_training.fault_tolerance.placement.enabled", default=True)
+    if not OmegaConf.select(config, "async_training.fault_tolerance.placement.enabled", default=True):
+        raise ValueError("rollout fault tolerance requires placement.enabled=True")
+    return True
 
 
 def _ft_check_ray_label_support() -> None:
@@ -1257,8 +1261,7 @@ def _ft_check_ray_label_support() -> None:
     elif (int(match.group(1)), int(match.group(2))) < (2, 49):
         raise RuntimeError(
             f"[placement] Ray {version} does not support placement-group bundle_label_selector "
-            "(requires Ray >= 2.49; the pinned test environment is Ray 2.55.1). Upgrade Ray or set "
-            "async_training.fault_tolerance.placement.enabled=False."
+            "(requires Ray >= 2.49; the pinned test environment is Ray 2.55.1). Upgrade Ray."
         )
     _ft_check_ray_label_support._checked = True
 
@@ -1272,7 +1275,7 @@ def _ft_cache_label_config(config) -> None:
     if config is None or not _ft_placement_enabled(config):
         return
     _ft_check_ray_label_support()
-    _ft_label_cfg = {
+    labels = {
         "key": OmegaConf.select(
             config, "async_training.fault_tolerance.placement.node_label_key", default="verl.io/role"
         )
@@ -1286,35 +1289,32 @@ def _ft_cache_label_config(config) -> None:
         )
         or "",
     }
+    if not all(labels.values()) or labels["trainer"] == labels["rollout"]:
+        raise ValueError("FT placement requires a label key and distinct, nonempty trainer and rollout values")
+    _ft_label_cfg = labels
+
+
+def _ft_check_manager_host(config):
+    """Verify the actual host before constructing the checkpoint manager."""
+    if not _ft_placement_enabled(config):
+        return
+    _ft_cache_label_config(config)
+    node_id = ray.get_runtime_context().get_node_id()
+    key, expected = _ft_label_cfg["key"], _ft_label_cfg["trainer"]
+    for node in ray.nodes():
+        if node["Alive"] and node["NodeID"] == node_id and (node.get("Labels") or {}).get(key) == expected:
+            return
+    raise RuntimeError(f"CheckpointEngineManager requires {key}={expected} on current Ray node {node_id}")
 
 
 def _ft_non_inference_scheduling_strategy(config, label: str):
-    """Strict node-label strategy constraining an actor to trainer nodes.
-
-    Returns ``None`` when placement is disabled, the label key/value is empty
-    (disables the constraint), or the Ray runtime cannot express node-label
-    constraints (missing from very old Ray; placement as a whole requires
-    >= 2.49 anyway, enforced by ``_ft_check_ray_label_support``).
-    """
-    _ft_cache_label_config(config)
+    """Hard trainer-role placement for shared FT actors."""
     if not _ft_placement_enabled(config):
         return None
-    key = OmegaConf.select(
-        config,
-        "async_training.fault_tolerance.placement.node_label_key",
-        default="verl.io/role",
-    )
-    value = OmegaConf.select(
-        config,
-        "async_training.fault_tolerance.placement.trainer_label_value",
-        default="trainer",
-    )
-    if not key or not value:
-        return None
-    try:
-        from ray.util.scheduling_strategies import In, NodeLabelSchedulingStrategy
-    except Exception:  # pragma: no cover - defensive: Ray without node labels
-        return None
+    _ft_cache_label_config(config)
+    key, value = _ft_label_cfg["key"], _ft_label_cfg["trainer"]
+    from ray.util.scheduling_strategies import In, NodeLabelSchedulingStrategy
+
     # A hard label constraint silently parks the actor when no node matches;
     # warn once instead of leaving an unexplained PENDING actor.
     if not getattr(_ft_non_inference_scheduling_strategy, "_label_warned", False):

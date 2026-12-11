@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
 @dataclass
 class PlacementConfig:
-    """Node-label placement isolation sub-config (opt-out).
+    """Node-label placement isolation sub-config.
 
     Trainer nodes host training plus all CPU-side coordination actors;
     rollout nodes host standalone rollout replicas only. See README's
@@ -36,16 +36,16 @@ class PlacementConfig:
     """
 
     enabled: bool = True
-    """Master switch. Placement is opt-out: on whenever fault tolerance is on."""
+    """Must be enabled for rollout fault tolerance."""
 
     node_label_key: str = "verl.io/role"
     """Node label key set at ray start time (`ray start --labels=...`)."""
 
     trainer_label_value: str = "trainer"
-    """Label value marking trainer nodes. Empty disables the trainer constraint."""
+    """Label value marking trainer nodes. Required when FT is enabled."""
 
     rollout_label_value: str = "rollout"
-    """Label value marking standalone rollout nodes. Empty disables the constraint."""
+    """Label value marking standalone rollout nodes. Must differ from the trainer role when FT is enabled."""
 
 
 @dataclass
@@ -101,7 +101,7 @@ class FaultToleranceConfig:
 
     # ----- Placement isolation sub-config -----
     placement: PlacementConfig = field(default_factory=PlacementConfig)
-    """Node-label placement isolation (opt-out: on whenever ``enabled=True``)."""
+    """Node-label placement isolation required for FT."""
 
     def __post_init__(self) -> None:
         """Normalize YAML-shaped dicts into the nested sub-configs.
