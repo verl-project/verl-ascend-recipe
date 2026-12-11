@@ -315,6 +315,15 @@ main() {
     fi
 
     if [[ -z "$file" ]]; then
+        # Resolve recipe names from before the community-task archive migration.
+        case "$recipe" in
+            dppo) recipe="community-tasks/15-dppo" ;;
+            opd) recipe="community-tasks/21-opd" ;;
+            grpo/router_replay) recipe="community-tasks/25-router-replay" ;;
+            mopd) recipe="community-tasks/73-multi-teacher-opd" ;;
+            grpo/lora) recipe="community-tasks/75-lora-from-adapter" ;;
+            grpo/lora_rl_merge) recipe="community-tasks/78-lora-merge" ;;
+        esac
         file="$SCRIPT_DIR/$recipe/REQUIRED_VERL.txt"
     fi
     [[ -f "$file" ]] || die "REQUIRED_VERL.txt not found at: $file"

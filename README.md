@@ -13,6 +13,8 @@ mkdir -p verl/verl_ascend_recipe && cp -r verl-ascend-recipe/* verl/verl_ascend_
 cd verl
 ```
 
+Browse the [community task archive](community-tasks/README.md) for merged recipes, training reports, and their original issues and pull requests.
+
 ## Required `verl` version per recipe
 
 Every recipe directory ships a small **`REQUIRED_VERL.txt`** next to its `README.md` (same filename everywhere). That file is the canonical place for:
@@ -53,17 +55,17 @@ The script requires only `bash`, `git`, `awk`, and `pip`/`pip3` on `PATH`. It do
 | --- | --- |
 | [AdaptiveSpec usage and features](adaptive_spec/README.md) | [Required verl revision](adaptive_spec/REQUIRED_VERL.txt) |
 | [Qwen3.8 Flash Next](Qwen3.8-Flash-Next/readme.md) | [`Qwen3.8-Flash-Next/REQUIRED_VERL.txt`](Qwen3.8-Flash-Next/REQUIRED_VERL.txt) |
-| opd | [`opd/REQUIRED_VERL.txt`](opd/REQUIRED_VERL.txt) |
+| opd | [`community-tasks/21-opd/REQUIRED_VERL.txt`](community-tasks/21-opd/REQUIRED_VERL.txt) |
 | dapo | [`recipe/dapo/REQUIRED_VERL.txt`](dapo/REQUIRED_VERL.txt) |
 | [DAPO predictor + EWS](dapo_predictor/README.md) | [`recipe/dapo_predictor/REQUIRED_VERL.txt`](dapo_predictor/REQUIRED_VERL.txt) |
-| dppo | [`recipe/dppo/REQUIRED_VERL.txt`](dppo/REQUIRED_VERL.txt) |
-| [Qwen3-8B LoRA merge](verl_ascend_practice/reports/lora_rl_merge/README.md) | [grpo/lora_rl_merge/REQUIRED_VERL.txt](grpo/lora_rl_merge/REQUIRED_VERL.txt) |
+| dppo | [`community-tasks/15-dppo/REQUIRED_VERL.txt`](community-tasks/15-dppo/REQUIRED_VERL.txt) |
+| [Qwen3-8B LoRA merge](community-tasks/78-lora-merge/report/README.md) | [community-tasks/78-lora-merge/REQUIRED_VERL.txt](community-tasks/78-lora-merge/REQUIRED_VERL.txt) |
 | deepeyes | [`recipe/deepeyes/REQUIRED_VERL.txt`](deepeyes/REQUIRED_VERL.txt) |
 | flash_rl_ascend | [`recipe/flash_rl_ascend/REQUIRED_VERL.txt`](flash_rl_ascend/REQUIRED_VERL.txt) |
-| grpo/lora | [`grpo/lora/REQUIRED_VERL.txt`](grpo/lora/REQUIRED_VERL.txt) |
+| Qwen3-8B LoRA continuation | [`community-tasks/75-lora-from-adapter/REQUIRED_VERL.txt`](community-tasks/75-lora-from-adapter/REQUIRED_VERL.txt) |
 | r1_ascend | [`recipe/r1_ascend/REQUIRED_VERL.txt`](r1_ascend/REQUIRED_VERL.txt) |
-| grpo/router_replay | [`grpo/router_replay/REQUIRED_VERL.txt`](grpo/router_replay/REQUIRED_VERL.txt) |
-| mopd | [`mopd/REQUIRED_VERL.txt`](mopd/REQUIRED_VERL.txt) — [Qwen3 multi-teacher FSDP recipe](verl_ascend_practice/reports/mopd/README.md) |
+| Qwen3-30B-A3B router replay | [`community-tasks/25-router-replay/REQUIRED_VERL.txt`](community-tasks/25-router-replay/REQUIRED_VERL.txt) |
+| mopd | [`community-tasks/73-multi-teacher-opd/REQUIRED_VERL.txt`](community-tasks/73-multi-teacher-opd/REQUIRED_VERL.txt) — [Qwen3 multi-teacher FSDP recipe](community-tasks/73-multi-teacher-opd/report/README.md) |
 | retool | [`recipe/retool/REQUIRED_VERL.txt`](retool/REQUIRED_VERL.txt) |
 | [MiniMax H3 Image DiffusionNFT LoRA on Ascend 950](Ascend_950/minimax_h3_image/README.md) | [`Ascend_950/minimax_h3_image/REQUIRED_VERL.txt`](Ascend_950/minimax_h3_image/REQUIRED_VERL.txt) |
 
