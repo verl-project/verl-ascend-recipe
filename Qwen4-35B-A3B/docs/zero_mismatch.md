@@ -13,7 +13,7 @@ MODE=exact TOTAL_TRAINING_STEPS=2 bash "$RUN"
 | `old-*.pt` | rollout 返回的 `rollout_log_probs` | actor 的 `old_log_probs` | `verl/trainer/ppo/v1/trainer_base.py` |
 | `update-*.pt` | `old_log_prob` | update 前向的 `log_prob` | `verl/workers/utils/losses.py` 中的 `ppo_loss` |
 
-[verl 补丁](../patch/verl.patch)中的 `q4_accept34.capture` 仅保留 `response_mask` 有效位置。两侧必须是有限 FP32 值。比较时按 int32 查看每个 FP32 的位模式，正零与负零会计为一次差异。记录的 token 数为有效位置总数，`bad` 为位模式不同的位置数，`ratio = bad / tokens`。
+[verl 补丁](../patch/verl.patch)中的 `q4_logprob_evidence.capture` 仅保留 `response_mask` 有效位置。两侧必须是有限 FP32 值。比较时按 int32 查看每个 FP32 的位模式，正零与负零会计为一次差异。记录的 token 数为有效位置总数，`bad` 为位模式不同的位置数，`ratio = bad / tokens`。
 
 训练正常结束后自动运行[复核脚本](../check_evidence.py)。也可在相同环境下对单次运行的可信本地目录复核。
 

@@ -141,7 +141,7 @@ def verify():
     importlib.import_module("vllm_ascend.vllm_ascend_C")
     importlib.import_module("verl.trainer.main_ppo")
     importlib.import_module("transfer_queue")
-    importlib.import_module("q4_chunk36")
+    importlib.import_module("q4_chunk_gdn")
     importlib.import_module("fsdp_turbo.models.qwen.qwen4_moe.modeling_qwen4_moe")
     importlib.import_module("q4_phase_gdn")
     importlib.import_module("q4_textgr_backward")

@@ -2,22 +2,26 @@
 
 使用 verl 编排 GRPO，FSDPTurbo 负责 actor 和 reference，vLLM 与 vLLM-Ascend 负责 rollout。示例基于 `qwen4-rl-6645`，面向含 PLE 的 `qwen4_moe` 文本训练，默认单机 8 个可见 NPU 逻辑设备。
 
-**验证范围**　四仓源码可从公开基线应用补丁并核对 Git 树。示例沿用 A5 的并行配置。A3 提供对应镜像和部署入口，训练适配待验证。此目录尚未完成 A5 或 A3 的端到端验收，尤其需要实测镜像原生库和 TextGR 实现。
+[四仓技术说明](docs/patches.md) · [镜像与依赖](docs/images.md) · [训推一致性检查](docs/zero_mismatch.md) · [性能统计](docs/performance.md)
 
-## 1. 固定四仓版本
+**验证范围**　已核对四仓补丁、Git 树和 CPU 测试。并行配置源自 A5，A3 提供镜像与部署入口。两个平台均需在目标设备上验证原生扩展、TextGR 和端到端训练。
 
-完整提交号、下载地址和预期 Git 树见 [REQUIRED_VERL.txt](REQUIRED_VERL.txt)。根目录的 `install_verl.sh` 只能安装 verl 基线，完整部署请使用本目录的 [install.sh](install.sh)。
+## Required `verl` version
 
-| 仓库 | 补丁基线 | 累计补丁 | 6645 源码快照 |
+在 verl 基线 `a36088ec1cc5d5d7c5752876ce67df1a54da1adb` 上应用 [verl.patch](patch/verl.patch)，并配套使用下表的三份补丁。四仓基线和打补丁后的 Git 树均由 [REQUIRED_VERL.txt](REQUIRED_VERL.txt) 锁定。根目录的 `install_verl.sh` 只安装 verl 基线，完整部署请使用本目录的 [install.sh](install.sh)。
+
+| 仓库 | 补丁基线 | 累计补丁 | 6645 原始快照 |
 | --- | --- | --- | --- |
 | verl | `a36088ec1c` | [verl.patch](patch/verl.patch) | [a7245f1](https://github.com/xssty123/verl-ascend-recipe/commit/a7245f1b00dd3b1dcb54e6b72a8cae7947767fff) |
 | FSDPTurbo | `2c8a74732a` | [fsdp_turbo.patch](patch/fsdp_turbo.patch) | [a9c1f2f](https://github.com/xssty123/verl-ascend-recipe/commit/a9c1f2f2d3a197aac066d98b4f1a844c7e8a1aa3) |
 | vLLM | `65ada0c40e` | [vllm.patch](patch/vllm.patch) | [7fb9e6c](https://github.com/xssty123/verl-ascend-recipe/commit/7fb9e6cdcdcef4dcc9460c3dc272f8297563006d) |
 | vLLM-Ascend | `ba13f3affd` | [vllm_ascend.patch](patch/vllm_ascend.patch) | [4194a38](https://github.com/xssty123/verl-ascend-recipe/commit/4194a381feec5d1a3f07b24c55560a5c32fe5274) |
 
-补丁包含四仓合计 83 个 Python 文件的变化。原环境的机器专用启动脚本由本目录的[单机示例](examples/run_qwen4_35b_a3b_fsdp_turbo.sh)替代。四仓根目录都有运行时模块，请保持它们在同一份 `PYTHONPATH` 中。
+原始快照用于追溯改动来源。这里的补丁已统一模块命名和代码格式，安装时请从表中的基线开始。旧工作目录中的模块名和 Git 树会与当前版本不匹配，请新建工作目录。
 
-## 2. 选择镜像并启动容器
+[单机启动脚本](examples/run_qwen4_35b_a3b_fsdp_turbo.sh)通过 [env.sh](env.sh) 同时加载四仓源码。训练和推理会共用部分算子与布局代码，具体调用关系见[四仓技术说明](docs/patches.md)。
+
+## 1. 选择镜像并启动容器
 
 按设备选择一个镜像。两者均提供 `linux/arm64` 和 `linux/amd64`。见[拉取命令、镜像摘要和依赖表](docs/images.md)。
 
@@ -29,7 +33,7 @@ IMAGE=quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a5-openeuler
 docker pull "$IMAGE"
 ```
 
-两款镜像的构建记录均为 CANN `9.3.0.P253`、torch `2.10.0+cpu`、torch-npu `2.10.0.post7`、**triton-ascend `3.6.0.post2`**。以容器实际安装版本为准。安装脚本保留现有 NPU 软件栈，复用镜像编译的 vLLM 和 vLLM-Ascend 原生扩展。
+两款镜像的构建记录均为 CANN `9.3.0.P253`、torch `2.10.0+cpu`、torch-npu `2.10.0.post7`、triton-ascend `3.6.0.post2`。以容器实际安装版本为准。安装脚本保留现有 NPU 软件栈，复用镜像编译的 vLLM 和 vLLM-Ascend 原生扩展。
 
 以下示例在包含本目录的仓库根目录执行，假设宿主机已配置 Ascend Docker Runtime，已分配空闲设备 0–7。将 `INPUT_DIR` 改为存放模型和数据的路径。按机器配置调整共享内存大小。A3 需按逻辑设备编号分配，A5 950DT 还要映射 UB 设备。
 
@@ -47,9 +51,9 @@ docker run -it --rm --runtime=ascend --shm-size=128g \
     -v "$HOME/q4-work:/work" "$IMAGE" bash
 ```
 
-## 3. 安装与自检
+## 2. 安装与自检
 
-以下命令在容器内执行。先按镜像实际安装目录加载 CANN 和 ATB。选择新的工作目录，保持路径简短且不含空格。
+以下命令在容器内执行。先按镜像实际安装目录加载 CANN 和 ATB。工作目录路径应简短且不含空格。
 
 ```bash
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
@@ -81,7 +85,7 @@ source "$WORKSPACE_DIR/venv/bin/activate"
 INSTALL_TRAINING_DEPS=1 bash "$RECIPE_DIR/install.sh"
 ```
 
-如果已有按 verl 原始 requirements 安装的流程，也可以[先装依赖，再手动覆盖 triton-ascend](docs/images.md#可选方式按-verl-依赖安装后手动恢复-triton)。
+也可以按 [verl 原始依赖安装后手动恢复 triton-ascend](docs/images.md#可选方式按-verl-依赖安装后手动恢复-triton)。两种方式任选一种。
 
 脚本会检查所有补丁再应用，核对 Git 树，在工作目录内链接镜像产物，并检查实际导入路径、硬件类型和算子注册。成功后把运行环境写入 `$WORKSPACE_DIR/environment.json`。请在相同容器和解释器下启动训练。不要在安装前加载本目录的 `env.sh`。
 
@@ -89,7 +93,7 @@ INSTALL_TRAINING_DEPS=1 bash "$RECIPE_DIR/install.sh"
 - 只检查源码可用 `bash "$RECIPE_DIR/install.sh" --source-only`，无需 NPU。之后在目标环境用 `--runtime-only` 补做运行时安装与自检。脚本拒绝覆盖已有源码目录。
 - 如需在 CPU 上检查启动参数和证据统计，可在源码准备后，用装有 torch、pytest、hydra-core 的 Python 执行 `python3 -m pytest -q "$RECIPE_DIR/test_recipe.py"`。
 
-## 4. 准备权重与数据
+## 3. 准备权重与数据
 
 准备可信的完整 checkpoint，包括配置、tokenizer、processor、模型代码及 PLE 权重。启动脚本开启 `trust_remote_code`，检查 `model_type=qwen4_moe` 和非空的 `text_config.ple_layer_ids`。actor 与 rollout 共用初始权重。
 
@@ -99,7 +103,7 @@ INSTALL_TRAINING_DEPS=1 bash "$RECIPE_DIR/install.sh"
 {"prompt":[{"role":"user","content":"Compute 2+3 and put the answer in a box."}],"data_source":"math_dapo","reward_model":{"style":"rule","ground_truth":"5"},"extra_info":{"index":0}}
 ```
 
-## 5. 启动训练
+## 4. 启动训练
 
 默认 actor 和 reference 均为 FSDP=8、EP=8、PLE VP=8、CP=1。rollout 为 TP=4、PP=1。每步 16 条 prompt，每条采样 5 个回答，prompt 和 response 上限分别为 1024 和 2048 tokens。使用 GRPO 和 actor KL loss，系数为 0.01。
 

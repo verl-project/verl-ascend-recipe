@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reference implementation of the 6645 chunk interface using the registered CANN op.
 
-This follows the public q4_textgr_original.py split and q4_prompt_textgr.py
+This follows the public q4_textgr_generic.py split and q4_prompt_textgr.py
 output layout. It is a Python implementation, independent of the native wrapper.
 """
 

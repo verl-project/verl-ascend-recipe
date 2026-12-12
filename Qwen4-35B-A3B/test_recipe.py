@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU checks. Set WORKSPACE_DIR to a --source-only checkout before running pytest."""
 
+import ast
 import os
 import shlex
 import subprocess
@@ -12,7 +13,33 @@ import pytest
 torch = pytest.importorskip("torch")
 ROOT = Path(__file__).resolve().parent
 WORK = Path(os.environ.get("WORKSPACE_DIR", "/nonexistent"))
-needs_sources = pytest.mark.skipif(not (WORK / "verl/q4_accept34.py").exists(), reason="run install.sh --source-only")
+needs_sources = pytest.mark.skipif(not (WORK / "verl/.git").exists(), reason="run install.sh --source-only")
+
+
+@needs_sources
+def test_patch_imports():
+    """Check cross-repo Python imports without importing NPU libraries."""
+    modules = {"q4_textgr_chunks": ROOT / "ops/q4_textgr_chunks.py"}
+    required = set()
+    for repo in ("verl", "FSDPTurbo", "vllm", "vllm-ascend"):
+        folder = WORK / repo
+        for path in folder.glob("q4_*.py"):
+            # The actor and rollout may carry the same helper on PYTHONPATH.
+            other = modules.setdefault(path.stem, path)
+            assert other.read_bytes() == path.read_bytes(), (other, path)
+        changed = subprocess.check_output(
+            ["git", "diff", "--cached", "--name-only", "--", "*.py"], cwd=folder, text=True
+        )
+        assert changed.strip(), f"Missing staged patch in {folder}"
+        for name in changed.splitlines():
+            path = folder / name
+            for node in ast.walk(ast.parse(path.read_bytes(), filename=str(path))):
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    required.add(node.module)
+                elif isinstance(node, ast.Import):
+                    required.update(alias.name for alias in node.names)
+    missing = {name for name in required if name.startswith("q4_") and name not in modules}
+    assert not missing
 
 
 @pytest.mark.parametrize("save", [False, True])
@@ -45,7 +72,7 @@ def test_capture_and_recount(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(ROOT))
     monkeypatch.setenv("Q4_EXACT_EVIDENCE", str(tmp_path))
     from check_evidence import summarize
-    from q4_accept34 import capture
+    from q4_logprob_evidence import capture
 
     a = torch.tensor([[0.0, -1.0, 2.0]])
     b = torch.tensor([[-0.0, -1.0, 3.0]])
