@@ -1,0 +1,906 @@
+diff --git a/q4_image_resize.py b/q4_image_resize.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..154f224605d8dfb5fe449e3647a588a90bc41d75
+--- /dev/null
++++ b/q4_image_resize.py
+@@ -0,0 +1,26 @@
++def consistent_images(images, grid, patch):
++    # Match the serving processor's uint8 tensor resize before normalization.
++    if not images or grid is None:
++        return images
++    from PIL import Image
++
++    if len(images) != len(grid) or not all(isinstance(im, Image.Image) and im.mode == "RGB" for im in images):
++        return images
++    out = []
++    changed = False
++    for image, (t, h, w) in zip(images, grid.tolist(), strict=True):
++        size = (int(w) * patch, int(h) * patch)
++        if image.size != size:
++            import torchvision.transforms.functional as TF
++
++            image = TF.to_pil_image(
++                TF.resize(
++                    TF.pil_to_tensor(image),
++                    [size[1], size[0]],
++                    interpolation=TF.InterpolationMode.BICUBIC,
++                    antialias=True,
++                )
++            )
++            changed = True
++        out.append(image)
++    return out if changed else images
+diff --git a/q4_lm_head.py b/q4_lm_head.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d02d97671fe4089919eee4f53417f15e04ac150b
+--- /dev/null
++++ b/q4_lm_head.py
+@@ -0,0 +1,63 @@
++import torch
++from q4_vocab_mask import restrict
++
++# isort: split
++import torch.nn.functional as F
++
++
++class Score(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, x, w, labels, calculate_entropy=True):
++        from vllm_ascend.worker.v2.sample.logprob import compute_token_logprobs
++
++        assert w.dtype == x.dtype == torch.bfloat16
++        h = x.reshape(-1, x.size(-1))
++        ids = labels.reshape(-1, 1).long()
++        assert len(h) == len(ids)
++        ctx.save_for_backward(x, w, ids)
++        ctx.set_materialize_grads(False)
++        vals = []
++        entropy = []
++        with torch.autocast("npu", enabled=False):
++            for a, b in zip(h.split(256), ids.split(256), strict=True):
++                logits = restrict(F.linear(a, w))
++                valid = (b >= 0) & (b < w.size(0))
++                lp = compute_token_logprobs(logits, b.masked_fill(~valid, 0)).masked_fill(~valid, 0)
++                vals.append(lp.flatten())
++                if calculate_entropy:
++                    lf = logits.float()
++                    p = lf.softmax(-1)
++                    entropy.append(torch.logsumexp(lf, -1) - (p * lf.masked_fill(lf.isneginf(), 0)).sum(-1))
++        ent = torch.cat(entropy).view_as(labels) if calculate_entropy else None
++        return torch.cat(vals).view_as(labels), ent
++
++    @staticmethod
++    def backward(ctx, dlog, dent):
++        x, w, ids = ctx.saved_tensors
++        h = x.reshape(-1, x.size(-1))
++        dx = torch.empty_like(h)
++        dw = torch.zeros_like(w, dtype=torch.float32)
++        with torch.autocast("npu", enabled=False):
++            for i in range(0, len(h), 128):
++                sl = slice(i, i + 128)
++                z = restrict(F.linear(h[sl], w)).float()
++                p = z.softmax(-1)
++                z = z.masked_fill(z.isneginf(), 0)
++                b = ids[sl]
++                dz = torch.zeros_like(p)
++                if dlog is not None:
++                    valid = (b >= 0) & (b < w.size(0))
++                    s = dlog.reshape(-1, 1)[sl].float().masked_fill(~valid, 0)
++                    dz.scatter_(1, b.masked_fill(~valid, 0), s)
++                    dz.sub_(s * p)
++                if dent is not None:
++                    dz.add_(dent.reshape(-1, 1)[sl].float() * p * ((p * z).sum(-1, keepdim=True) - z))
++                from q4_vocab_mask import EXCLUDED
++
++                for token_id in EXCLUDED:
++                    dz[:, token_id] = 0
++                grad_logits = dz.bfloat16()
++                dx[sl] = grad_logits @ w
++                dw.add_(torch.mm(grad_logits.t(), h[sl], out_dtype=torch.float32))
++        gradients = (dx.view_as(x), dw.to(w.dtype), None, None)
++        return gradients[: len(ctx.needs_input_grad)]
+diff --git a/q4_logprob_evidence.py b/q4_logprob_evidence.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb7616394b063cd2505a0f8ad8299fef32566cc6
+--- /dev/null
++++ b/q4_logprob_evidence.py
+@@ -0,0 +1,45 @@
++"""Read-only per-token evidence. Only active in the numerical run."""
++
++import os
++import uuid
++from pathlib import Path
++
++import torch
++
++
++def capture(old, current, mask, phase, ids=None, step=None):
++    target = os.getenv("Q4_EXACT_EVIDENCE")
++    if not target:
++        return
++    assert old.shape == current.shape == mask.shape and old.ndim == 2
++    if ids is not None:
++        assert ids.shape == old.shape
++    root = Path(target)
++    assert root.is_dir()
++    mask = mask.bool()
++    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
++    assert old.dtype == current.dtype == torch.float32, (old.dtype, current.dtype)
++    rows = []
++    bad = total = 0
++    peak = 0.0
++    for j in range(len(mask)):
++        keep = mask[j]
++        a = old[j].detach()[keep].contiguous().cpu()
++        b = current[j].detach()[keep].contiguous().cpu()
++        assert torch.isfinite(a).all() and torch.isfinite(b).all()
++        nz = (a.view(torch.int32) != b.view(torch.int32)).nonzero().flatten()
++        bad += len(nz)
++        total += len(a)
++        if len(a):
++            peak = max(peak, float((a - b).abs().max()))
++        token_ids = None if ids is None else ids[j].detach()[keep].cpu()
++        if token_ids is not None:
++            assert not torch.isin(token_ids, torch.tensor([248056, 248057], dtype=token_ids.dtype)).any()
++        rows.append(
++            dict(index=j, positions=keep.nonzero().flatten().cpu(), ids=token_ids, base=a, independent=b, first=nz[:10])
++        )
++    key = f"{phase}-{rank}-{uuid.uuid4().hex}.pt"
++    torch.save(dict(phase=phase, step=step, rank=rank, rows=rows, total=total, bad=bad, peak=peak), root / key)
++    print("Q4_EXACT", phase, step, rank, total, bad, peak, key, flush=True)
++    if bad and (root / "FAIL_ON_NONZERO").is_file():
++        raise RuntimeError(f"Saved {bad} bitwise differences during {phase} at {root / key}")
+diff --git a/q4_policy_snapshot.py b/q4_policy_snapshot.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..18513fc87bb356a55b0d5c08a88ea94820fa4345
+--- /dev/null
++++ b/q4_policy_snapshot.py
+@@ -0,0 +1,79 @@
++"""Record two layer-0 policy tensors without running an extra collective."""
++
++import hashlib
++import json
++import os
++from collections import Counter
++from pathlib import Path
++
++import torch
++
++_calls = Counter()
++
++
++def record_prompts(prompts, step):
++    root = os.getenv("Q4_EXACT_EVIDENCE")
++    if not root:
++        return
++    rows = [row.reshape(-1).detach().to(device="cpu", dtype=torch.int32).contiguous() for row in prompts.unbind()]
++    digests = [hashlib.sha256(row.numpy().tobytes()).hexdigest() for row in rows]
++    path = Path(root) / f"prompts-{step:04d}"
++    torch.save(rows, path.with_suffix(".pt"))
++    path.with_suffix(".json").write_text(json.dumps(digests))
++
++
++@torch.no_grad()
++def record(model, phase):
++    root = os.getenv("Q4_EXACT_EVIDENCE")
++    if not root:
++        return
++    sequence = _calls[phase]
++    _calls[phase] += 1
++    steps = int(os.environ.get("Q4_POLICY_STEPS", "2"))
++    if sequence >= {"actor_before": 1, "actor_after": steps, "rollout": steps + 1}[phase]:
++        return
++    block = next((m for name, m in model.named_modules() if name.endswith("layers.0.attn_hyper_connection")), None)
++    if block is None:
++        print("Q4_POLICY_MISSING_LAYER", phase, sequence, flush=True)
++        return
++    dest = Path(root) / "policy"
++    dest.mkdir(exist_ok=True)
++    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
++    weights, layout = {}, {}
++    for name in ("hc_norm", "input_mix_weight_up"):
++        param = getattr(block, name).weight.detach()
++        placements = getattr(param, "placements", ())
++        mesh = getattr(param, "device_mesh", None)
++        local = param.to_local() if hasattr(param, "to_local") else param
++        weights[name] = local.to(dtype=torch.bfloat16).contiguous().cpu()
++        layout[name] = dict(
++            global_shape=list(param.shape),
++            local_shape=list(local.shape),
++            placements=[str(s) for s in placements],
++            mesh_ranks=mesh.mesh.flatten().tolist() if mesh is not None else None,
++        )
++    gamma = getattr(block, "_textgr_gamma", None)
++    gamma_ok = None
++    if phase == "rollout" and gamma is not None:
++        gamma_ok = torch.equal(gamma, block.hc_norm.weight.detach().float())
++    path = dest / f"{phase}-{sequence}-{rank}-{os.getpid()}.pt"
++    digests = {}
++    if phase == "rollout" and steps > 2:
++        digests = {
++            name: hashlib.sha256(t.view(torch.uint8).numpy().tobytes()).hexdigest() for name, t in weights.items()
++        }
++        weights = {}
++    torch.save(
++        dict(
++            phase=phase,
++            sequence=sequence,
++            rank=rank,
++            pid=os.getpid(),
++            weights=weights,
++            digests=digests,
++            layout=layout,
++            gamma_matches_current_weight=gamma_ok,
++        ),
++        path,
++    )
++    print("Q4_POLICY", phase, sequence, rank, path.name, gamma_ok, flush=True)
+diff --git a/verl/experimental/agent_loop/agent_loop.py b/verl/experimental/agent_loop/agent_loop.py
+index 228be5d4ed7b98a612fa3c595b6a1ee01c887107..a7721d345164a767e2dbae92e35bf0b0c1a73345 100644
+--- a/verl/experimental/agent_loop/agent_loop.py
++++ b/verl/experimental/agent_loop/agent_loop.py
+@@ -1014,11 +1014,15 @@ class AgentLoopWorker:
+                 continue
+             collapsed_ids.append(token_id)
+             prev_id = token_id
+-        current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
++        if type(self.processor).__name__ == "Qwen4VLProcessor":
++            # Qwen4 expands one visual placeholder per image/video directly from token IDs.
++            sequence_input = {"input_ids": collapsed_ids}
++        else:
++            sequence_input = {"text": [self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)]}
+
+         multi_modal_inputs = build_multimodal_processor_inputs(
+             self.processor,
+-            text=[current_text],
++            **sequence_input,
+             images=images,
+             videos=videos,
+             audio=audios,
+@@ -1026,6 +1030,7 @@ class AgentLoopWorker:
+             if output.mm_processor_kwargs is not None
+             else self._get_mm_processor_kwargs(audios),
+         )
++        # Use the same CPU Qwen2VLImageProcessor as rollout for image resizing.
+         multi_modal_inputs.pop("input_ids", None)
+         multi_modal_inputs.pop("attention_mask", None)
+
+diff --git a/verl/trainer/ppo/v1/agent_loop_tq.py b/verl/trainer/ppo/v1/agent_loop_tq.py
+index 47200c117aac8e7a0674084125a1a805f85ed618..58db9056eb526bb8496b12464cbfbd83bccb96fe 100644
+--- a/verl/trainer/ppo/v1/agent_loop_tq.py
++++ b/verl/trainer/ppo/v1/agent_loop_tq.py
+@@ -110,6 +110,13 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
+             self.background_tasks.add(task)
+             task.add_done_callback(self.background_tasks.discard)
+
++    async def wait_for_dispatched_prompts(self) -> None:
++        # Dispatch was acknowledged before this RPC. Already-finished tasks have
++        # published their terminal records. A remaining task can serve as a hint.
++        active = tuple(self.background_tasks)
++        if active:
++            await asyncio.gather(*active, return_exceptions=True)
++
+     async def _run_session(
+         self,
+         *,
+@@ -294,6 +301,12 @@ class AgentLoopManagerTQ(AgentLoopManager):
+         await instance._init_agent_loop_workers()
+         return instance
+
++    def pending_completion(self):
++        refs = [worker.wait_for_dispatched_prompts.remote() for worker in self.agent_loop_workers]
++        # A worker error still wakes the metadata poll. Its usual failure/eviction
++        # handling remains the authority, just as it is on a timeout.
++        return asyncio.gather(*(asyncio.wrap_future(ref.future()) for ref in refs), return_exceptions=True)
++
+     def generate_sequences(self, prompts: TensorDict) -> None:
+         """
+         Dispatch input batch to agent loop workers without blocking. Workers should put agent loop outputs
+diff --git a/verl/trainer/ppo/v1/streaming_dataloader.py b/verl/trainer/ppo/v1/streaming_dataloader.py
+index c1c3e02bdde4527c2d2dc0a1751f82ebe1430417..ba50c2a21eb34a9ddfe0d4484ce0a299b317f0c8 100644
+--- a/verl/trainer/ppo/v1/streaming_dataloader.py
++++ b/verl/trainer/ppo/v1/streaming_dataloader.py
+@@ -355,6 +355,14 @@ class StreamingDataloader:
+         acc_metrics: dict = {}
+         refill_credit = 0
+         draining = False
++        completion = None
++        if (
++            self.trainer_mode == "sync"
++            and partition_id == "train"
++            and not dapo_enabled
++            and isinstance(self.agent_loop_manager, AgentLoopManagerTQ)
++        ):
++            completion = self.agent_loop_manager.pending_completion()
+
+         while True:
+             sampleable_keys, metrics, dapo_count, failed_count = self._poll_and_evict(global_steps, partition_id)
+@@ -386,7 +394,19 @@ class StreamingDataloader:
+                 break
+
+             self._maybe_log_progress(partition_id)
+-            await asyncio.sleep(self.poll_interval)
++            if completion is None:
++                await asyncio.sleep(self.poll_interval)
++            else:
++                start = time.monotonic()
++                done, _ = await asyncio.wait((completion,), timeout=self.poll_interval)
++                if done:
++                    waited = time.monotonic() - start
++                    print(
++                        f"Q4_TQ_COMPLETION step={global_steps} wait_s={waited:.6f} "
++                        f"poll_interval_s={self.poll_interval:.6f}",
++                        flush=True,
++                    )
++                    completion = None
+
+         selected_uids, partition_snapshot, _ = self._select_prompt_uids(partition_id, sampleable_keys, batch_size)
+         if dapo_enabled:
+diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
+index 7fb5e3ba184638d828e67c5630cd6fa8c80e6dee..4bf65add06b5076ff9419326117373f9afb27bca 100644
+--- a/verl/trainer/ppo/v1/trainer_base.py
++++ b/verl/trainer/ppo/v1/trainer_base.py
+@@ -612,7 +612,10 @@ class PPOTrainer(ABC):
+     def _step_once(self, metrics: dict, timing_raw: dict, sample_batch_size: int) -> KVBatchMeta:
+         """Run a single local update: sample one mini-batch and perform the full PPO pipeline once."""
+         # 1. sample batch from replay buffer
++        from time import perf_counter
++
+         with marked_timer("gen", timing_raw, color="red"):
++            sample_start = perf_counter()
+             self.on_sample_begin()
+             batch, off_policy_metrics, _ = self._sample_replay(
+                 global_steps=self.global_steps,
+@@ -621,7 +624,16 @@ class PPOTrainer(ABC):
+             )
+             metrics.update(off_policy_metrics)
+             batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
++            samples_ready = perf_counter()
+             self.on_sample_end()
++            replicas_released = perf_counter()
++
++        print(
++            f"Q4_ROLLOUT_TIME step={self.global_steps} seconds={timing_raw['gen']:.9f} "
++            f"wait_for_samples_s={samples_ready - sample_start:.9f} "
++            f"release_replicas_s={replicas_released - samples_ready:.9f}",
++            flush=True,
++        )
+
+         # 2. [OPTIONAL] compute reward score with colocated reward model
+         if self.reward_loop_manager.reward_loop_worker_handles is None:
+@@ -1621,9 +1633,14 @@ class PPOTrainer(ABC):
+
+         fields = ["entropy", "log_probs", "response_mask"]
+         if self.config.actor_rollout_ref.rollout.calculate_log_probs:
+-            fields.extend(["responses", "rollout_log_probs"])
++            fields.extend(["responses", "rollout_log_probs", "prompts"])
+         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
+
++        if "prompts" in data:
++            from q4_policy_snapshot import record_prompts
++
++            record_prompts(data.pop("prompts"), int(self.global_steps))
++
+         # 2. write old_log_probs and entropy back to TransferQueue
+         data["old_log_probs"] = response_from_nested(data.pop("log_probs"), data["response_mask"])
+         data["entropy"] = response_from_nested(data.pop("entropy"), data["response_mask"])
+@@ -1649,6 +1666,16 @@ class PPOTrainer(ABC):
+
+         # 4. calculate rollout vs actor logprobs diff
+         if self.config.actor_rollout_ref.rollout.calculate_log_probs:
++            from q4_logprob_evidence import capture
++
++            capture(
++                data.batch["rollout_log_probs"],
++                data.batch["old_log_probs"],
++                data.batch["response_mask"],
++                "old",
++                data.batch["responses"],
++                int(self.global_steps),
++            )
+             metrics.update(calculate_debug_metrics(data))
+
+         return batch
+diff --git a/verl/utils/tensor/padding.py b/verl/utils/tensor/padding.py
+index cd43b3cec74b4bac2e32864fc82fd1ca4788adc9..5085ad2a63e0faf6554208f404a50f66ff85ea2b 100644
+--- a/verl/utils/tensor/padding.py
++++ b/verl/utils/tensor/padding.py
+@@ -225,6 +225,7 @@ def left_right_2_no_padding(data: TensorDict) -> TensorDict:
+     position_ids = data["position_ids"]  # (bs, seq_len) or # (bs, 4, seq_len)
+
+     max_seq_len, max_response_len = input_ids.shape[1], response_mask.shape[1]
++    data["q4_prompt_tokens"] = attention_mask[:, : max_seq_len - max_response_len].sum(dim=1)
+     tu.assign_non_tensor_data(data, "max_seq_len", max_seq_len)
+     tu.assign_non_tensor_data(data, "max_response_len", max_response_len)
+
+diff --git a/verl/utils/tokenizer/tokenizer.py b/verl/utils/tokenizer/tokenizer.py
+index 65f528bb8a4cefa5f283f50e652dc3635cf31580..015788af8c08d19dd6dc7a146305d8de683c911d 100644
+--- a/verl/utils/tokenizer/tokenizer.py
++++ b/verl/utils/tokenizer/tokenizer.py
+@@ -102,7 +102,8 @@ def _split_videos_and_metadata(videos):
+ def build_multimodal_processor_inputs(
+     processor,
+     *,
+-    text,
++    text=None,
++    input_ids=None,
+     images=None,
+     videos=None,
+     audio=None,
+@@ -127,7 +128,8 @@ def build_multimodal_processor_inputs(
+         processor_kwargs.setdefault("video_metadata", video_metadata)
+         processor_kwargs.setdefault("do_sample_frames", False)
+
+-    processor_inputs = {"text": text, "images": images, "videos": videos, **processor_kwargs}
++    sequence_input = {"text": text} if input_ids is None else {"input_ids": input_ids}
++    processor_inputs = {**sequence_input, "images": images, "videos": videos, **processor_kwargs}
+     if audio is not None:
+         processor_inputs["audio"] = audio
+
+@@ -214,6 +216,10 @@ def hf_processor(name_or_path, **kwargs):
+                 from transformers.models.qwen2_5_vl import Qwen2_5_VLModel
+
+                 model_class = Qwen2_5_VLModel
++            case "Qwen4VLProcessor" if processor.config.model_type == "qwen4_moe":
++                from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeModel
++
++                model_class = Qwen4MoeModel
+             case "Qwen3VLProcessor":
+                 from transformers.models.qwen3_vl import Qwen3VLModel
+
+diff --git a/verl/workers/engine/fsdp/fsdp_turbo_impl.py b/verl/workers/engine/fsdp/fsdp_turbo_impl.py
+index 90209416f0a9c12c4a5a32aba816110549388ae0..f5f712950bb790bb71ebb7ced507e18b403d8e3d 100644
+--- a/verl/workers/engine/fsdp/fsdp_turbo_impl.py
++++ b/verl/workers/engine/fsdp/fsdp_turbo_impl.py
+@@ -25,6 +25,22 @@ from .transformer_impl import FSDPEngineWithLMHead
+ @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
+ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+     def _init_device_mesh(self):
++        import torch
++        import torch_npu as q4n
++
++        q4n.npu.set_deterministic_level(3)
++        assert q4n._C._npu_get_deterministic_level() == 3 and torch.are_deterministic_algorithms_enabled()
++        torch.set_num_threads(16)
++        print(
++            "Q4_LEVEL",
++            __file__,
++            __import__("os").getpid(),
++            torch.npu.current_device(),
++            q4n._C._npu_get_deterministic_level(),
++            "cpu_threads=",
++            torch.get_num_threads(),
++            flush=True,
++        )
+         super()._init_device_mesh()
+         self._init_turbo_config()
+
+@@ -43,6 +59,19 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+         if self._is_cp_enabled():
+             self._process_cp_config()
+
++    def _init_language_model(self, model_cls, torch_dtype):
++        config = self.model_config.hf_config
++        if config.model_type == "qwen4_moe" and not self.engine_config.forward_only and not self._is_lora:
++            source = self.rank == 0
++            mode = "checkpoint" if source else "meta"
++            print(f"[Q4_ACTOR_INIT] rank={self.rank} source={mode}", flush=True)
++            if not source:
++                # FSDP2 broadcasts rank 0's state after sharding. Avoid materializing
++                # the full PLE table in the Transformers loader on each CPU worker.
++                with torch.device("meta"):
++                    return model_cls._from_config(config, dtype=torch_dtype).eval()
++        return super()._init_language_model(model_cls, torch_dtype)
++
+     def _build_module(self):
+         from fsdp_turbo.models.utils import get_model_by_name
+         from fsdp_turbo.utils.model import set_fused_overrides
+@@ -140,6 +169,9 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+         Returns:
+             grad_norm (float): Norm of gradients before clipping.
+         """
++        from q4_policy_snapshot import record
++
++        record(self.module, "actor_before")
+         assert self.optimizer_config.clip_grad is not None
+
+         # getattr fallback: some subclasses (e.g. VeOmniEngine) bypass FSDPEngine.__init__.
+@@ -167,4 +199,5 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+             else:
+                 self.optimizer.step()
+
++        record(self.module, "actor_after")
+         return grad_norm.item()
+diff --git a/verl/workers/engine/fsdp/models/fused_kernel.py b/verl/workers/engine/fsdp/models/fused_kernel.py
+index 34654c059d63be88c0767ba985bb98ece39028db..51f890298b9703c852d28e6c0da9c06932173f51 100644
+--- a/verl/workers/engine/fsdp/models/fused_kernel.py
++++ b/verl/workers/engine/fsdp/models/fused_kernel.py
+@@ -52,6 +52,7 @@ def fused_causal_lm_forward(
+     temperature: float = 1.0,
+     shift_labels: Optional[torch.LongTensor] = None,
+     topk_labels: Optional[torch.LongTensor] = None,
++    calculate_entropy: bool = True,
+     **kwargs,
+ ) -> tuple | CausalLMOutputForPPO:
+     return_dict = (
+@@ -119,6 +120,7 @@ def fused_causal_lm_forward(
+         getattr(self, "_verl_fused_kernels_backend", "triton"),
+         topk_labels=topk_labels,
+         head_spec=getattr(self, "_verl_lm_head_spec", None),
++        calculate_entropy=calculate_entropy,
+     )
+
+     return CausalLMOutputForPPO(
+diff --git a/verl/workers/engine/fsdp/qwen4_ple.py b/verl/workers/engine/fsdp/qwen4_ple.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..75e6602c72edfe437f4a53df8ffd529d2e10a8c9
+--- /dev/null
++++ b/verl/workers/engine/fsdp/qwen4_ple.py
+@@ -0,0 +1,99 @@
++# Copyright 2024 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Stream the live Qwen4 PLE embedding under its checkpoint shard names."""
++
++import json
++from collections import defaultdict
++from functools import lru_cache
++from pathlib import Path
++
++import torch
++import torch.distributed as dist
++from safetensors import safe_open
++from torch.distributed.tensor import DTensor, Shard
++
++
++@lru_cache(maxsize=16)
++def checkpoint_parts(model_dir, name, rows, width):
++    """Read only the index and tensor headers. vLLM addresses shards by numeric ID."""
++    root = Path(model_dir)
++    weights = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
++    prefix = name.removesuffix(".weight") + ".shard_"
++    files = defaultdict(list)
++    for key, filename in weights.items():
++        if key.startswith(prefix) and key.endswith(".weight"):
++            index = key[len(prefix) : -len(".weight")]
++            if index.isdecimal():
++                files[filename].append((int(index), key))
++
++    parts = []
++    for filename, keys in files.items():
++        with safe_open(root / filename, framework="pt", device="cpu") as checkpoint:
++            for index, key in keys:
++                header = checkpoint.get_slice(key)
++                parts.append((index, key, tuple(header.get_shape()), header.get_dtype()))
++    parts.sort()
++    if not parts:
++        raise ValueError(f"Missing Qwen4 PLE checkpoint shards for {name} in {root}")
++    rows_per_part = (rows + len(parts) - 1) // len(parts)
++    layout = []
++    for expected, (index, key, shape, dtype) in enumerate(parts):
++        start = expected * rows_per_part
++        size = min(rows_per_part, rows - start)
++        if index != expected or shape != (size, width) or size <= 0 or dtype != "BF16":
++            raise ValueError(f"Invalid Qwen4 PLE checkpoint shard {key}: shape={shape}, dtype={dtype}")
++        layout.append((key, start, size))
++    return tuple(layout)
++
++
++def iter_ple_shards(name, param, model_dir, device, trace=False):
++    """Broadcast only the actor rows needed for one vLLM checkpoint shard at a time."""
++    rows, width = param.shape
++    parts = checkpoint_parts(model_dir, name, rows, width)
++    group = None
++    rank = 0
++    world = 1
++    local = param
++    if isinstance(param, DTensor):
++        axes = [i for i, p in enumerate(param.placements) if not p.is_replicate()]
++        if axes:
++            placement = param.placements[axes[0]]
++            if len(axes) != 1 or type(placement) is not Shard or placement.dim != 0:
++                raise ValueError(f"Unsupported Qwen4 PLE placements for {name}: {param.placements}")
++            group = param.device_mesh.get_group(axes[0])
++            rank, world = dist.get_rank(group), dist.get_world_size(group)
++        local = param.to_local()
++    local = local.detach()
++    rank_rows = (rows + world - 1) // world
++    expected_rows = max(0, min(rank_rows, rows - rank * rank_rows))
++    if tuple(local.shape) != (expected_rows, width):
++        raise ValueError(f"Unexpected Qwen4 PLE local shape on rank {rank}: {local.shape}")
++
++    for key, start, size in parts:
++        stop = start + size
++        chunk = torch.empty((size, width), dtype=torch.bfloat16, device=device)
++        for owner in range(start // rank_rows, (stop - 1) // rank_rows + 1):
++            base = owner * rank_rows
++            left, right = max(start, base), min(stop, base + rank_rows)
++            target = chunk.narrow(0, left - start, right - left)
++            if rank == owner:
++                target.copy_(local.narrow(0, left - base, right - left))
++            if world > 1:
++                dist.broadcast(target, src=dist.get_global_rank(group, owner), group=group)
++        if trace and rank == 0:
++            print(
++                f"[Q4_SYNC_PLE] {key} rows=[{start},{stop}) shape={tuple(chunk.shape)} dtype={chunk.dtype}", flush=True
++            )
++        yield key, chunk
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index b3b7d0f4732a96cb4c5c134d11c9a7633fcf95a1..beb7adfeec5b286d0b2258196b5b262e8206bbd8 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -270,6 +270,14 @@ class FSDPEngine(BaseEngine):
+
+         self.use_ulysses_sp = self.ulysses_sequence_parallel_size > 1
+
++    def _init_language_model(self, model_cls, torch_dtype):
++        return model_cls.from_pretrained(
++            pretrained_model_name_or_path=self.model_config.local_path,
++            torch_dtype=torch_dtype,
++            config=self.model_config.hf_config,
++            trust_remote_code=self.model_config.trust_remote_code,
++        )
++
+     def _build_module(self):
+         from verl.utils.tensor.model import get_hf_auto_model_class
+         from verl.utils.tensor.torch_dtypes import PrecisionType
+@@ -292,12 +300,7 @@ class FSDPEngine(BaseEngine):
+             if self.model_config.model_type == "language_model":
+                 auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
+
+-                module = auto_class.from_pretrained(
+-                    pretrained_model_name_or_path=self.model_config.local_path,
+-                    torch_dtype=torch_dtype,
+-                    config=self.model_config.hf_config,
+-                    trust_remote_code=self.model_config.trust_remote_code,
+-                )
++                module = self._init_language_model(auto_class, torch_dtype)
+
+                 # Strip sub-modules listed in _verl_strip_modules (e.g.
+                 # talker / code2wav for Qwen3-Omni Thinker-only training).
+@@ -1036,13 +1039,49 @@ class FSDPEngine(BaseEngine):
+             per_tensor_param = params.items()
+         else:
+             device = get_device_id()  # used when fsdp2 set cpu_offload_policy
+-            per_tensor_param = (
+-                (
+-                    name,
+-                    param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param,
+-                )
+-                for name, param in params.items()
+-            )
++            trace_sync = os.getenv("VERL_TRACE_WEIGHT_SYNC") == "1"
++            trainable = {}
++            if trace_sync:
++                trainable = {key: p.requires_grad for key, p in self.module.named_parameters()}
++                trainable = convert_weight_keys(trainable, getattr(self.module, "_fsdp_wrapped_module", self.module))
++
++            def gather_weight(name, param):
++                if not isinstance(param, DTensor):
++                    return param
++                if trace_sync:
++                    nbytes = param.numel() * param.element_size()
++                    detail = (
++                        f"rank={torch.distributed.get_rank()} name={name} dtype={param.dtype} "
++                        f"global={tuple(param.shape)} local={tuple(param.to_local().shape)} "
++                        f"placements={param.placements} GiB={nbytes / 2**30:.4f} "
++                        f"requires_grad={trainable.get(name, 'unmapped')}"
++                    )
++                    if nbytes >= 2**30 or "ngram" in name:
++                        print(f"Q4_SYNC_BEGIN {detail}", flush=True)
++                try:
++                    return param.to(device, non_blocking=True).full_tensor()
++                except RuntimeError:
++                    if trace_sync:
++                        print(f"Q4_SYNC_FAILED {detail}", flush=True)
++                    raise
++
++            def iter_weights():
++                for name, param in params.items():
++                    if self.model_config.hf_config.model_type == "qwen4_moe" and name.endswith(
++                        ".ple.ple_embedding.ngram_embedding.weight"
++                    ):
++                        from .qwen4_ple import iter_ple_shards
++
++                        yield from iter_ple_shards(name, param, self.model_config.local_path, device, trace_sync)
++                    elif self.model_config.hf_config.model_type == "qwen4_moe" and name.endswith(".linear_attn.A_log"):
++                        # Actor uses the BF16 forward view. The recurrent kernel still expects an FP32 buffer.
++                        master = gather_weight(name, param)
++                        forward_weight = master.to(torch.bfloat16)
++                        yield name, forward_weight
++                    else:
++                        yield name, gather_weight(name, param)
++
++            per_tensor_param = iter_weights()
+             per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
+
+         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
+@@ -1325,6 +1364,9 @@ class FSDPEngineWithLMHead(FSDPEngine):
+
+         extra_args = {}
+         if use_fused_kernels:
++            extra_args["calculate_entropy"] = tu.get_non_tensor_data(
++                data=micro_batch, key="calculate_entropy", default=False
++            )
+             extra_args["temperature"] = temperature_item
+             extra_args["return_dict"] = True
+             if use_remove_padding:
+@@ -1612,6 +1654,15 @@ class FSDPEngineWithLMHead(FSDPEngine):
+         # actually, we should avoid assigning like this...
+         micro_batch = micro_batch.to(get_device_id())
+         model_inputs, output_args = self.prepare_model_inputs(micro_batch=micro_batch)
++        if self.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp"):
++            from q4_phase_gdn import actor_prompt_tokens, prefix_length
++
++            prompt_tokens = actor_prompt_tokens(micro_batch)
++            model_inputs["q4_phase_prefix"] = prefix_length(prompt_tokens)
++            model_inputs["q4_hc_prompt_tokens"] = prompt_tokens
++            if not getattr(self, "_q4_phase_reported", False):
++                print("Q4_ACTOR_PROMPT_CHUNK rows=", model_inputs["q4_phase_prefix"], flush=True)
++                self._q4_phase_reported = True
+
+         # Honor mixed_precision.param_dtype resolved during FSDP setup. When dtype is fp32,
+         # autocast is a no-op at best and a footgun at worst, so skip it entirely.
+diff --git a/verl/workers/engine/fused_lm_head.py b/verl/workers/engine/fused_lm_head.py
+index ea4253988dca01795b801284e6f7e9686e64782f..237966881afeb8cd27995c7a0c7c76e0a134b840 100644
+--- a/verl/workers/engine/fused_lm_head.py
++++ b/verl/workers/engine/fused_lm_head.py
+@@ -352,7 +352,8 @@ def fused_linear_cross_entropy_forward(
+     head_spec: Optional[LMHeadPostprocessSpec] = None,
+     dist_process_group: Optional[dist.ProcessGroup] = None,
+     kernel_fn=None,
+-) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
++    calculate_entropy: bool = True,
++) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+     """Unified engine entry point for model-agnostic ``linear_cross_entropy`` execution."""
+     if kernel_fn is None:
+         from verl.workers.kernel.linear_cross_entropy import linear_cross_entropy
+@@ -374,18 +375,11 @@ def fused_linear_cross_entropy_forward(
+     if effective_softcap is not None:
+         kernel_kwargs["softcap"] = effective_softcap
+
+-    all_log_probs, entropy = kernel_fn(
+-        hidden_states,
+-        weight,
+-        kernel_labels,
+-        effective_temperature,
+-        "none",
+-        dist_process_group,
+-        **kernel_kwargs,
+-    )
+-    log_probs = all_log_probs[..., 0] if topk_labels is not None else all_log_probs
+-    topk_log_probs = all_log_probs[..., 1:] if topk_labels is not None else None
+-    return log_probs, topk_log_probs, entropy
++    from q4_lm_head import Score
++
++    assert topk_labels is None and bias is None and effective_temperature == 1.0 and effective_softcap is None
++    lp, ent = Score.apply(hidden_states, weight, target_labels, calculate_entropy)
++    return lp, None, ent
+
+
+ def _fsdp_lm_head_fused_forward(
+@@ -396,7 +390,8 @@ def _fsdp_lm_head_fused_forward(
+     backend: str,
+     topk_labels: Optional[torch.LongTensor] = None,
+     head_spec: Optional[LMHeadPostprocessSpec] = None,
+-) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
++    calculate_entropy: bool = True,
++) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+     validate_hf_lm_head_module(self)
+     weight = self.weight
+     bias = getattr(self, "bias", None)
+@@ -419,6 +414,7 @@ def _fsdp_lm_head_fused_forward(
+         bias=bias,
+         topk_labels=topk_labels,
+         head_spec=head_spec,
++        calculate_entropy=calculate_entropy,
+     )
+
+
+@@ -431,7 +427,8 @@ def fused_lm_head_forward(
+     *,
+     topk_labels: Optional[torch.LongTensor] = None,
+     head_spec: Optional[LMHeadPostprocessSpec] = None,
+-) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
++    calculate_entropy: bool = True,
++) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+     """Run fused LM-head projection inside an FSDP2 module's forward/backward lifecycle.
+
+     Reading a separately sharded head's weight from its parent bypasses
+@@ -439,7 +436,7 @@ def fused_lm_head_forward(
+     separate entry point so ordinary ``lm_head(hidden_states)`` still returns
+     logits and the head keeps its own FSDP communication group.
+     """
+-    args = (hidden_states, target_labels, temperature, backend, topk_labels, head_spec)
++    args = (hidden_states, target_labels, temperature, backend, topk_labels, head_spec, calculate_entropy)
+     if isinstance(lm_head, FSDPModule):
+         if not hasattr(lm_head, "_verl_fused_forward"):
+             lm_head._verl_fused_forward = MethodType(_fsdp_lm_head_fused_forward, lm_head)
+diff --git a/verl/workers/engine_workers.py b/verl/workers/engine_workers.py
+index 0f19ca8ddfbcfaae445d59fc50b95e355bc625bb..d73e553652715b4f5f5268993d3d6274a26b896c 100644
+--- a/verl/workers/engine_workers.py
++++ b/verl/workers/engine_workers.py
+@@ -692,6 +692,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
+             else:
+                 self.loss_fn = partial(ppo_loss, config=actor_config)
+             self.actor = self.actor_worker_cls(config=actor_training_config)
++            aggressive_empty_cache(force_sync=True)
+             self.actor.reset()
+             self.actor.set_loss_fn(self.loss_fn)
+             vllm_engine_kwargs = (self.config.rollout.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
+diff --git a/verl/workers/rollout/utils.py b/verl/workers/rollout/utils.py
+index 98de4a11c5bdc4e7224e9a2c484ed7480673e5cf..dce66b3ffb1ddc33fcf09ee55ec6ccc9575b0f1d 100644
+--- a/verl/workers/rollout/utils.py
++++ b/verl/workers/rollout/utils.py
+@@ -117,6 +117,11 @@ def dedup_image_tokens(prompt_ids: list[int], processor):
+             is_value = (prompt_ids == processor.image_token_id) | (prompt_ids == processor.video_token_id)
+             mask[1:] &= ~(is_value[1:] & is_value[:-1])
+             return prompt_ids[mask].tolist()
++        case "Qwen4VLProcessor":
++            image = get_processor_token_id(processor, "image")
++            return [
++                token for i, token in enumerate(prompt_ids) if i == 0 or token != image or prompt_ids[i - 1] != image
++            ]
+         case "Gemma4Processor":
+             prompt_ids = np.array(prompt_ids)
+             is_image = prompt_ids == get_processor_token_id(processor, "image")
+diff --git a/verl/workers/rollout/vllm/utils/vllm_utils.py b/verl/workers/rollout/vllm/utils/vllm_utils.py
+index ae30d3fd7e6d4e2f92c7a6f100b9508bbedf5b09..dd938c245b45338b92fe2e5a59589c6efb7391af 100644
+--- a/verl/workers/rollout/vllm/utils/vllm_utils.py
++++ b/verl/workers/rollout/vllm/utils/vllm_utils.py
+@@ -427,6 +427,9 @@ class vLLMColocateWorkerExtension:
+
+                 for model, model_config in self._iter_all_models_with_config():
+                     process_weights_after_loading(model, model_config, self.device)
++                    from q4_policy_snapshot import record
++
++                    record(model, "rollout")
+             else:
+                 # vLLM reruns post-load processing once, after the last bucket
+                 from vllm.model_executor.model_loader.reload import finish_reload
+diff --git a/verl/workers/rollout/vllm/vllm_async_server.py b/verl/workers/rollout/vllm/vllm_async_server.py
+index 2f1fdcfbadd52f26245aa10ef2b0c2a283766cb3..efe622c9ede1197ea1b2dcb789baf7ed816f3cb7 100644
+--- a/verl/workers/rollout/vllm/vllm_async_server.py
++++ b/verl/workers/rollout/vllm/vllm_async_server.py
+@@ -767,6 +767,16 @@ class vLLMHttpServer:
+             sampling_params.setdefault("detokenize", False)
+
+         self._preprocess_sampling_params(sampling_params)
++        # This endpoint returns the final TokenOutput. The engine still accumulates
++        # all sampled ids and logprobs; avoid building and delivering every prefix.
++        if (
++            kv_transfer_params is None
++            and sampling_params.get("n", 1) == 1
++            and sampling_params.get("prompt_logprobs") is None
++        ):
++            from vllm.sampling_params import RequestOutputKind
++
++            sampling_params.setdefault("output_kind", RequestOutputKind.FINAL_ONLY)
+         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
+         validate_topk_logprob_request(sampling_params)
+         budget_warnings = getattr(self, "_topk_budget_warnings", set())
+diff --git a/verl/workers/utils/losses.py b/verl/workers/utils/losses.py
+index 64b7d3fa1ced7e6b7d786011b075c842bf913ce0..a7c2ca53506ee08ea3defd21b984dacc040e9080 100644
+--- a/verl/workers/utils/losses.py
++++ b/verl/workers/utils/losses.py
+@@ -133,6 +133,9 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
+     metrics["actor/pg_loss"] = Metric(value=pg_loss, aggregation=metric_aggregation)
+     # Response tokens whose update-forward log-prob is not bitwise equal to old_log_probs. The count is
+     # summed across microbatches; it is scaled by dp_size so the worker's DP mean yields the global count.
++    from q4_logprob_evidence import capture
++
++    capture(old_log_prob, log_prob, response_mask, "update")
+     old_logprobs_mismatch = ((log_prob.float() != old_log_prob.float()) & response_mask).sum()
+     metrics["actor/old_logprobs_mismatch_count"] = Metric(
+         value=old_logprobs_mismatch * config.global_batch_info["dp_size"], aggregation=AggregationType.SUM

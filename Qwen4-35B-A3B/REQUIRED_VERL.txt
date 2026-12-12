@@ -1,0 +1,22 @@
+# The root install_verl.sh installs only the verl base. Use this recipe's install.sh.
+UPSTREAM=https://github.com/verl-project/verl.git
+MODE=pinned_commit
+COMMIT=a36088ec1cc5d5d7c5752876ce67df1a54da1adb
+PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@a36088ec1cc5d5d7c5752876ce67df1a54da1adb
+RECIPE_FOLDER=Qwen4-35B-A3B
+VERL_PATCH=patch/verl.patch
+FSDP_TURBO_UPSTREAM=https://gitcode.com/vasileone/FSDPTurbo.git
+FSDP_TURBO_COMMIT=2c8a74732a0d1e46f9f7aa5d7454e46b4614f5ef
+FSDP_TURBO_PATCH=patch/fsdp_turbo.patch
+VLLM_UPSTREAM=https://github.com/vllm-project/vllm.git
+VLLM_COMMIT=65ada0c40e18d1100deee9c3deb351326a309e82
+VLLM_PATCH=patch/vllm.patch
+VLLM_ASCEND_UPSTREAM=https://github.com/wangx700/vllm-ascend.git
+VLLM_ASCEND_COMMIT=ba13f3affdc293d99ee2f48b0ba40c4b85006b2c
+VLLM_ASCEND_PATCH=patch/vllm_ascend.patch
+
+# Expected Git trees after patching, before linking image artifacts.
+VERL_TREE=07afda3a2afd7b95442f7ea9c66c1a588b1cf70a
+FSDP_TURBO_TREE=c254df1cb431c2ff745cef9191b5b7c03dde2587
+VLLM_TREE=bc69090a49426e898c5809e830a7cc7ffd55fce6
+VLLM_ASCEND_TREE=6f7f684b0625df7726760cb3239389015f234a48
