@@ -4,18 +4,24 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
+from pathlib import Path
 from zipfile import ZipFile
 
 
 def git(repo, *args, patch=None):
-    return subprocess.run(
-        ["git", "-C", str(repo), "-c", "core.autocrlf=false", *args],
-        input=patch, stdout=subprocess.PIPE, check=True,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-    ).stdout.decode().strip()
+    return (
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "core.autocrlf=false", *args],
+            input=patch,
+            stdout=subprocess.PIPE,
+            check=True,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+        .stdout.decode()
+        .strip()
+    )
 
 
 def verify(manifest, archive):

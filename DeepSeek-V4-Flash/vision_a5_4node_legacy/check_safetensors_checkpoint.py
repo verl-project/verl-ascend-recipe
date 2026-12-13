@@ -2,10 +2,11 @@
 
 Passing is structural validation only, not numerical or runtime validation.
 """
+
 import argparse
 import json
-from pathlib import Path
 import struct
+from pathlib import Path
 
 
 def inspect(root, mode="bf16", allow_incomplete=False):
@@ -60,9 +61,15 @@ def inspect(root, mode="bf16", allow_incomplete=False):
             errors.append("BF16 candidate still declares quantized expert_dtype")
         if any(key.endswith(".scale") for key in mapping):
             errors.append("Quantization scale tensors remain in BF16 candidate")
-    return {"mode": mode, "passed": not errors, "errors": errors,
-            "shards": len(headers), "tensors": len(mapping), "dtypes": dtypes,
-            "validation_scope": "headers/index/config only; no numerical or model-load validation"}
+    return {
+        "mode": mode,
+        "passed": not errors,
+        "errors": errors,
+        "shards": len(headers),
+        "tensors": len(mapping),
+        "dtypes": dtypes,
+        "validation_scope": "headers/index/config only; no numerical or model-load validation",
+    }
 
 
 if __name__ == "__main__":

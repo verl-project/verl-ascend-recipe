@@ -18,11 +18,22 @@ source-lock.json 固定当前源码候选的公开提交、补丁顺序与应用
 
 grpo_overrides.txt 保留历史参数顺序和覆盖关系，包括固定分块 GEMM、SMLA 数值开关和 TransferQueue。节点地址、网卡、数据路径和输出路径由运行者提供。默认的 `checkpoint` 配置用于第 20 步保存。复跑 12 月 12 日晚的 50 步参照时，选择 `--profile baseline50`。它保持历史 100 步上限，每 10 步评测，关闭 checkpoint 和恢复，对照实际记录的 step 1–50。
 
+## 所需 veRL 版本
+
+[REQUIRED_VERL.txt](REQUIRED_VERL.txt) 记录 veRL 基础提交与补丁校验值。仓库根目录的安装器可预览基础版本的安装命令。
+
+```bash
+# 在 recipe 仓库根目录执行
+bash install_verl.sh --recipe DeepSeek-V4-Flash/vision_a5_4node_legacy --show
+```
+
+四机 Vision 运行使用下面重放后的 veRL 源码。设置 `VERL_DIR` 和 `LEGACY_PYTHONPATH` 时，指向重放目录中的版本，确保实际导入包含视觉和 Rollout 修改的源码。
+
 ## 输入和运行
 
 ### 从固定公开版本准备源码和数据
 
-使用 Python 3.12、Git 和能够访问公开 Git 仓库的 Linux 环境。从 [A5 post4 源码与输入准备预发布](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1) 下载补丁包和 Processor 准备包。补丁包 SHA-256 由 `source-lock.json` 校验。准备包 README 提供 Processor 重建和 BF16 转换命令。在有 veRL Python 依赖的环境中执行以下命令。
+使用 Python 3.12、Git 和能够访问公开 Git 仓库的 Linux 环境。从 [A5 post4 源码与输入准备预发布](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1) 下载补丁包和 Processor 准备包。补丁包 SHA-256 由 `source-lock.json` 校验。准备包 README 提供 Processor 重建和 BF16 转换命令。在有 veRL Python 依赖的环境中执行以下命令。将模型和 Processor 路径替换为准备包生成的产物目录。
 
 ```bash
 curl -fLO https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/download/c05-post4-draft-inputs-v1/c05-post4-source-patches.zip
@@ -31,6 +42,8 @@ export VERL_DIR="$PWD/sources/verl"
 bash prepare_geo3k.sh "$VERL_DIR" "$PWD/geo3k"
 export TRAIN_FILE="$PWD/geo3k/prepared/train.parquet"
 export VAL_FILE="$PWD/geo3k/prepared/test.parquet"
+export MODEL_PATH=/shared/models/dsv4-vision-bf16
+export PROCESSOR_DIR=/shared/models/dsv4-vision-processor
 python check_safetensors_checkpoint.py "$MODEL_PATH"
 ```
 
@@ -67,7 +80,33 @@ export LEGACY_PYTHONPATH="$VERL_DIR:$BRIDGE_DIR:${BRIDGE_DIR}/3rdparty/Megatron-
 | OUTPUT_ROOT | 新的共享输出目录 |
 | COMM_IFACE, RAY_ADDRESS, RAY_NODE_IPS | 通信网卡名、Ray head 地址和四个 Ray 节点 IP |
 
-在四节点准备相同旧容器、源码与 IE3 OPP，使用对应 CANN 运行时。提前启动专用 Ray。启动器检查机群恰好包含四个各注册 8 张 NPU 的节点，并要求使用新的输出目录。
+在四个节点准备相同的 post4 容器、源码、CANN 运行时及 IE3 OPP。每个 Ray 进程须能看到本节点的八张 A5 卡。下例使用文档专用地址，运行时将四个地址、网卡和路径替换成实际值。四个节点使用相同的源码和共享输入路径。
+
+```bash
+# 在每台节点的任务容器中执行。把 NODE_IP 替换为当前节点的通信地址。
+export RAY_HEAD_IP=192.0.2.10
+export RAY_PORT=26950
+export NODE_IP=192.0.2.10
+
+# Head 节点执行
+ray start --head --node-ip-address="$NODE_IP" --port="$RAY_PORT" --resources='{"NPU":8}'
+
+# 其余三个节点各自执行。NODE_IP 分别是该节点自己的地址。
+ray start --address="$RAY_HEAD_IP:$RAY_PORT" --node-ip-address="$NODE_IP" --resources='{"NPU":8}'
+```
+
+四个节点连接后，在 head 节点设置运行参数。`COMM_IFACE` 会传给所有 Ray worker，需在四个节点上使用相同的网卡名。
+
+```bash
+export RAY_ADDRESS="$RAY_HEAD_IP:$RAY_PORT"
+export RAY_NODE_IPS=192.0.2.10,192.0.2.11,192.0.2.12,192.0.2.13
+export COMM_IFACE=eth0
+export EXTENSIONS_DIR=/shared/dsv4/extensions/run-01
+export OUTPUT_ROOT=/shared/dsv4/runs/run-01
+ray status --address="$RAY_ADDRESS"
+```
+
+`EXTENSIONS_DIR` 使用本次运行专用的扩展缓存副本。`OUTPUT_ROOT` 由启动器创建，运行前应尚未存在。启动器会校验 Ray 中恰好有四个各注册八张 NPU 的节点。
 
 ```bash
 python launch_grpo.py --profile baseline50 --example
@@ -75,6 +114,16 @@ python launch_grpo.py --profile baseline50 --dry-run
 python launch_grpo.py --profile baseline50 --check-config
 python launch_grpo.py --profile baseline50 --launch
 ```
+
+## 审阅训练配置
+
+| 配置 | 审阅要点 |
+| --- | --- |
+| 数据和训练 | Geo3K 准确率奖励、batch 64、每个 prompt 采样 8 次、BSHD，以及 Actor/Ref 的 PP4 和 EP8 |
+| 推理和权重同步 | IE3、safetensors 初始化、TP1/DP32/EP32、BF16 KV、sleep level 2 和 Logprob |
+| 分布式 | Ray、TransferQueue、HCCL / Gloo 和通信网卡 |
+| 数值对齐 | `DSV4_ALIGN_*`、固定分块 GEMM、SMLA 与压缩器配置，随当前基线保留 |
+| 两个 profile | `checkpoint` 每 5 步评测、每 20 步保存。`baseline50` 每 10 步评测、关闭保存和恢复。 |
 
 ## 验证状态
 
