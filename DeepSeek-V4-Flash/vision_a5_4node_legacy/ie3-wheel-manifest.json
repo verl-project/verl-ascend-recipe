@@ -30,6 +30,16 @@
     "npu_hc_post_registered": true,
     "libcust_opapi_load": true,
     "a5_operator_execution": null,
-    "four_node_recipe_run": null
+    "four_node_recipe_run": null,
+    "core_ascend_pair_cpu_import": true
+  },
+  "core_wheel": {
+    "filename": "vllm-0.30.0+empty-cp312-cp312-linux_aarch64.whl",
+    "size_bytes": 10187633,
+    "sha256": "ad3a430f78528612949639d46a9c85a2ab91f293e02183e0b8663d43e02cdc6f",
+    "public_download_url": "https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/download/c05-post4-draft-inputs-v1/vllm-0.30.0%2Bempty-cp312-cp312-linux_aarch64.whl",
+    "public_base": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
+    "candidate_tree": "bbd76bef90363cf6e2ef9bd11bb9c498a115014b",
+    "target_device": "empty"
   }
 }

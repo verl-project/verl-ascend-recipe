@@ -25,7 +25,8 @@ grpo_overrides.txt 保留历史参数顺序和覆盖关系，包括固定分块 
 使用 Python 3.12、Git 和能够访问公开 Git 仓库的 Linux 环境。从 [A5 post4 源码与输入准备预发布](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1) 下载补丁包和 Processor 准备包。补丁包 SHA-256 由 `source-lock.json` 校验。准备包 README 提供 Processor 重建和 BF16 转换命令。在有 veRL Python 依赖的环境中执行以下命令。
 
 ```bash
-python replay_source_patches.py source-lock.json "$PATCH_ARCHIVE" --output "$PWD/sources"
+curl -fLO https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/download/c05-post4-draft-inputs-v1/c05-post4-source-patches.zip
+python replay_source_patches.py source-lock.json c05-post4-source-patches.zip --output "$PWD/sources"
 export VERL_DIR="$PWD/sources/verl"
 bash prepare_geo3k.sh "$VERL_DIR" "$PWD/geo3k"
 export TRAIN_FILE="$PWD/geo3k/prepared/train.parquet"
@@ -35,18 +36,22 @@ python check_safetensors_checkpoint.py "$MODEL_PATH"
 
 源码重放会逐仓校验固定提交、补丁顺序和最终 Git tree。Bridge 的子仓按 gitlink 固定在 `3rdparty` 下。Geo3K 准备脚本从固定的公开版本下载并验证原始数据。权重检查要求完整的 BF16 checkpoint，并验证分片索引与文件结构。
 
-IE3 构建使用 CANN 9.2.0、torch-npu 2.10.0.post4 和 ascend950 目标。从同一个 GitHub 预发布下载公开 wheel，并按 `ie3-wheel-manifest.json` 校验。源码重放后自行构建 IE3 时，在 vLLM Ascend 目录应用 `vllm-ascend-a5-post4-cmake.patch`。
+IE3 构建使用 CANN 9.2.0、torch-npu 2.10.0.post4 和 ascend950 目标。从同一个 GitHub 预发布下载 vLLM core 和 vLLM Ascend 两个公开 wheel，并按 `ie3-wheel-manifest.json` 校验。源码重放后自行构建 IE3 时，在 vLLM Ascend 目录应用 `vllm-ascend-a5-post4-cmake.patch`。
 
 ```bash
-WHEEL=vllm_ascend-0.30.0-cp312-cp312-linux_aarch64.whl
-printf '%s  %s\n' a5fb5a08d82f048fcfd33478f3a14e3b3b3952f695ad6e505921e1d630029362 "$WHEEL" | sha256sum -c
-python -m pip install --no-deps --target "$PWD/ie3-wheel" "$WHEEL"
+CORE_WHEEL=vllm-0.30.0+empty-cp312-cp312-linux_aarch64.whl
+ASCEND_WHEEL=vllm_ascend-0.30.0-cp312-cp312-linux_aarch64.whl
+printf '%s  %s\n' \
+  ad3a430f78528612949639d46a9c85a2ab91f293e02183e0b8663d43e02cdc6f "$CORE_WHEEL" \
+  a5fb5a08d82f048fcfd33478f3a14e3b3b3952f695ad6e505921e1d630029362 "$ASCEND_WHEEL" | sha256sum -c
+python -m pip install --no-deps --target "$PWD/vllm-core" "$CORE_WHEEL"
+python -m pip install --no-deps --target "$PWD/ie3-wheel" "$ASCEND_WHEEL"
 export HC_POST_LIBRARY="$(find "$PWD/ie3-wheel/vllm_ascend" -maxdepth 1 -name 'vllm_ascend_C*.so' -print)"
 export BRIDGE_DIR="$PWD/sources/MindSpeed-Bridge"
-export LEGACY_PYTHONPATH="$VERL_DIR:$BRIDGE_DIR:${BRIDGE_DIR}/3rdparty/Megatron-LM:${BRIDGE_DIR}/3rdparty/Megatron-Bridge/src:${BRIDGE_DIR}/3rdparty/MindSpeed:${BRIDGE_DIR}/3rdparty/MegatronAdaptor:${BRIDGE_DIR}/3rdparty/TransformerEngineNPU:$PWD/sources/vllm:$PWD/ie3-wheel"
+export LEGACY_PYTHONPATH="$VERL_DIR:$BRIDGE_DIR:${BRIDGE_DIR}/3rdparty/Megatron-LM:${BRIDGE_DIR}/3rdparty/Megatron-Bridge/src:${BRIDGE_DIR}/3rdparty/MindSpeed:${BRIDGE_DIR}/3rdparty/MegatronAdaptor:${BRIDGE_DIR}/3rdparty/TransformerEngineNPU:$PWD/vllm-core:$PWD/ie3-wheel"
 ```
 
-在旧 post4 镜像中，上述路径通过主要模块导入检查。候选公开镜像为 `quay.io/ascend/vllm-ascend@sha256:9d9f92deae77ad3a71081b3b7a6d087751c8856f0a777ffaf29ee6f58949e25a`。已核对 registry 中的 ARM64 配置与 CANN 9.2.0，实际运行验收仍待完成。
+这两个 wheel 已在旧 post4 镜像的隔离 CPU 容器中配对验证，覆盖实际导入路径、Ascend 插件加载和原生扩展注册。候选公开镜像为 `quay.io/ascend/vllm-ascend@sha256:9d9f92deae77ad3a71081b3b7a6d087751c8856f0a777ffaf29ee6f58949e25a`。已核对 registry 中的 ARM64 配置与 CANN 9.2.0，实际运行验收仍待完成。
 
 ### 启动四机任务
 
@@ -83,3 +88,4 @@ python launch_grpo.py --profile baseline50 --launch
 - 本目录的准确率奖励与历史回调的代码结构一致。四组合成答案及非法来源检查的结果相同。
 - 公开 IE3 源码构建的 vLLM Ascend 0.30.0 wheel 已在另一套无设备 post4 容器离线安装，扩展与 OPP 加载通过，`npu_hc_post` 注册成功。
 - 移除五项视觉边界和 runner 张量转储配置。参数对照确认其余启动参数一致。精简版的 CPU 检查通过公开 Dataset、重建扩展路径和 `baseline50` 配置合成。
+- 在旧 post4 CPU 容器对比了移除六项诊断配置前后的两个 profile。除预定删除的环境变量及每次运行随机生成的标识外，Hydra 配置相同。旧容器启动钩子仍使用的 Level 3 配置保留。

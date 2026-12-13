@@ -140,7 +140,6 @@ def make_run_dirs(output):
         "logp",
         "level3-evidence",
         "triton",
-        "diagnostics",
         "ascend-logs",
     ):
         (output / directory).mkdir(parents=True)
