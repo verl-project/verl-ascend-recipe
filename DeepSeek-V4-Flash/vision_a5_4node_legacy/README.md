@@ -4,7 +4,7 @@
 
 public-base-pins.json 固定当前源码候选的公开提交、补丁顺序与应用后的 Git 树。训练使用商发 MindSpeed-Bridge 26.3.0_v0.5.0 的固定提交及其六个 gitlink。推理沿用 IE3 的 vLLM 和 vLLM Ascend 公开基底及覆盖层。候选使用 Transformers 5.14.1。runtime-lock.json 记录历史运行的版本，用于对照。源码候选包含 13 份补丁。veRL 使用一份补丁，包括公开 Processor 加载兼容改动以及训练和权重同步所需修改，公开分发包的最终 Git tree 为 `b59315aa1ff20cdb6c930f6a049e21fb143c8f89`。
 
-当前已验证公开源码包重放、旧 post4 容器的训练侧 CPU 导入及新编译 IE3 wheel 的独立 CPU 安装。wheel 分发、A5 原生算子执行及候选四机 50 步结果仍待验证。
+当前已验证公开源码包重放、无历史源码挂载的旧 post4 CPU 容器模块导入及公开 IE3 wheel 的独立 CPU 安装。公开基础镜像的运行时、A5 原生算子执行及候选四机 50 步结果仍待验证。
 
 | 项目 | boundary05_ckptpp4 |
 | --- | --- |
@@ -35,7 +35,18 @@ python check_checkpoint.py "$MODEL_PATH"
 
 源码重放会逐仓校验固定提交、补丁顺序和最终 Git tree。Bridge 的子仓按 gitlink 固定在 `3rdparty` 下。Geo3K 准备脚本从固定的公开版本下载并验证原始数据。权重检查要求完整的 BF16 checkpoint，并验证分片索引与文件结构。
 
-IE3 构建使用 CANN 9.2.0、torch-npu 2.10.0.post4 和 ascend950 目标。源码重放后，在 vLLM Ascend 目录应用 `vllm-ascend-post4-cmake.patch`。CPU 安装已验证的 wheel 和扩展哈希见 `ie3-wheel-verification.json`。公开源码包去掉了内部注释和日志标识，仍需用它重建可分发 wheel，并验证兼容公开镜像。四机复跑结果也待补。
+IE3 构建使用 CANN 9.2.0、torch-npu 2.10.0.post4 和 ascend950 目标。从同一个 GitHub 预发布下载公开 wheel，并按 `ie3-wheel-verification.json` 校验。源码重放后自行构建 IE3 时，在 vLLM Ascend 目录应用 `vllm-ascend-post4-cmake.patch`。
+
+```bash
+WHEEL=vllm_ascend-0.30.0-cp312-cp312-linux_aarch64.whl
+printf '%s  %s\n' a5fb5a08d82f048fcfd33478f3a14e3b3b3952f695ad6e505921e1d630029362 "$WHEEL" | sha256sum -c
+python -m pip install --no-deps --target "$PWD/ie3-wheel" "$WHEEL"
+export HC_POST_LIBRARY="$(find "$PWD/ie3-wheel/vllm_ascend" -maxdepth 1 -name 'vllm_ascend_C*.so' -print)"
+export BRIDGE_DIR="$PWD/sources/MindSpeed-Bridge"
+export LEGACY_PYTHONPATH="$VERL_DIR:$BRIDGE_DIR:${BRIDGE_DIR}/3rdparty/Megatron-LM:${BRIDGE_DIR}/3rdparty/Megatron-Bridge/src:${BRIDGE_DIR}/3rdparty/MindSpeed:${BRIDGE_DIR}/3rdparty/MegatronAdaptor:${BRIDGE_DIR}/3rdparty/TransformerEngineNPU:$PWD/sources/vllm:$PWD/ie3-wheel"
+```
+
+在旧 post4 镜像中，上述路径通过主要模块导入检查。候选公开镜像为 `quay.io/ascend/vllm-ascend@sha256:9d9f92deae77ad3a71081b3b7a6d087751c8856f0a777ffaf29ee6f58949e25a`。已核对 registry 中的 ARM64 配置与 CANN 9.2.0，实际运行验收仍待完成。
 
 ### 启动四机任务
 
@@ -70,5 +81,5 @@ python launch.py --profile baseline50 --launch
 - 最终 veRL 补丁已在隔离索引重放。公开 Processor 和公开 Geo3K 产物在同一个 post4 CPU 容器中通过 `baseline50` Hydra 合成及 veRL `RLHFDataset` 输入检查。训练、评测各抽取 16 条样本，经实际视觉提取入口验证图像、视觉 token 展开与折叠。此容器仍使用历史原生库。
 - 已核对公开量化模型全部 48 个分片的文件头。按原分片布局重建 BF16 的预计载荷约 609 GB，输入与输出共约 777 GB。全量 BF16 转换和模型加载仍待验证。
 - 本目录的准确率奖励与历史回调的代码结构一致。四组合成答案及非法来源检查的结果相同。
-- 固定 IE3 源码构建的 vLLM Ascend 0.30.0 wheel 已在另一套无设备 post4 容器离线安装，扩展与 OPP 加载通过，`npu_hc_post` 注册成功。wheel SHA-256 为 `d7f023f9cecc1350e252569aa7cbc57bb9638c8961d3b9bf2136966f0a737f95`。
+- 公开 IE3 源码构建的 vLLM Ascend 0.30.0 wheel 已在另一套无设备 post4 容器离线安装，扩展与 OPP 加载通过，`npu_hc_post` 注册成功。
 - 移除五项视觉边界和 runner 张量转储配置。参数对照确认其余启动参数一致。精简版的 CPU 检查通过公开 Dataset、重建扩展路径和 `baseline50` 配置合成。
