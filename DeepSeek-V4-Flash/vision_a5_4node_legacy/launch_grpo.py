@@ -56,11 +56,11 @@ def plan(example=False, output_override=None, *, profile="checkpoint"):
     if steps < 1:
         raise ValueError("TRAINING_STEPS must be positive")
     values.update(TRAINING_STEPS=str(steps), RUN_TOKEN="example-run" if example else str(uuid.uuid4()))
-    lines = (ROOT / "overrides.txt").read_text(encoding="utf-8").splitlines()
+    lines = (ROOT / "grpo_overrides.txt").read_text(encoding="utf-8").splitlines()
     if profile == "baseline50":
         keys = {line.partition("=")[0] for line in lines}
         if BASELINE_50_OVERRIDES.keys() - keys:
-            raise ValueError("The baseline50 profile no longer matches overrides.txt")
+            raise ValueError("The baseline50 profile no longer matches grpo_overrides.txt")
         for index, line in enumerate(lines):
             key = line.partition("=")[0]
             if key in BASELINE_50_OVERRIDES:
@@ -175,7 +175,7 @@ def main():
     output = Path(values["OUTPUT_ROOT"])
     if output.exists():
         raise ValueError(f"Choose a fresh output directory: {output}")
-    cluster_probe = "import sys; from launch import check_cluster; check_cluster(sys.argv[1])"
+    cluster_probe = "import sys; from launch_grpo import check_cluster; check_cluster(sys.argv[1])"
     subprocess.run([sys.executable, "-c", cluster_probe, values["RAY_ADDRESS"]], env=env, cwd=ROOT, check=True)
     output.mkdir(parents=True)
     make_run_dirs(output)

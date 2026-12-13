@@ -1,8 +1,8 @@
 # DSv4 Flash Vision 四机旧环境 recipe
 
-在已有旧容器和 c05 源码快照上复跑四机 GRPO。运行环境使用 IE3 vLLM 0.30.0、c05 的 vLLM Ascend 覆盖层、CANN 9.2.0 路径和 torch-npu 2.10.0.post4。环境身份见 runtime-lock.json。
+在已有旧容器和 c05 源码快照上复跑四机 GRPO。运行环境使用 IE3 vLLM 0.30.0、c05 的 vLLM Ascend 覆盖层、CANN 9.2.0 路径和 torch-npu 2.10.0.post4。环境身份见 historical-baseline.json。
 
-public-base-pins.json 固定当前源码候选的公开提交、补丁顺序与应用后的 Git 树。训练使用商发 MindSpeed-Bridge 26.3.0_v0.5.0 的固定提交及其六个 gitlink。推理沿用 IE3 的 vLLM 和 vLLM Ascend 公开基底及覆盖层。候选使用 Transformers 5.14.1。runtime-lock.json 记录历史运行的版本，用于对照。源码候选包含 13 份补丁。veRL 使用一份补丁，包括公开 Processor 加载兼容改动以及训练和权重同步所需修改，公开分发包的最终 Git tree 为 `b59315aa1ff20cdb6c930f6a049e21fb143c8f89`。
+source-lock.json 固定当前源码候选的公开提交、补丁顺序与应用后的 Git 树。训练使用商发 MindSpeed-Bridge 26.3.0_v0.5.0 的固定提交及其六个 gitlink。推理沿用 IE3 的 vLLM 和 vLLM Ascend 公开基底及覆盖层。候选使用 Transformers 5.14.1。historical-baseline.json 记录历史运行的版本，用于对照。源码候选包含 13 份补丁。veRL 使用一份补丁，包括公开 Processor 加载兼容改动以及训练和权重同步所需修改，公开分发包的最终 Git tree 为 `b59315aa1ff20cdb6c930f6a049e21fb143c8f89`。
 
 当前已验证公开源码包重放、无历史源码挂载的旧 post4 CPU 容器模块导入及公开 IE3 wheel 的独立 CPU 安装。公开基础镜像的运行时、A5 原生算子执行及候选四机 50 步结果仍待验证。
 
@@ -16,26 +16,26 @@ public-base-pins.json 固定当前源码候选的公开提交、补丁顺序与�
 | 推理 | BF16 KV，关闭 Prefix Cache，page size 128 |
 | 步数与保存 | 配置 100 步，每 5 步验证，每 20 步保存分布式 checkpoint |
 
-overrides.txt 保留历史参数顺序和覆盖关系，包括固定分块 GEMM、SMLA 数值开关和 TransferQueue。节点地址、网卡、数据路径和输出路径由运行者提供。默认的 `checkpoint` 配置用于第 20 步保存。复跑 12 月 12 日晚的 50 步参照时，选择 `--profile baseline50`。它保持历史 100 步上限，每 10 步评测，关闭 checkpoint 和恢复，对照实际记录的 step 1–50。
+grpo_overrides.txt 保留历史参数顺序和覆盖关系，包括固定分块 GEMM、SMLA 数值开关和 TransferQueue。节点地址、网卡、数据路径和输出路径由运行者提供。默认的 `checkpoint` 配置用于第 20 步保存。复跑 12 月 12 日晚的 50 步参照时，选择 `--profile baseline50`。它保持历史 100 步上限，每 10 步评测，关闭 checkpoint 和恢复，对照实际记录的 step 1–50。
 
 ## 输入和运行
 
 ### 从固定公开版本准备源码和数据
 
-使用 Python 3.12、Git 和能够访问公开 Git 仓库的 Linux 环境。从 [A5 post4 源码与输入准备预发布](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1) 下载补丁包和 Processor 准备包。补丁包 SHA-256 由 `public-base-pins.json` 校验。准备包 README 提供 Processor 重建和 BF16 转换命令。在有 veRL Python 依赖的环境中执行以下命令。
+使用 Python 3.12、Git 和能够访问公开 Git 仓库的 Linux 环境。从 [A5 post4 源码与输入准备预发布](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1) 下载补丁包和 Processor 准备包。补丁包 SHA-256 由 `source-lock.json` 校验。准备包 README 提供 Processor 重建和 BF16 转换命令。在有 veRL Python 依赖的环境中执行以下命令。
 
 ```bash
-python replay_sources.py public-base-pins.json "$PATCH_ARCHIVE" --output "$PWD/sources"
+python replay_source_patches.py source-lock.json "$PATCH_ARCHIVE" --output "$PWD/sources"
 export VERL_DIR="$PWD/sources/verl"
 bash prepare_geo3k.sh "$VERL_DIR" "$PWD/geo3k"
 export TRAIN_FILE="$PWD/geo3k/prepared/train.parquet"
 export VAL_FILE="$PWD/geo3k/prepared/test.parquet"
-python check_checkpoint.py "$MODEL_PATH"
+python check_safetensors_checkpoint.py "$MODEL_PATH"
 ```
 
 源码重放会逐仓校验固定提交、补丁顺序和最终 Git tree。Bridge 的子仓按 gitlink 固定在 `3rdparty` 下。Geo3K 准备脚本从固定的公开版本下载并验证原始数据。权重检查要求完整的 BF16 checkpoint，并验证分片索引与文件结构。
 
-IE3 构建使用 CANN 9.2.0、torch-npu 2.10.0.post4 和 ascend950 目标。从同一个 GitHub 预发布下载公开 wheel，并按 `ie3-wheel-verification.json` 校验。源码重放后自行构建 IE3 时，在 vLLM Ascend 目录应用 `vllm-ascend-post4-cmake.patch`。
+IE3 构建使用 CANN 9.2.0、torch-npu 2.10.0.post4 和 ascend950 目标。从同一个 GitHub 预发布下载公开 wheel，并按 `ie3-wheel-manifest.json` 校验。源码重放后自行构建 IE3 时，在 vLLM Ascend 目录应用 `vllm-ascend-a5-post4-cmake.patch`。
 
 ```bash
 WHEEL=vllm_ascend-0.30.0-cp312-cp312-linux_aarch64.whl
@@ -65,10 +65,10 @@ export LEGACY_PYTHONPATH="$VERL_DIR:$BRIDGE_DIR:${BRIDGE_DIR}/3rdparty/Megatron-
 在四节点准备相同旧容器、源码与 IE3 OPP，使用对应 CANN 运行时。提前启动专用 Ray。启动器检查机群恰好包含四个各注册 8 张 NPU 的节点，并要求使用新的输出目录。
 
 ```bash
-python launch.py --profile baseline50 --example
-python launch.py --profile baseline50 --dry-run
-python launch.py --profile baseline50 --check-config
-python launch.py --profile baseline50 --launch
+python launch_grpo.py --profile baseline50 --example
+python launch_grpo.py --profile baseline50 --dry-run
+python launch_grpo.py --profile baseline50 --check-config
+python launch_grpo.py --profile baseline50 --launch
 ```
 
 ## 验证状态
