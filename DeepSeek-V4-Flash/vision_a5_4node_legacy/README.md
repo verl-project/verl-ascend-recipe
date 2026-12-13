@@ -87,6 +87,19 @@ python ../examples/launch_dsv4_vision_a5_grpo.py --profile baseline50 --launch
 
 [启动脚本](../examples/launch_dsv4_vision_a5_grpo.py) 内含训练、Rollout、HCCL／TransferQueue 和数值对齐参数。已移除固定源码和历史加载路径均未使用的相关性转储与不匹配暂停开关。`--example` 可查看启动参数示例，`--dry-run` 可预览实际参数。
 
+## 文件说明
+
+| 文件 | 用途 |
+| --- | --- |
+| [README.md](README.md) | 说明四机运行步骤、默认 Geo3K 奖励与历史基线的差异，以及验证结果。 |
+| [REQUIRED_VERL.txt](REQUIRED_VERL.txt) | 记录 veRL 基础提交和通用安装器使用的版本信息。 |
+| [source-lock.json](source-lock.json) | 锁定 10 个仓库、13 份补丁及其哈希，并记录预期 Git tree。 |
+| [replay_source_patches.py](replay_source_patches.py) | 读取仓内的 veRL 补丁和 Release ZIP 中其余补丁，校验后应用到固定源码。 |
+| [launch_dsv4_vision_a5_grpo.py](../examples/launch_dsv4_vision_a5_grpo.py) | 内嵌四机 Hydra 参数，检查运行输入和 Ray 资源，启动 GRPO。 |
+| [verl-dsv4-vision-a5.patch](../patch/A5/verl-dsv4-vision-a5.patch) | 提供固定 veRL 版本所需的 DSv4 Vision 训练和 Rollout 适配。 |
+| [vllm-ascend-a5-post4-cmake.patch](../patch/A5/vllm-ascend-a5-post4-cmake.patch) | 提供从源码构建 post4 IE3 wheel 时使用的 A5 CMake 修正。 |
+| [readme_A5.md](../readme_A5.md) | 在现有 A5 指南中添加这套四机 Vision recipe 的入口。 |
+
 ## 验证
 
 | 历史四机实验 | Actor/Rollout Pearson | 保存与评测 |
