@@ -1,0 +1,8 @@
+# Public base for the historical c05 veRL checkout.
+# Prepare and mount the c05 veRL overlay at VERL_DIR before running the recipe.
+# See README.md for the required source overlay and post4 runtime.
+MODE=pinned_commit
+UPSTREAM=https://github.com/verl-project/verl.git
+COMMIT=5b550b0c3dad8c7bb7aab834a3fe195f8cdfc517
+PATCH_SHA256=6fe99b616599d983be211a88bdc06b401c3342e65aba2f16df58b51f758bfd1f
+PATCHED_TREE=c6beb0bca113cfceb1f7336a43b06192d2c92fdc

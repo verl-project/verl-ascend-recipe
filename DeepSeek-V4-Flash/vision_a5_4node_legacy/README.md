@@ -1,0 +1,74 @@
+# DSv4 Flash Vision 四机旧环境 recipe
+
+在已有旧容器和 c05 源码快照上复跑四机 GRPO。运行环境使用 IE3 vLLM 0.30.0、c05 的 vLLM Ascend 覆盖层、CANN 9.2.0 路径和 torch-npu 2.10.0.post4。环境身份见 runtime-lock.json。
+
+public-base-pins.json 固定当前源码候选的公开提交、补丁顺序与应用后的 Git 树。训练使用商发 MindSpeed-Bridge 26.3.0_v0.5.0 的固定提交及其六个 gitlink。推理沿用 IE3 的 vLLM 和 vLLM Ascend 公开基底及覆盖层。候选使用 Transformers 5.14.1。runtime-lock.json 记录历史运行的版本，用于对照。源码候选包含 13 份补丁。veRL 使用一份补丁，包括公开 Processor 加载兼容改动以及训练和权重同步所需修改，最终 Git tree 为 `c6beb0bca113cfceb1f7336a43b06192d2c92fdc`。
+
+当前已验证源码重放、旧 post4 容器的训练侧 CPU 导入及新编译 IE3 wheel 的独立 CPU 安装。公共补丁和 wheel 分发、A5 原生算子执行及候选四机 50 步结果仍待验证。
+
+| 项目 | boundary05_ckptpp4 |
+| --- | --- |
+| 硬件与布局 | 4 × 8 A5，非 THD BSHD |
+| 模型 | 完整 BF16 safetensors，43 个主层，256 个专家，48 个分片 |
+| Actor 和 Ref | TP1 / PP4 / CP1 / EP8 / ETP1 |
+| Rollout | TP1 / DP32 / EP32，IE3，safetensors 初始化，sleep level 2 |
+| 训练 | Geo3K，原准确率奖励，batch 64，n=8，prompt 1024，response 512 |
+| 推理 | BF16 KV，关闭 Prefix Cache，page size 128 |
+| 步数与保存 | 配置 100 步，每 5 步验证，每 20 步保存分布式 checkpoint |
+
+overrides.txt 保留历史参数顺序和覆盖关系，包括固定分块 GEMM、SMLA 数值开关和 TransferQueue。节点地址、网卡、数据路径和输出路径由运行者提供。默认的 `checkpoint` 配置用于第 20 步保存。复跑 12 月 12 日晚的 50 步参照时，选择 `--profile baseline50`。它保持历史 100 步上限，每 10 步评测，关闭 checkpoint 和恢复，对照实际记录的 step 1–50。
+
+## 输入和运行
+
+### 从固定公开版本准备源码和数据
+
+使用 Python 3.12、Git 和能够访问公开 Git 仓库的 Linux 环境。取得与 `public-base-pins.json` 中 SHA-256 一致的候选补丁包后执行以下命令。
+
+```bash
+python replay_sources.py public-base-pins.json "$PATCH_ARCHIVE" --output "$PWD/sources"
+export VERL_DIR="$PWD/sources/verl"
+bash prepare_geo3k.sh "$VERL_DIR" "$PWD/geo3k"
+export TRAIN_FILE="$PWD/geo3k/prepared/train.parquet"
+export VAL_FILE="$PWD/geo3k/prepared/test.parquet"
+python check_checkpoint.py "$MODEL_PATH"
+```
+
+源码重放会逐仓校验固定提交、补丁顺序和最终 Git tree。Bridge 的子仓按 gitlink 固定在 `3rdparty` 下。Geo3K 准备脚本从固定的公开版本下载并验证原始数据。权重检查要求完整的 BF16 checkpoint，并验证分片索引与文件结构。
+
+IE3 构建使用 CANN 9.2.0、torch-npu 2.10.0.post4 和 ascend950 目标。源码重放后，在 vLLM Ascend 目录应用 `vllm-ascend-post4-cmake.patch`。已构建 wheel 和扩展的哈希见 `ie3-wheel-verification.json`。候选补丁归档、Processor 准备资产、wheel 和兼容镜像的公开发布地址待补。四机复跑结果也待补，请把本贡献视为供维护者审查的候选。
+
+### 启动四机任务
+
+| 环境变量 | 值 |
+| --- | --- |
+| VERL_DIR | c05 的 veRL 覆盖目录 |
+| LEGACY_PYTHONPATH | 提供已准备的训练、推理、veRL 和 CANN Python 路径。验证商发候选时将已打补丁的商发 Bridge 放在历史 Bridge 覆盖层之前 |
+| HC_POST_LIBRARY | IE3 使用的 vLLM Ascend 原生扩展 |
+| EXTENSIONS_DIR | 本次运行专用的历史扩展缓存副本 |
+| MODEL_PATH, PROCESSOR_DIR | 完整 BF16 权重与原 Processor |
+| TRAIN_FILE, VAL_FILE | veRL 格式的 Geo3K 训练及评测数据 |
+| REWARD_FILE | 可选，默认使用本目录的 `geo3k_accuracy_reward.py` |
+| OUTPUT_ROOT | 新的共享输出目录 |
+| COMM_IFACE, RAY_ADDRESS, RAY_NODE_IPS | 通信网卡名、Ray head 地址和四个 Ray 节点 IP |
+
+在四节点准备相同旧容器、源码与 IE3 OPP，使用对应 CANN 运行时。提前启动专用 Ray。启动器检查机群恰好包含四个各注册 8 张 NPU 的节点，并要求使用新的输出目录。
+
+```bash
+python launch.py --profile baseline50 --example
+python launch.py --profile baseline50 --dry-run
+python launch.py --profile baseline50 --check-config
+python launch.py --profile baseline50 --launch
+```
+
+## 验证状态
+
+- 历史 boundary05_ckptpp4 的 step 19 Pearson 为 0.9975802302360535，另有 global_step_20 checkpoint 目录。尚未复验 checkpoint 恢复。
+- 12 月 12 日晚的四机运行达到 step 50，Pearson 为 0.9980226159095764。该轮沿用完整 BF16、IE3 与 sleep 2，每 10 步验证，关闭 checkpoint 保存。
+- 本入口已在旧镜像中通过 266 项参数的 Hydra 合成，验证了四机八卡、PP4、Rollout TP1/DP32/EP32、BSHD、sleep 2，以及评测与保存间隔。此次检查为 CPU-only。由新入口发起的四机复跑仍待执行。
+- `baseline50` 也已在 `torch-npu 2.10.0.post4`、Transformers 5.14.1 的旧镜像中完成 CPU-only Hydra 合成。正确解析为 100 步上限、每 10 步评测、关闭保存及恢复。该验证仅编译配置。
+- 四个节点的旧容器使用同一 Docker 镜像 ID。公开镜像引用和历史覆盖层的可下载版本仍待落实。
+- 最终 veRL 补丁已在隔离索引重放。公开 Processor 和公开 Geo3K 产物在同一个 post4 CPU 容器中通过 `baseline50` Hydra 合成及 veRL `RLHFDataset` 输入检查。训练、评测各抽取 16 条样本，经实际视觉提取入口验证图像、视觉 token 展开与折叠。此容器仍使用历史原生库。
+- 已核对公开量化模型全部 48 个分片的文件头。按原分片布局重建 BF16 的预计载荷约 609 GB，输入与输出共约 777 GB。全量 BF16 转换和模型加载仍待验证。
+- 本目录的准确率奖励与历史回调的代码结构一致。四组合成答案及非法来源检查的结果相同。
+- 固定 IE3 源码构建的 vLLM Ascend 0.30.0 wheel 已在另一套无设备 post4 容器离线安装，扩展与 OPP 加载通过，`npu_hc_post` 注册成功。wheel SHA-256 为 `d7f023f9cecc1350e252569aa7cbc57bb9638c8961d3b9bf2136966f0a737f95`。
+- 移除五项视觉边界和 runner 张量转储配置。参数对照确认其余启动参数一致。精简版的 CPU 检查通过公开 Dataset、重建扩展路径和 `baseline50` 配置合成。

@@ -1,0 +1,29 @@
+{
+  "status": "rebuilt_and_verified_in_fresh_cpu_container",
+  "cann": "9.2.0",
+  "torch": "2.10.0+cpu",
+  "torch_npu": "2.10.0.post4",
+  "transformers": "5.14.1",
+  "soc": "ascend950",
+  "vllm_ascend_public_base": "44fed47b2f18be184228063ca630348becea547e",
+  "vllm_ascend_candidate_patch_sha256": "e71e530a0b7d044aaf81ea023b3615e811cc3fe40ec4b67123e5acf16a375282",
+  "post4_cmake_patch_sha256": "9e98f6821cf7055ee1c627c55c55b8c3f2342d9a8d472568aa3fbd93168e6e57",
+  "catlass_commit": "41bf90da655bba3c66d0acd7e00abe33960ecfd6",
+  "wheel": {
+    "filename": "vllm_ascend-0.30.0-cp312-cp312-linux_aarch64.whl",
+    "size_bytes": 26671814,
+    "sha256": "d7f023f9cecc1350e252569aa7cbc57bb9638c8961d3b9bf2136966f0a737f95",
+    "public_download_url": null
+  },
+  "extension_sha256": "bfa7293680cd048d5bde43d5ac8c6f799eceee23d4b0db69b174f22a00c36fe4",
+  "reused_built_opp_files": 1112,
+  "checks": {
+    "offline_install": true,
+    "torch_load_library": true,
+    "npu_hc_post_registered": true,
+    "libcust_opapi_load": true,
+    "baseline50_hydra_references_verified_extension": true,
+    "a5_operator_execution": null,
+    "four_node_recipe_run": null
+  }
+}

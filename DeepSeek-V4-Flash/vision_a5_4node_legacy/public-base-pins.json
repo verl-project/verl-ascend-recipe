@@ -1,0 +1,119 @@
+{
+  "status": "minimal_verl_commercial_bridge_post4_candidate_pending_a5",
+  "recipe_runtime": "boundary05_ckptpp4",
+  "sources": {
+    "verl": {
+      "repository": "https://github.com/verl-project/verl.git",
+      "commit": "5b550b0c3dad8c7bb7aab834a3fe195f8cdfc517",
+      "expected_candidate_tree": "c6beb0bca113cfceb1f7336a43b06192d2c92fdc",
+      "candidate_patch_series": [
+        "patches/verl.patch"
+      ],
+      "candidate_patch_series_sha256": "6fe99b616599d983be211a88bdc06b401c3342e65aba2f16df58b51f758bfd1f"
+    },
+    "MindSpeed-Bridge": {
+      "repository": "https://gitcode.com/Ascend/MindSpeed-Bridge",
+      "ref": "26.3.0_v0.5.0",
+      "commit": "626fd9220ad09e51babcd2f3b1306af394f3fed1",
+      "patch_prs": {
+        "299": "7740605b31bddc8d82f03260785ed2bbc956cdd0",
+        "301": "747f4ec794f552d940eb4182734b8012b20b5e8e"
+      },
+      "gitlinks": {
+        "Megatron-Bridge": "fcbb6031103d0ca845c1a54d4fee55ecfcca17b6",
+        "Megatron-LM": "ba7b5ebce12af60627a80985792a1449ce45f46c",
+        "MegatronAdaptor": "76688321d3cd26759ce714f4c7eb612d787ae232",
+        "MindSpeed": "83654268ad10020d332a40718eee1a49f9c5178c",
+        "MindSpeed-Ops": "d8a496617404245c02d2f91fb65fafffda9072dd",
+        "TransformerEngineNPU": "87b4ded237b18cddb87aecb57c366016766411a4"
+      },
+      "expected_candidate_tree": "2c35460f9297b2c5130d1307c194435e19260b3f",
+      "candidate_patch_series": [
+        "patches/MindSpeed-Bridge/0001-vision-checkpoint.patch",
+        "patches/MindSpeed-Bridge/0002-vision-routing-bias.patch",
+        "patches/MindSpeed-Bridge/mindSpeed-bridge-transformers514-recipe.patch",
+        "patches/MindSpeed-Bridge/0003-baseline-moe-numerics.patch",
+        "patches/MindSpeed-Bridge/0004-baseline-attention-mhc-compressor.patch",
+        "patches/MindSpeed-Bridge/0005-c05-smla-forward-backward.patch"
+      ],
+      "candidate_patch_series_sha256": "757f4ec5ab8cfb08f1296af4679abf795aace912b4c387099279951b41f95892"
+    },
+    "Megatron-Bridge": {
+      "repository": "https://github.com/NVIDIA-NeMo/Megatron-Bridge.git",
+      "commit": "fcbb6031103d0ca845c1a54d4fee55ecfcca17b6",
+      "expected_candidate_tree": "b1a4a3adaa768ae6c92bcf253804eff6782bae57",
+      "candidate_patch_series": [
+        "patches/Megatron-Bridge.patch"
+      ],
+      "candidate_patch_series_sha256": "9886613c34c533f6d3f5fcff5b715a2c31da756dd764031f021da721612fdb7b"
+    },
+    "Megatron-LM": {
+      "repository": "https://github.com/NVIDIA/Megatron-LM.git",
+      "commit": "ba7b5ebce12af60627a80985792a1449ce45f46c",
+      "expected_candidate_tree": "b474af269f03c7d8b1c190b3def18d4f4d5e7d10",
+      "candidate_patch_series": [
+        "patches/Megatron-LM.patch"
+      ],
+      "candidate_patch_series_sha256": "bda88a9b215403f8e68aaec5d957d31440cd0737c17b5c4a265450cf2224a53e"
+    },
+    "MindSpeed": {
+      "repository": "https://gitcode.com/Ascend/MindSpeed.git",
+      "commit": "83654268ad10020d332a40718eee1a49f9c5178c",
+      "expected_candidate_tree": "8bd9499deadc1486dca4198a1cab05d3a2e20e9e",
+      "candidate_patch_series": [
+        "patches/MindSpeed.patch"
+      ],
+      "candidate_patch_series_sha256": "588412263cef5fa96fee22ca765ebf1eea85d0954325733f1ccde72fc3cb3d51"
+    },
+    "TransformerEngineNPU": {
+      "repository": "https://gitcode.com/Ascend/TransformerEngineNPU.git",
+      "commit": "87b4ded237b18cddb87aecb57c366016766411a4",
+      "expected_candidate_tree": "d3c72e18f7793157fee12bc6905d067954e78baa",
+      "candidate_patch_series": [
+        "patches/TransformerEngineNPU.patch"
+      ],
+      "candidate_patch_series_sha256": "a713aecd620088afd8870e3b7e2bdf667bf566091cd9c118b75ae03dca3e4606"
+    },
+    "MindSpeed-Ops": {
+      "repository": "https://gitcode.com/Ascend/MindSpeed-Ops.git",
+      "commit": "d8a496617404245c02d2f91fb65fafffda9072dd",
+      "expected_candidate_tree": "fba98aa0ba48e6f6529c815518cda9c206c17f32"
+    },
+    "MegatronAdaptor": {
+      "repository": "https://gitcode.com/Ascend/MegatronAdaptor.git",
+      "commit": "76688321d3cd26759ce714f4c7eb612d787ae232",
+      "expected_candidate_tree": "0b15e702cea7b18825ef21afcb8fdd9207d4f02f"
+    },
+    "vllm": {
+      "repository": "https://github.com/vllm-project/vllm.git",
+      "commit": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
+      "historical_head": "d7b4b4aeadb97cdc73267ba0478198c5406de832",
+      "commits_above_public_base": 1,
+      "tracked_worktree_paths_above_historical_head": 1,
+      "expected_candidate_tree": "bbd76bef90363cf6e2ef9bd11bb9c498a115014b",
+      "candidate_patch_series": [
+        "patches/vllm.patch"
+      ],
+      "candidate_patch_series_sha256": "e2a33b9870f2e71ea8e21446be3db040ca48e940e03538b7118797895028589e"
+    },
+    "vllm-ascend": {
+      "repository": "https://github.com/vllm-project/vllm-ascend.git",
+      "commit": "44fed47b2f18be184228063ca630348becea547e",
+      "historical_head": "0d3d0a201072335f9a615cefc66834cc80d3daa9",
+      "commits_above_public_base": 8,
+      "committed_paths_above_public_base": 71,
+      "tracked_worktree_paths_above_historical_head": 16,
+      "expected_candidate_tree": "5b7a45c64b67c9678605c055278cc20baa82485b",
+      "candidate_patch_series": [
+        "patches/vllm-ascend.patch"
+      ],
+      "candidate_patch_series_sha256": "e71e530a0b7d044aaf81ea023b3615e811cc3fe40ec4b67123e5acf16a375282"
+    }
+  },
+  "legacy_image": {
+    "local_image_id": "sha256:1487b4fc188ca9a8a65dd67eee48fda7587203a17f4f62c61c604d7681fe6c5e",
+    "public_registry_digest": null
+  },
+  "runtime_validated": false,
+  "source_candidate_sha256": "cc41747015d5e418b9c9768d6da0d18824d1e6fe821634ccc64b5b53794da240"
+}
