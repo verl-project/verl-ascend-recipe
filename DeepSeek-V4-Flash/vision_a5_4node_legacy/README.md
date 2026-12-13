@@ -42,15 +42,18 @@ export LEGACY_PYTHONPATH="$VERL_DIR:$bridge:$third_party/Megatron-LM:$third_part
 
 ## 2. 准备模型和数据
 
-按预发布的输入准备包构建 Processor，并转换完整 BF16 权重。将示例路径替换为实际目录。完整 BF16 权重约 609 GB，转换时请预留量化源权重的空间。
+按[公开输入准备包](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1)内的说明构建 Processor 和 BF16 权重。需要预检时，从解压后的准备包运行 `python check_checkpoint.py /path/to/bf16-model`。启动器也会检查模型配置和 48 个分片是否齐全。
+
+使用已有的 veRL 格式 Geo3K 数据，或下载[固定版本的原始数据](https://huggingface.co/datasets/hiyouga/geometry3k/tree/fd21e533e1e50d0662a2bf7b223e60511bd5f8b7)。将两个 Parquet 文件放入 `geo3k-raw/data/`，再运行固定 veRL 版本自带的预处理脚本。将下列路径换成实际目录。
 
 ```bash
+# 已有 veRL 格式数据时，跳过预处理，直接设置 TRAIN_FILE 和 VAL_FILE。
+python "$VERL_DIR/examples/data_preprocess/geo3k.py" \
+  --local_dataset_path "$PWD/geo3k-raw" --local_dir "$PWD/geo3k"
+export TRAIN_FILE="$PWD/geo3k/train.parquet"
+export VAL_FILE="$PWD/geo3k/test.parquet"
 export MODEL_PATH=/shared/models/dsv4-vision-bf16
 export PROCESSOR_DIR=/shared/models/dsv4-vision-processor
-python check_safetensors_checkpoint.py "$MODEL_PATH"
-bash prepare_geo3k.sh "$VERL_DIR" "$PWD/geo3k"
-export TRAIN_FILE="$PWD/geo3k/prepared/train.parquet"
-export VAL_FILE="$PWD/geo3k/prepared/test.parquet"
 ```
 
 ## 3. 启动四机任务
