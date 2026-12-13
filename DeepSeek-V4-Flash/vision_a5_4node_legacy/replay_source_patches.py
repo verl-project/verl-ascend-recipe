@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -66,14 +67,29 @@ def replay(sources, patches_by_repo, output):
         print(repo, pin["commit"], tree, flush=True)
 
 
+def run(archive, output):
+    lock = Path(__file__).with_name("source-lock.json")
+    manifest = json.loads(lock.read_text(encoding="utf-8"))
+    patches = verify(manifest, archive)
+    print(f"Verified {len(patches)} source pins and {sum(map(len, patches.values()))} patches", flush=True)
+    if output is not None:
+        replay(manifest["sources"], patches, output)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("manifest", type=Path)
-    parser.add_argument("archive", type=Path)
+    parser.add_argument("--archive", type=Path, help="Local source patch archive. With no --output, only verify it.")
     parser.add_argument("--output", type=Path, help="New directory for anonymous source fetch and patch replay")
     options = parser.parse_args()
-    manifest = json.loads(options.manifest.read_text(encoding="utf-8"))
-    patches = verify(manifest, options.archive)
-    print(f"Verified {len(patches)} source pins and {sum(map(len, patches.values()))} patches", flush=True)
-    if options.output:
-        replay(manifest["sources"], patches, options.output)
+    if options.output is None and options.archive is None:
+        parser.error("provide --output to replay the patches, or --archive to verify a local archive")
+    if options.output is not None and (options.output.exists() or options.output.is_symlink()):
+        parser.error(f"choose a new source directory: {options.output}")
+    if options.archive is not None:
+        run(options.archive, options.output)
+    else:
+        release = "https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/download/c05-post4-draft-inputs-v1"
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "c05-post4-source-patches.zip"
+            subprocess.run(["curl", "-fsSL", f"{release}/{archive.name}", "-o", str(archive)], check=True)
+            run(archive, options.output)
