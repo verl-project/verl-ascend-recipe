@@ -7,7 +7,7 @@
 | `baseline50` | 每 10 步 | 关闭保存和恢复，对照历史前 50 步。保留历史配置的 100 步上限 |
 | `checkpoint` | 每 5 步 | 每 20 步保存，默认关闭恢复 |
 
-训练使用固定版本 veRL 的默认 Geo3K 奖励、batch 64、每题采样 8 次。原始版本和指标见 [验证记录](validation.json)。
+训练使用固定版本 veRL 的默认 Geo3K 奖励、batch 64、每题采样 8 次。原始版本和指标见 [验证记录](#验证)。
 
 ### Geo3K 奖励与历史基线的差异
 
@@ -24,7 +24,7 @@ python3 replay_source_patches.py --output "$PWD/sources"
 export VERL_DIR="$PWD/sources/verl"
 ```
 
-从同一个预发布下载以下两个 IE3 wheel。环境配置和构建记录见 [验证记录](validation.json)。自行构建时使用 [A5 CMake 兼容补丁](../patch/A5/vllm-ascend-a5-post4-cmake.patch)。
+从同一个预发布下载以下两个 IE3 wheel。环境配置和构建记录见 [验证记录](#验证)。自行构建时使用 [A5 CMake 兼容补丁](../patch/A5/vllm-ascend-a5-post4-cmake.patch)。
 
 ```bash
 CORE_WHEEL=vllm-0.30.0+empty-cp312-cp312-linux_aarch64.whl
@@ -89,6 +89,11 @@ python ../examples/launch_dsv4_vision_a5_grpo.py --profile baseline50 --launch
 
 ## 验证
 
-- 公开源码树已重放；Processor 已通过固定 veRL 的视觉输入检查；两份 IE3 wheel 已在 post4 CPU 容器中配对加载。
-- 切换奖励前，两个 profile 已通过 Hydra 配置对照。切换后，启动参数对照确认仅移除了自定义奖励配置。
-- 历史四机实验的 Step 50 Actor/Rollout Pearson 为 0.9980226159。公开镜像运行、完整 BF16 权重加载及最终入口的四机指标对照仍待执行。
+| 历史四机实验 | Actor/Rollout Pearson | 保存与评测 |
+| --- | ---: | --- |
+| checkpoint | Step 19，0.9975802302 | 每 5 步评测，已保存 Step 20 checkpoint |
+| baseline50 | Step 50，0.9980226159 | 每 10 步评测，关闭 checkpoint 保存 |
+
+- CPU 已通过公开源码补丁重放、固定 veRL 的 Geo3K 视觉输入检查、两个 profile 的 Hydra 配置对照，以及两份 IE3 wheel 的配对导入和 `npu_hc_post` 注册。
+- 公开候选镜像固定为 `quay.io/ascend/vllm-ascend@sha256:9d9f92deae77ad3a71081b3b7a6d087751c8856f0a777ffaf29ee6f58949e25a`。镜像运行、A5 原生算子执行、完整 BF16 加载及使用默认奖励的四机 50 步指标对照仍待实测。
+- 历史源码版本、脚本指纹和 wheel 构建记录见[完整验证记录](https://github.com/RiceOnlyPig/verl-ascend-recipe/blob/d8b7a95b104e3bc467d16c62dc90aa026b16eda8/DeepSeek-V4-Flash/vision_a5_4node_legacy/validation.json)。
