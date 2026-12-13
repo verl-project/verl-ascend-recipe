@@ -25,7 +25,6 @@ INPUTS = (
     "PROCESSOR_DIR",
     "TRAIN_FILE",
     "VAL_FILE",
-    "REWARD_FILE",
     "OUTPUT_ROOT",
     "EXTENSIONS_DIR",
     "HC_POST_LIBRARY",
@@ -38,8 +37,6 @@ INPUTS = (
 
 def plan(example=False, output_override=None, *, profile="checkpoint"):
     values = {key: os.environ.get(key, "") for key in INPUTS}
-    if not values["REWARD_FILE"]:
-        values["REWARD_FILE"] = str(ROOT / "dsv4_vision_geo3k_accuracy_reward.py")
     if example:
         values = {key: "/legacy/" + key.lower() for key in INPUTS}
         values.update(RAY_ADDRESS="192.0.2.10:26950", COMM_IFACE="eth0")
@@ -97,7 +94,7 @@ def check_files(values):
     shards = set(index["weight_map"].values())
     if len(shards) != 48 or not all((model / shard).is_file() for shard in shards):
         raise ValueError("Expected all 48 checkpoint shards")
-    for path in [Path(values[key]) for key in ("TRAIN_FILE", "VAL_FILE", "REWARD_FILE", "HC_POST_LIBRARY")] + [
+    for path in [Path(values[key]) for key in ("TRAIN_FILE", "VAL_FILE", "HC_POST_LIBRARY")] + [
         Path(values["PROCESSOR_DIR"]) / "processor_config.json",
         Path(values["VERL_DIR"]) / "verl/trainer/main_ppo.py",
     ]:

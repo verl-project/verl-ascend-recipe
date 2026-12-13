@@ -1,13 +1,19 @@
 # DeepSeek-V4 Flash Vision 四机 A5 GRPO
 
-复现 c05 四机基线。训练使用 Megatron PP4 和非 THD BSHD，Rollout 使用 IE3 vLLM 0.30.0、TP1/DP32/EP32、BF16 KV 和 sleep level 2。环境为 CANN 9.2.0、torch-npu 2.10.0.post4 和 Transformers 5.14.1。
+沿用 c05 四机基线的训练与推理配置。训练使用 Megatron PP4 和非 THD BSHD，Rollout 使用 IE3 vLLM 0.30.0、TP1/DP32/EP32、BF16 KV 和 sleep level 2。环境为 CANN 9.2.0、torch-npu 2.10.0.post4 和 Transformers 5.14.1。
 
 | Profile | 评测 | Checkpoint |
 | --- | --- | --- |
 | `baseline50` | 每 10 步 | 关闭保存和恢复，对照历史前 50 步。保留历史配置的 100 步上限 |
 | `checkpoint` | 每 5 步 | 每 20 步保存，默认关闭恢复 |
 
-训练使用 [Geo3K 纯准确率奖励](../examples/dsv4_vision_geo3k_accuracy_reward.py)、batch 64、每题采样 8 次。原始版本和指标见 [验证记录](validation.json)。
+训练使用固定版本 veRL 的默认 Geo3K 奖励、batch 64、每题采样 8 次。原始版本和指标见 [验证记录](validation.json)。
+
+### Geo3K 奖励与历史基线的差异
+
+默认奖励为 **90% 答案准确率 + 10% 格式分**。历史 c05 四机基线只取同一个答案判分器的准确率。答对但格式不通过时，默认得 0.9，历史基线得 1.0。答错但格式通过时，默认得 0.1，历史基线得 0.0。 [固定版本的 veRL Geo3K 实现](https://github.com/verl-project/verl/blob/5b550b0c3dad8c7bb7aab834a3fe195f8cdfc517/verl/utils/reward_score/geo3k.py)
+
+本 recipe 保留历史训练配置的其他参数。更换奖励后，训练奖励和由此产生的更新轨迹可能变化。历史奖励和后续训推指标仅供参考，使用默认奖励的四机指标需重新测量。
 
 ## 1. 准备源码和运行环境
 
@@ -81,5 +87,5 @@ python ../examples/launch_dsv4_vision_a5_grpo.py --profile baseline50 --launch
 ## 验证
 
 - 公开源码树已重放；Processor 已通过固定 veRL 的视觉输入检查；两份 IE3 wheel 已在 post4 CPU 容器中配对加载。
-- 两个 profile 已通过 Hydra 配置对照，精简前后的训练参数相同。
+- 切换奖励前，两个 profile 已通过 Hydra 配置对照。切换后，启动参数对照确认仅移除了自定义奖励配置。
 - 历史四机实验的 Step 50 Actor/Rollout Pearson 为 0.9980226159。公开镜像运行、完整 BF16 权重加载及最终入口的四机指标对照仍待执行。
