@@ -2,13 +2,52 @@
 
 使用 verl 编排 GRPO，FSDPTurbo 负责 actor 和 reference，vLLM 与 vLLM-Ascend 负责 rollout。示例基于 `qwen4-rl-6645`，面向含 PLE 的 `qwen4_moe` 文本训练，默认单机 8 个可见 NPU 逻辑设备。
 
-[四仓技术说明](docs/patches.md) · [镜像与依赖](docs/images.md) · [训推一致性检查](docs/zero_mismatch.md) · [性能统计](docs/performance.md)
+[A5 实测结果](#a5-实测结果) · [安装与自检](#2-安装与自检) · [四仓技术说明](docs/patches.md) · [镜像与依赖](docs/images.md) · [训推一致性检查](docs/zero_mismatch.md) · [性能统计](docs/performance.md)
 
-**验证范围**　已核对四仓补丁、Git 树和 CPU 测试。并行配置源自 A5，A3 提供镜像与部署入口。两个平台均需在目标设备上验证原生扩展、TextGR 和端到端训练。
+## A5 实测结果
+
+在一台配备 8 张 Ascend 950DT 的 ARM64 服务器上，使用 [`745d2df`](https://github.com/xssty123/verl-ascend-recipe/tree/745d2dfab0be00703f40dab97ec41861cb2b3385/Qwen4-35B-A3B) 和本目录的 [Python TextGR 分块实现](ops/q4_textgr_chunks.py)，连续完成 **197 个 GRPO 训练步**。任务计划运行 500 步，在第 198 步 rollout 后收到 `SIGTERM`。以下结果只统计第 1–197 步。A3 仅核验了镜像及其构建记录，尚未完成训练验证。
+
+### DAPO-Math-17K 训练与 AIME 2025 评测
+
+每步取 16 条 prompt，每条采样 5 个回答，197 步共生成 15,760 个训练回答。训练使用的[数学评分函数](https://github.com/verl-project/verl/blob/a36088ec1cc5d5d7c5752876ce67df1a54da1adb/verl/experimental/reward_loop/reward_score/math_dapo.py#L252-L282)对正确回答给 +1，错误回答给 −1。下图仅在统计时换算为**答对 1 分、答错 0 分**，每步判对率为 `(critic/rewards/mean + 1) / 2`。深色线取当前步及前 9 步的平均值。
+
+![DAPO 回答判对率及 10 步移动平均，前 10 步为 28.63%，最后 10 步为 65.75%](docs/images/dapo-reward-197-steps.png)
+
+| 统计区间 | 答对数 / 训练回答数 | 判对率 |
+| --- | ---: | ---: |
+| 第 1–10 步 | 229 / 800 | 28.63% |
+| 第 188–197 步 | 526 / 800 | 65.75% |
+| 第 1–197 步 | 8,684 / 15,760 | 55.10% |
+
+AIME 2025 固定使用同一组 30 道题，每题贪心生成一次。按验证文件中的 `acc` 统计，训练前及每 10 步评测一次，共 20 轮。第 197 步没有单独评测。
+
+| AIME 2025 评测 | 答对题数 | 正确率 |
+| --- | ---: | ---: |
+| 训练前 | 10 / 30 | 33.33% |
+| 第 120 步（最高） | 15 / 30 | 50.00% |
+| 第 190 步（最后一次） | 13 / 30 | 43.33% |
+
+### 训推一致性与耗时
+
+对已完成步的落盘证据运行 [check_evidence.py](check_evidence.py)，仅比较 `response_mask` 有效位置的 FP32 位模式。两组各覆盖 23,274,019 个回答 token，8 个 rank 各有 1,970 份 update 记录。
+
+| 比较对象 | 证据文件数 | 逐位不一致的 token 数 | 最大绝对误差 |
+| --- | ---: | ---: | ---: |
+| rollout 与 actor 独立重算的 old log-prob | 197 | 0 | 0 |
+| old 与 update 前向的 log-prob | 15,760 | 0 | 0 |
+
+| 统计区间 | 平均单步耗时 | 区间吞吐（tokens/s/卡） |
+| --- | ---: | ---: |
+| 第 1–197 步 | 189.84 s | 86.16 |
+| 第 2–197 步（排除首步） | 189.24 s | 86.38 |
+| 第 188–197 步 | 185.24 s | 80.47 |
+
+本次运行开启 `MODE=exact`，包含证据采集开销。区间吞吐按 prompt 与回答的总 token 数除以累计 `perf/time_per_step` 和 8 张卡计算。周期验证单独计时。以上结果限于本次配置，未对比原生 TextGR 封装的性能。
 
 ## Required `verl` version
 
-在 verl 基线 `a36088ec1cc5d5d7c5752876ce67df1a54da1adb` 上应用 [verl.patch](patch/verl.patch)，并配套使用下表的三份补丁。四仓基线和打补丁后的 Git 树均由 [REQUIRED_VERL.txt](REQUIRED_VERL.txt) 锁定。根目录的 `install_verl.sh` 只安装 verl 基线，完整部署请使用本目录的 [install.sh](install.sh)。
+在 verl 基线 `a36088ec1cc5d5d7c5752876ce67df1a54da1adb` 上应用 [verl.patch](patch/verl.patch)，并配套使用下表的三份补丁。四仓基线和打补丁后的 Git 树均由 [REQUIRED_VERL.txt](REQUIRED_VERL.txt) 锁定。根目录的 `install_verl.sh` 只安装 verl 基线，完整部署请按[安装与自检](#2-安装与自检)分阶段使用本目录的 [install.sh](install.sh)。
 
 | 仓库 | 补丁基线 | 累计补丁 | 6645 原始快照 |
 | --- | --- | --- | --- |
@@ -17,13 +56,13 @@
 | vLLM | `65ada0c40e` | [vllm.patch](patch/vllm.patch) | [7fb9e6c](https://github.com/xssty123/verl-ascend-recipe/commit/7fb9e6cdcdcef4dcc9460c3dc272f8297563006d) |
 | vLLM-Ascend | `ba13f3affd` | [vllm_ascend.patch](patch/vllm_ascend.patch) | [4194a38](https://github.com/xssty123/verl-ascend-recipe/commit/4194a381feec5d1a3f07b24c55560a5c32fe5274) |
 
-原始快照用于追溯改动来源。这里的补丁已统一模块命名和代码格式，安装时请从表中的基线开始。旧工作目录中的模块名和 Git 树会与当前版本不匹配，请新建工作目录。
+原始快照用于追溯来源。本目录已统一模块命名和代码格式，请在新的工作目录中从表中基线应用补丁。
 
 [单机启动脚本](examples/run_qwen4_35b_a3b_fsdp_turbo.sh)通过 [env.sh](env.sh) 同时加载四仓源码。训练和推理会共用部分算子与布局代码，具体调用关系见[四仓技术说明](docs/patches.md)。
 
 ## 1. 选择镜像并启动容器
 
-按设备选择一个镜像。两者均提供 `linux/arm64` 和 `linux/amd64`。见[拉取命令、镜像摘要和依赖表](docs/images.md)。
+按服务器型号选择一个镜像。两款镜像均有 `linux/arm64` 和 `linux/amd64` 构建。实测使用 A5 ARM64，镜像摘要和依赖清单见[镜像与安装指导](docs/images.md)。
 
 ```bash
 # A5
@@ -33,65 +72,30 @@ IMAGE=quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a5-openeuler
 docker pull "$IMAGE"
 ```
 
-两款镜像的构建记录均为 CANN `9.3.0.P253`、torch `2.10.0+cpu`、torch-npu `2.10.0.post7`、triton-ascend `3.6.0.post2`。以容器实际安装版本为准。安装脚本保留现有 NPU 软件栈，复用镜像编译的 vLLM 和 vLLM-Ascend 原生扩展。
-
-以下示例在包含本目录的仓库根目录执行，假设宿主机已配置 Ascend Docker Runtime，已分配空闲设备 0–7。将 `INPUT_DIR` 改为存放模型和数据的路径。按机器配置调整共享内存大小。A3 需按逻辑设备编号分配，A5 950DT 还要映射 UB 设备。
-
-```bash
-INPUT_DIR=/path/to/inputs
-mkdir -p "$HOME/q4-work"
-devices=()
-if [[ "$IMAGE" == *-a5-* ]]; then
-    devices+=(--device /dev/ummu --device /dev/uburma)
-    devices+=(-v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool:ro)
-fi
-docker run -it --rm --runtime=ascend --shm-size=128g \
-    -e ASCEND_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 "${devices[@]}" \
-    -v "$PWD:/recipe:ro" -v "$INPUT_DIR:/inputs:ro" \
-    -v "$HOME/q4-work:/work" "$IMAGE" bash
-```
+从仓库根目录按[容器启动示例](docs/images.md#启动容器)挂载仓库、模型和数据。以下命令约定容器内 `/recipe` 指向仓库根目录，`/inputs` 存放模型和数据，`/work` 用来保存源码、日志和证据。
 
 ## 2. 安装与自检
 
-以下命令在容器内执行。先按镜像实际安装目录加载 CANN 和 ATB。工作目录路径应简短且不含空格。
+本次 A5 验证在新容器内创建了可访问系统包的独立 venv，按 **vLLM → vLLM-Ascend → verl → FSDPTurbo** 顺序安装。前两仓使用已打补丁的独立副本重新构建。请按[完整 A5 安装步骤](docs/images.md#a5-安装步骤)执行，完成自检后再进入第 3 节。
 
-```bash
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-ir=/usr/local/Ascend/cann-9.3.0/share/info/ascendnpu-ir/bin/set_env.sh
-if [[ -f "$ir" ]]; then source "$ir"; fi
-source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
-export LD_LIBRARY_PATH="/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-npu-smi info
-export RECIPE_DIR=/recipe/Qwen4-35B-A3B
-export WORKSPACE_DIR=/work/q4-6645
-```
+| 组件 | 本次 A5 环境的处理 |
+| --- | --- |
+| Python / CANN | Python `3.12.13`，CANN `9.3.0.P253` |
+| torch / torch-npu / triton-ascend | 沿用镜像的 `2.10.0+cpu` / `2.10.0.post7` / `3.6.0.post2` |
+| Transformers | 从镜像的 `5.19.0` 升至 `5.26.0`，以加载 `transformers.models.qwen4_moe` |
+| 训练依赖 | NumPy `2.5.5`，Ray `2.48.0`，TransferQueue `0.1.12`，tensordict `0.10.0`，PyArrow `24.0.0` |
+| TorchCodec | 安装 FFmpeg 开发包后，从 `v0.10.0` 源码编译 ARM64 CPU 版本并验证解码 |
 
-### 选择 TextGR 实现
+这些版本记录了本次可运行的组合。部分包的 Transformers 和 NumPy 版本声明仍有冲突，详见[版本差异与排查](docs/images.md#版本差异与排查)。在原始推理镜像中，仅执行 `INSTALL_TRAINING_DEPS=1 bash install.sh` 会保留缺少 `qwen4_moe` 的 Transformers，也不会重编译 vLLM-Ascend。
 
-默认使用[本目录的 Python 参考实现](ops/q4_textgr_chunks.py)，在序列维以 128 行分块调用 CANN TextGatedResidual。它依赖容器提供 `cann_ops_transformer` 的前向和反向算子。CPU 测试仅覆盖分块和返回值拼接，尚未验证与原生扩展的数值和性能等价性。
+### TextGR 实现
 
-复用已有原生实现时，在运行安装脚本前设置下列变量之一。应只加载可信且与当前 Python、PyTorch、CANN 和硬件匹配的文件。本目录不分发原生源码或二进制。
+本次使用默认的 [Python 实现](ops/q4_textgr_chunks.py)，无需额外的 `q4_textgr_chunks.so`。它在序列维以 128 行分块调用 CANN TextGatedResidual，依赖 `cann_ops_transformer` 提供前向和反向算子。
 
-- `TEXTGR_SO` 指向已有 `q4_textgr_chunks.so` 的绝对路径。
-- `TEXTGR_SOURCE_ROOT` 指向独立可写目录，包含 `scripts/build_textgr_chunks.py` 和 `scripts/q4_textgr_chunks.cpp`。安装脚本会在该目录下构建 `runtime/q4_textgr_chunks/q4_textgr_chunks.so`。
+如需对照可信的原生封装，请在[运行时自检](docs/images.md#运行时自检)前设置以下变量之一。切换实现时使用新的工作目录。本仓库不分发原生封装源码或二进制。
 
-### 安装四仓
-
-基础推理镜像可用独立虚拟环境补装 verl 训练依赖，沿用镜像的系统包。已有训练依赖时，可直接运行 `bash "$RECIPE_DIR/install.sh"`，默认不调用 pip。
-
-```bash
-python3 -m venv --system-site-packages "$WORKSPACE_DIR/venv"
-source "$WORKSPACE_DIR/venv/bin/activate"
-INSTALL_TRAINING_DEPS=1 bash "$RECIPE_DIR/install.sh"
-```
-
-也可以按 [verl 原始依赖安装后手动恢复 triton-ascend](docs/images.md#可选方式按-verl-依赖安装后手动恢复-triton)。两种方式任选一种。
-
-脚本会检查所有补丁再应用，核对 Git 树，在工作目录内链接镜像产物，并检查实际导入路径、硬件类型和算子注册。成功后把运行环境写入 `$WORKSPACE_DIR/environment.json`。请在相同容器和解释器下启动训练。不要在安装前加载本目录的 `env.sh`。
-
-- 已有本地 Git 镜像时，设置 `LOCAL_REPOS_DIR`，其下应有 `verl/`、`FSDPTurbo/`、`vllm/` 和 `vllm-ascend/`，包含表中基线。
-- 只检查源码可用 `bash "$RECIPE_DIR/install.sh" --source-only`，无需 NPU。之后在目标环境用 `--runtime-only` 补做运行时安装与自检。脚本拒绝覆盖已有源码目录。
-- 如需在 CPU 上检查启动参数和证据统计，可在源码准备后，用装有 torch、pytest、hydra-core 的 Python 执行 `python3 -m pytest -q "$RECIPE_DIR/test_recipe.py"`。
+- `TEXTGR_SO` 指向与当前 Python、PyTorch、CANN 及硬件匹配的 `q4_textgr_chunks.so` 绝对路径。
+- `TEXTGR_SOURCE_ROOT` 指向包含 `scripts/build_textgr_chunks.py` 和 `scripts/q4_textgr_chunks.cpp` 的独立可写目录。脚本会在该目录下生成 `runtime/q4_textgr_chunks/q4_textgr_chunks.so`。
 
 ## 3. 准备权重与数据
 
@@ -105,7 +109,7 @@ INSTALL_TRAINING_DEPS=1 bash "$RECIPE_DIR/install.sh"
 
 ## 4. 启动训练
 
-默认 actor 和 reference 均为 FSDP=8、EP=8、PLE VP=8、CP=1。rollout 为 TP=4、PP=1。每步 16 条 prompt，每条采样 5 个回答，prompt 和 response 上限分别为 1024 和 2048 tokens。使用 GRPO 和 actor KL loss，系数为 0.01。
+本次使用默认并行配置，actor 和 reference 均为 FSDP=8、EP=8、PLE VP=8、CP=1。rollout 为 TP=4、PP=1。每步 16 条 prompt，每条采样 5 个回答，prompt 和 response 上限分别为 1024 和 2048 tokens。使用 GRPO 和 actor KL loss，系数为 0.01，学习率为 `1e-6`。训练数据按原顺序读取，每卡每个 micro-batch 处理 1 条序列。
 
 ```bash
 export MODEL_PATH=/inputs/Qwen4-35B-A3B
@@ -117,10 +121,15 @@ bash "$RUN" --dry-run
 TOTAL_TRAINING_STEPS=1 bash "$RUN"
 ```
 
-`--dry-run` 只检查路径、模型配置并打印命令。正式运行会启动本地 Ray，默认训练 10 步，关闭验证、保存 checkpoint 和 profiling。验证集路径仍需可读。需要周期验证时可用以下命令。
+`--dry-run` 只检查路径、模型配置并打印命令。正式运行会启动本地 Ray，默认训练 10 步，不做验证、不保存 checkpoint、不开启 profiling。验证集路径仍需可读。
+
+下面是本次 A5 实测的长跑参数。训练前先做一次 AIME 评测，此后每 10 步评测一次。
+
+**长跑注意**　示例沿用 `trainer.save_freq=-1` 和 `trainer.resume_mode=disable`，中断后没有可恢复的 checkpoint。如果需要断点续训，请在启动前规划存储并配置保存和恢复策略。
 
 ```bash
-TOTAL_TRAINING_STEPS=200 bash "$RUN" trainer.val_before_train=True trainer.test_freq=10
+MODE=exact TOTAL_TRAINING_STEPS=500 FAIL_ON_NONZERO=0 EXPERIMENT_NAME=qwen4-pr225-500steps-exact \
+    bash "$RUN" trainer.val_before_train=True trainer.test_freq=10
 ```
 
-每次运行都会在 `$WORKSPACE_DIR/runs/` 下创建独立目录，保存启动脚本、解析后的命令、环境记录和实时日志。进一步检查请参阅[训推一致性](docs/zero_mismatch.md)与[耗时和吞吐统计](docs/performance.md)。
+`exact` 模式会保存 prompt、回答 token 和部分权重。请限制证据目录的访问权限。每次运行都会在 `$WORKSPACE_DIR/runs/` 下创建独立目录，保存启动脚本、解析后的命令、环境记录和实时日志。进一步检查请参阅[训推一致性](docs/zero_mismatch.md)与[耗时和吞吐统计](docs/performance.md)。
