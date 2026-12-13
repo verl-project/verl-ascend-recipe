@@ -7,7 +7,7 @@
 | `baseline50` | 每 10 步 | 关闭保存和恢复，对照历史前 50 步。保留历史配置的 100 步上限 |
 | `checkpoint` | 每 5 步 | 每 20 步保存，默认关闭恢复 |
 
-训练使用 Geo3K 纯准确率奖励、batch 64、每题采样 8 次。原始版本和指标见 [验证记录](validation.json)。
+训练使用 [Geo3K 纯准确率奖励](../examples/dsv4_vision_geo3k_accuracy_reward.py)、batch 64、每题采样 8 次。原始版本和指标见 [验证记录](validation.json)。
 
 ## 1. 准备源码和运行环境
 
@@ -18,7 +18,7 @@ python3 replay_source_patches.py --output "$PWD/sources"
 export VERL_DIR="$PWD/sources/verl"
 ```
 
-从同一个预发布下载以下两个 IE3 wheel。环境配置和构建记录见 [验证记录](validation.json)。自行构建时使用 [A5 CMake 兼容补丁](vllm-ascend-a5-post4-cmake.patch)。
+从同一个预发布下载以下两个 IE3 wheel。环境配置和构建记录见 [验证记录](validation.json)。自行构建时使用 [A5 CMake 兼容补丁](../patch/A5/vllm-ascend-a5-post4-cmake.patch)。
 
 ```bash
 CORE_WHEEL=vllm-0.30.0+empty-cp312-cp312-linux_aarch64.whl
@@ -72,11 +72,11 @@ export RAY_NODE_IPS=192.0.2.10,192.0.2.11,192.0.2.12,192.0.2.13
 export EXTENSIONS_DIR=/shared/dsv4/extensions/run-01
 export OUTPUT_ROOT=/shared/dsv4/runs/run-01
 
-python launch_grpo.py --profile baseline50 --check-config
-python launch_grpo.py --profile baseline50 --launch
+python ../examples/launch_dsv4_vision_a5_grpo.py --profile baseline50 --check-config
+python ../examples/launch_dsv4_vision_a5_grpo.py --profile baseline50 --launch
 ```
 
-[启动参数](grpo_overrides.txt) 保留原基线的训练、Rollout、HCCL／TransferQueue 和数值对齐设置。`--example` 可查看启动参数示例，`--dry-run` 可预览实际参数。
+[启动参数](../examples/dsv4_vision_a5_grpo_overrides.txt) 保留原基线的训练、Rollout、HCCL／TransferQueue 和数值对齐设置。`--example` 可查看启动参数示例，`--dry-run` 可预览实际参数。
 
 ## 验证
 

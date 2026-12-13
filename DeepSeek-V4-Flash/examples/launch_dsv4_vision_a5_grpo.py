@@ -39,7 +39,7 @@ INPUTS = (
 def plan(example=False, output_override=None, *, profile="checkpoint"):
     values = {key: os.environ.get(key, "") for key in INPUTS}
     if not values["REWARD_FILE"]:
-        values["REWARD_FILE"] = str(ROOT / "geo3k_accuracy_reward.py")
+        values["REWARD_FILE"] = str(ROOT / "dsv4_vision_geo3k_accuracy_reward.py")
     if example:
         values = {key: "/legacy/" + key.lower() for key in INPUTS}
         values.update(RAY_ADDRESS="192.0.2.10:26950", COMM_IFACE="eth0")
@@ -56,11 +56,11 @@ def plan(example=False, output_override=None, *, profile="checkpoint"):
     if steps < 1:
         raise ValueError("TRAINING_STEPS must be positive")
     values.update(TRAINING_STEPS=str(steps), RUN_TOKEN="example-run" if example else str(uuid.uuid4()))
-    lines = (ROOT / "grpo_overrides.txt").read_text(encoding="utf-8").splitlines()
+    lines = (ROOT / "dsv4_vision_a5_grpo_overrides.txt").read_text(encoding="utf-8").splitlines()
     if profile == "baseline50":
         keys = {line.partition("=")[0] for line in lines}
         if BASELINE_50_OVERRIDES.keys() - keys:
-            raise ValueError("The baseline50 profile no longer matches grpo_overrides.txt")
+            raise ValueError("The baseline50 profile no longer matches dsv4_vision_a5_grpo_overrides.txt")
         for index, line in enumerate(lines):
             key = line.partition("=")[0]
             if key in BASELINE_50_OVERRIDES:
@@ -174,7 +174,7 @@ def main():
     output = Path(values["OUTPUT_ROOT"])
     if output.exists():
         raise ValueError(f"Choose a fresh output directory: {output}")
-    cluster_probe = "import sys; from launch_grpo import check_cluster; check_cluster(sys.argv[1])"
+    cluster_probe = "import sys; from launch_dsv4_vision_a5_grpo import check_cluster; check_cluster(sys.argv[1])"
     subprocess.run([sys.executable, "-c", cluster_probe, values["RAY_ADDRESS"]], env=env, cwd=ROOT, check=True)
     output.mkdir(parents=True)
     make_run_dirs(output)
