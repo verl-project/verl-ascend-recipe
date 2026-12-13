@@ -1,15 +1,15 @@
 {
-  "status": "minimal_verl_commercial_bridge_post4_candidate_pending_a5",
+  "status": "public_source_candidate_pending_a5",
   "recipe_runtime": "boundary05_ckptpp4",
   "sources": {
     "verl": {
       "repository": "https://github.com/verl-project/verl.git",
       "commit": "5b550b0c3dad8c7bb7aab834a3fe195f8cdfc517",
-      "expected_candidate_tree": "c6beb0bca113cfceb1f7336a43b06192d2c92fdc",
+      "expected_candidate_tree": "b59315aa1ff20cdb6c930f6a049e21fb143c8f89",
       "candidate_patch_series": [
         "patches/verl.patch"
       ],
-      "candidate_patch_series_sha256": "6fe99b616599d983be211a88bdc06b401c3342e65aba2f16df58b51f758bfd1f"
+      "candidate_patch_series_sha256": "8bf6d02ed4454dc26458bbd05bd29adf8cb78d2112733a50982619027fe55c1c"
     },
     "MindSpeed-Bridge": {
       "repository": "https://gitcode.com/Ascend/MindSpeed-Bridge",
@@ -41,11 +41,11 @@
     "Megatron-Bridge": {
       "repository": "https://github.com/NVIDIA-NeMo/Megatron-Bridge.git",
       "commit": "fcbb6031103d0ca845c1a54d4fee55ecfcca17b6",
-      "expected_candidate_tree": "b1a4a3adaa768ae6c92bcf253804eff6782bae57",
+      "expected_candidate_tree": "01333be9afc56ae182fdd3a721872e137801f27f",
       "candidate_patch_series": [
         "patches/Megatron-Bridge.patch"
       ],
-      "candidate_patch_series_sha256": "9886613c34c533f6d3f5fcff5b715a2c31da756dd764031f021da721612fdb7b"
+      "candidate_patch_series_sha256": "6043319d140739a97ae8d15c02f33c94c168ea584bde0dd40855e2f133b726cb"
     },
     "Megatron-LM": {
       "repository": "https://github.com/NVIDIA/Megatron-LM.git",
@@ -103,11 +103,11 @@
       "commits_above_public_base": 8,
       "committed_paths_above_public_base": 71,
       "tracked_worktree_paths_above_historical_head": 16,
-      "expected_candidate_tree": "5b7a45c64b67c9678605c055278cc20baa82485b",
+      "expected_candidate_tree": "f3615363b5a57df930fdefff70f5284831ca63d9",
       "candidate_patch_series": [
         "patches/vllm-ascend.patch"
       ],
-      "candidate_patch_series_sha256": "e71e530a0b7d044aaf81ea023b3615e811cc3fe40ec4b67123e5acf16a375282"
+      "candidate_patch_series_sha256": "2f4a6e34b4697538cf2dc06e08fc55d3a060addab7b0375907e8bc44671b0978"
     }
   },
   "legacy_image": {
@@ -115,5 +115,5 @@
     "public_registry_digest": null
   },
   "runtime_validated": false,
-  "source_candidate_sha256": "cc41747015d5e418b9c9768d6da0d18824d1e6fe821634ccc64b5b53794da240"
+  "source_candidate_sha256": "1b0777184037e889976b5c526df95b140c29188e986faaa14030bc4030bd687f"
 }

@@ -2,9 +2,9 @@
 
 在已有旧容器和 c05 源码快照上复跑四机 GRPO。运行环境使用 IE3 vLLM 0.30.0、c05 的 vLLM Ascend 覆盖层、CANN 9.2.0 路径和 torch-npu 2.10.0.post4。环境身份见 runtime-lock.json。
 
-public-base-pins.json 固定当前源码候选的公开提交、补丁顺序与应用后的 Git 树。训练使用商发 MindSpeed-Bridge 26.3.0_v0.5.0 的固定提交及其六个 gitlink。推理沿用 IE3 的 vLLM 和 vLLM Ascend 公开基底及覆盖层。候选使用 Transformers 5.14.1。runtime-lock.json 记录历史运行的版本，用于对照。源码候选包含 13 份补丁。veRL 使用一份补丁，包括公开 Processor 加载兼容改动以及训练和权重同步所需修改，最终 Git tree 为 `c6beb0bca113cfceb1f7336a43b06192d2c92fdc`。
+public-base-pins.json 固定当前源码候选的公开提交、补丁顺序与应用后的 Git 树。训练使用商发 MindSpeed-Bridge 26.3.0_v0.5.0 的固定提交及其六个 gitlink。推理沿用 IE3 的 vLLM 和 vLLM Ascend 公开基底及覆盖层。候选使用 Transformers 5.14.1。runtime-lock.json 记录历史运行的版本，用于对照。源码候选包含 13 份补丁。veRL 使用一份补丁，包括公开 Processor 加载兼容改动以及训练和权重同步所需修改，公开分发包的最终 Git tree 为 `b59315aa1ff20cdb6c930f6a049e21fb143c8f89`。
 
-当前已验证源码重放、旧 post4 容器的训练侧 CPU 导入及新编译 IE3 wheel 的独立 CPU 安装。公共补丁和 wheel 分发、A5 原生算子执行及候选四机 50 步结果仍待验证。
+当前已验证公开源码包重放、旧 post4 容器的训练侧 CPU 导入及新编译 IE3 wheel 的独立 CPU 安装。wheel 分发、A5 原生算子执行及候选四机 50 步结果仍待验证。
 
 | 项目 | boundary05_ckptpp4 |
 | --- | --- |
@@ -22,7 +22,7 @@ overrides.txt 保留历史参数顺序和覆盖关系，包括固定分块 GEMM�
 
 ### 从固定公开版本准备源码和数据
 
-使用 Python 3.12、Git 和能够访问公开 Git 仓库的 Linux 环境。取得与 `public-base-pins.json` 中 SHA-256 一致的候选补丁包后执行以下命令。
+使用 Python 3.12、Git 和能够访问公开 Git 仓库的 Linux 环境。从 [A5 post4 源码与输入准备预发布](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1) 下载补丁包和 Processor 准备包。补丁包 SHA-256 由 `public-base-pins.json` 校验。准备包 README 提供 Processor 重建和 BF16 转换命令。在有 veRL Python 依赖的环境中执行以下命令。
 
 ```bash
 python replay_sources.py public-base-pins.json "$PATCH_ARCHIVE" --output "$PWD/sources"
@@ -35,7 +35,7 @@ python check_checkpoint.py "$MODEL_PATH"
 
 源码重放会逐仓校验固定提交、补丁顺序和最终 Git tree。Bridge 的子仓按 gitlink 固定在 `3rdparty` 下。Geo3K 准备脚本从固定的公开版本下载并验证原始数据。权重检查要求完整的 BF16 checkpoint，并验证分片索引与文件结构。
 
-IE3 构建使用 CANN 9.2.0、torch-npu 2.10.0.post4 和 ascend950 目标。源码重放后，在 vLLM Ascend 目录应用 `vllm-ascend-post4-cmake.patch`。已构建 wheel 和扩展的哈希见 `ie3-wheel-verification.json`。候选补丁归档、Processor 准备资产、wheel 和兼容镜像的公开发布地址待补。四机复跑结果也待补，请把本贡献视为供维护者审查的候选。
+IE3 构建使用 CANN 9.2.0、torch-npu 2.10.0.post4 和 ascend950 目标。源码重放后，在 vLLM Ascend 目录应用 `vllm-ascend-post4-cmake.patch`。CPU 安装已验证的 wheel 和扩展哈希见 `ie3-wheel-verification.json`。公开源码包去掉了内部注释和日志标识，仍需用它重建可分发 wheel，并验证兼容公开镜像。四机复跑结果也待补。
 
 ### 启动四机任务
 
