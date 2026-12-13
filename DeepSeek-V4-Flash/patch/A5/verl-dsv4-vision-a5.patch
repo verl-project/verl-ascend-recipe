@@ -1,0 +1,693 @@
+diff --git a/verl/experimental/agent_loop/agent_loop.py b/verl/experimental/agent_loop/agent_loop.py
+index 306d01e60fb8a7bf14741681e13f3e5bcf2cbb04..dfb6c8fdee50813719a38950c3b502dab6b4a850 100644
+--- a/verl/experimental/agent_loop/agent_loop.py
++++ b/verl/experimental/agent_loop/agent_loop.py
+@@ -63,6 +63,7 @@ from verl.utils.tokenizer import (
+     build_multimodal_processor_inputs,
+     get_processor_token_id,
+ )
++from verl.utils.tokenizer.tokenizer import hf_processor
+ from verl.utils.tokenizer.continuous_token_wiring import create_continuous_token_builder
+ from verl.workers.config import (
+     HFModelConfig,
+@@ -524,6 +525,29 @@ class AgentLoopWorker:
+         self.dataset_cls = get_dataset_class(config.data)
+         self.tokenizer = self.model_config.tokenizer
+         self.processor = self.model_config.processor
++        # ``data.processor`` may intentionally live outside the model/checkpoint
++        # directory (for example, when the mounted weight directory is pruned).
++        # The trainer already supports that layout, but AgentLoopWorker rebuilds
++        # HFModelConfig in each Ray process and previously looked only under
++        # ``actor_rollout_ref.model.path``.  That silently selected the text-only
++        # Continuous Token builder and dropped image sentinel blocks.
++        data_processor_path = config.data.get("processor", None)
++        if self.processor is None and data_processor_path is not None:
++            self.processor = hf_processor(
++                data_processor_path,
++                trust_remote_code=model_config.get("trust_remote_code", False),
++            )
++        if data_processor_path is not None:
++            if self.processor is None:
++                raise RuntimeError(
++                    f"Configured data.processor={data_processor_path!r} could not be loaded "
++                    "inside AgentLoopWorker. Refusing to run a multimodal rollout as text-only."
++                )
++            if getattr(self.processor, "image_processor", None) is None:
++                raise RuntimeError(
++                    f"Configured data.processor={data_processor_path!r} loaded as "
++                    f"{type(self.processor).__name__}, but has no image_processor."
++                )
+         hf_model_type = getattr(self.model_config.hf_config, "model_type", None)
+         self.hf_model_type: str | None = hf_model_type if isinstance(hf_model_type, str) else None
+         self.mm_processor_kwargs = config.data.get("mm_processor_kwargs", {})
+@@ -901,16 +925,44 @@ class AgentLoopWorker:
+         # processor triggers a double-expansion error. Collapsing at the token-id
+         # level (using the processor-resolved placeholder ids) is model-agnostic
+         # and leaves the well-behaved (special-token) placeholders untouched.
+-        image_token_id = get_processor_token_id(self.processor, "image")
+-        video_token_id = get_processor_token_id(self.processor, "video")
+-        collapse_ids = {t for t in (image_token_id, video_token_id) if t is not None}
+-        collapsed_ids, prev_id = [], None
+-        for token_id in input_ids.squeeze(0).tolist():
+-            if token_id in collapse_ids and token_id == prev_id:
+-                continue
+-            collapsed_ids.append(token_id)
+-            prev_id = token_id
+-        current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
++        flat_ids = input_ids.squeeze(0).tolist() if input_ids.dim() > 1 else input_ids.tolist()
++        collapse_media_blocks = getattr(self.processor, "collapse_media_blocks", None)
++        if callable(collapse_media_blocks):
++            collapsed_ids = collapse_media_blocks(flat_ids)
++            # 该模型的占位符折叠已经自带"每个 media 变一个 token"的语义；
++            # 绝不能再跑通用"去掉相邻重复占位符"逻辑，否则 [129264, 129264]
++            # 这种相邻两张图会被错误合并成一张。
++            current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
++
++            # 立刻校验：占位符在 decode→encode 往返后必须仍然存在。
++            # 若 129264 是 special token（被 skip_special_tokens 剥掉），
++            # 或者不在词表，会在这里第一时间暴露而不是等 processor 里报错。
++            image_token_id = get_processor_token_id(self.processor, "image")
++            if images and image_token_id is not None:
++                n_ph = sum(
++                    1 for t in self.tokenizer.encode(current_text, add_special_tokens=False)
++                    if t == image_token_id
++                )
++                if n_ph != len(images):
++                    raise RuntimeError(
++                        f"collapse_media_blocks produced text without a surviving image "
++                        f"placeholder: image_token_id={image_token_id} "
++                        f"(is_special={image_token_id in getattr(self.tokenizer, 'all_special_ids', [])}), "
++                        f"found {n_ph} placeholders for {len(images)} images. "
++                        f"Fix: IMAGE_TOKEN_ID must be a NON-special in-vocab id. "
++                        f"text head={current_text[:200]!r}"
++                    )
++        else:
++            image_token_id = get_processor_token_id(self.processor, "image")
++            video_token_id = get_processor_token_id(self.processor, "video")
++            collapse_ids = {t for t in (image_token_id, video_token_id) if t is not None}
++            collapsed_ids, prev_id = [], None
++            for token_id in input_ids.squeeze(0).tolist():
++                if token_id in collapse_ids and token_id == prev_id:
++                    continue
++                collapsed_ids.append(token_id)
++                prev_id = token_id
++            current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
+ 
+         multi_modal_inputs = build_multimodal_processor_inputs(
+             self.processor,
+diff --git a/verl/models/mcore/model_forward.py b/verl/models/mcore/model_forward.py
+index de512c78d5a08e5cd7e1e63df4493594c2bd1168..5c567307b3afd1e53aed0c4aab8aa82cfc0de9d8 100644
+--- a/verl/models/mcore/model_forward.py
++++ b/verl/models/mcore/model_forward.py
+@@ -30,6 +30,25 @@ from .util import (
+ )
+ 
+ 
++def _stash_dsv4_hash_router_ids(ids):
++    """[patch 20261105] Hand the Dsv4HashRouter the exact token ids fed to the
++    model so the static-table (hash) MoE layers can look up expert ids.
++
++    verl's megatron engine never runs the bridge's training step (the former
++    stash site), so without this the table layers silently fall back to score
++    routing and diverge from the inference engine's table routing.  Guarded:
++    any failure must not break non-DSv4 models.
++    """
++    try:
++        from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.router import (
++            stash_input_ids,
++        )
++        if ids is not None and torch.is_tensor(ids) and ids.dim() <= 2:
++            stash_input_ids(ids)
++    except Exception:
++        pass
++
++
+ def _convert_to_nested_tensor(v, input_ids_lengths):
+     """Convert regular tensor to NestedTensor, slicing according to input_ids_lengths.
+ 
+@@ -113,6 +132,60 @@ def _build_mtp_loss_mask_nested(response_mask, input_ids_lengths, response_atten
+     return torch.nested.nested_tensor(pieces, layout=torch.jagged)
+ 
+ 
++_DSV4_IMAGE_SENTINEL_BASE = 129257
++
++
++def _build_dsv4_images_from_mm(multi_modal_inputs, ids):
++    """Rebuild DeepSeek-V4 ``images`` records for DeepSeekV4FlashVisionModel.forward.
++
++    verl's megatron path drops the DSV4 vision keys (patches/vit_grid/llm_grid/
++    perm/types) from multi_modal_inputs, so the model never encodes images and
++    the image-block embeddings stay zero. Reconstruct per-image records here:
++    block starts are located from contiguous sentinel-id runs (>=129257) in the
++    (possibly thd-packed) token ids; image order follows batch-row order.
++    """
++    patches = multi_modal_inputs["patches"]
++    vit_grid = multi_modal_inputs["vit_grid"]
++    llm_grid = multi_modal_inputs["llm_grid"]
++    perm = multi_modal_inputs["perm"]
++    # per-position roles are derived straight from
++    # the id stream below (BASE+type), so structural/compress pads can never
++    # desync from the sequence; the mm `types` tensor is no longer sliced here.
++    if ids.dim() == 1:
++        ids = ids.unsqueeze(0)
++    dev = ids.device
++    images = [[] for _ in range(ids.shape[0])]
++    pi = ai = 0
++    img_idx = 0
++    for b in range(ids.shape[0]):
++        sent_pos = (ids[b] >= _DSV4_IMAGE_SENTINEL_BASE).nonzero().flatten().tolist()
++        runs = []
++        for p in sent_pos:
++            if runs and p == runs[-1][1]:
++                runs[-1][1] = p + 1
++            else:
++                runs.append([p, p + 1])
++        for s, e in runs:
++            if img_idx >= len(vit_grid) or e - s < 8:
++                continue  # stray sentinel-like ids sampled into the response
++            h, w = (int(x) for x in vit_grid[img_idx])
++            lh, lw = (int(x) for x in llm_grid[img_idx])
++            n_patches, n_perm = h * w, lh * lw
++            block_len = e - s
++            images[b].append({
++                "start": s,
++                "patches": patches[pi:pi + n_patches].to(dev),
++                "n_vit_h": h,
++                "n_vit_w": w,
++                "types": (ids[b][s:e] - _DSV4_IMAGE_SENTINEL_BASE).to(dev),
++                "perm": perm[ai:ai + n_perm].to(dev),
++            })
++            pi += n_patches
++            ai += n_perm
++            img_idx += 1
++    return images
++
++
+ def gptmodel_forward_model_engine(
+     model,
+     input_ids,
+@@ -209,6 +282,9 @@ def gptmodel_forward_model_engine(
+         if router_padding_mask is not None:
+             model_kwargs["padding_mask"] = router_padding_mask
+ 
++        if isinstance(multi_modal_inputs, dict) and multi_modal_inputs.get("patches") is not None:
++            model_kwargs["images"] = _build_dsv4_images_from_mm(multi_modal_inputs, input_ids_rmpad)
++        _stash_dsv4_hash_router_ids(input_ids_rmpad)
+         output_orig = model(
+             input_ids=input_ids_rmpad,
+             attention_mask=attention_mask,
+@@ -306,7 +382,9 @@ def gptmodel_forward_model_engine(
+             )
+         else:
+             attention_mask = attention_mask_bshd
+-
++        if isinstance(multi_modal_inputs, dict) and multi_modal_inputs.get("patches") is not None:
++            model_kwargs["images"] = _build_dsv4_images_from_mm(multi_modal_inputs, input_ids_bshd)
++        _stash_dsv4_hash_router_ids(input_ids_bshd)
+         output_orig = model(
+             input_ids=input_ids_bshd,
+             attention_mask=attention_mask,
+diff --git a/verl/trainer/ppo/v1/agent_loop_tq.py b/verl/trainer/ppo/v1/agent_loop_tq.py
+index a88e89a455fbc83e8698c472d441cdbd731cb51d..2a0b0ded82f3a29fffadd8600098ac3082ea9c61 100644
+--- a/verl/trainer/ppo/v1/agent_loop_tq.py
++++ b/verl/trainer/ppo/v1/agent_loop_tq.py
+@@ -184,6 +184,17 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
+         # - index: index of agent loop output
+         keys, fields, tags = [], [], []
+         for i, output in enumerate(outputs):
++            # DSv4 Vision — expand collapsed media placeholders into full
++            # sentinel blocks before writing to TransferQueue. The serve expands internally
++            # at request time; the training-side forward locates image blocks as contiguous
++            # sentinel runs in input_ids, so without this the actor forward drops images.
++            prompt_ids = list(output.prompt_ids)
++            _expand_media = getattr(self.processor, "expand_media_blocks", None)
++            _mm_images = (output.multi_modal_data or {}).get("images")
++            if callable(_expand_media):
++                if _mm_images:
++                    prompt_ids = _expand_media(prompt_ids, images=_mm_images)
++                    output.prompt_ids = prompt_ids
+             prompts = torch.tensor(output.prompt_ids, dtype=torch.int64)
+             responses = torch.tensor(output.response_ids, dtype=torch.int64)
+             input_ids = torch.cat([prompts, responses], dim=0)
+diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
+index 01723eb72cfdf77dc8b5615d85c0c97dfeb94c1f..c2d3996b49d6b371f29c459c14aaabef63791953 100644
+--- a/verl/trainer/ppo/v1/trainer_base.py
++++ b/verl/trainer/ppo/v1/trainer_base.py
+@@ -705,6 +705,20 @@ class PPOTrainer(ABC):
+         # Used for multimodal LLM, could be None
+         self.processor = model_config.processor
+ 
++        if self.processor is None:
++            _data_processor = self.config.data.get("processor", None)
++            if _data_processor is not None:
++                from verl.utils.tokenizer.tokenizer import hf_processor
++
++                self.processor = hf_processor(
++                    _data_processor,
++                    trust_remote_code=self.config.actor_rollout_ref.model.trust_remote_code,
++                )
++                if self.processor is not None and not getattr(self.processor, "chat_template", None):
++                    self.processor.chat_template = getattr(self.tokenizer, "chat_template", None)
++                if self.processor is None:
++                    print(f"[dsv4] data.processor={_data_processor} could not be loaded; falling back to None")
++
+     def _init_dataloader(self):
+         """Initialize train and validate dataloader."""
+         self.train_dataset = create_rl_dataset(
+diff --git a/verl/utils/checkpoint/megatron_checkpoint_manager.py b/verl/utils/checkpoint/megatron_checkpoint_manager.py
+index 3c7d487a7793f823b1a13807bfc9d3afdcd8e222..4244a112838b04a44667950a9fb18e57ef0934a1 100644
+--- a/verl/utils/checkpoint/megatron_checkpoint_manager.py
++++ b/verl/utils/checkpoint/megatron_checkpoint_manager.py
+@@ -1002,7 +1002,12 @@ class MegatronCheckpointManager(BaseCheckpointManager):
+             return
+         hf_config_tokenizer_path = get_hf_model_checkpoint_path(local_path)
+         if self.processing_class is not None:
+-            self.processing_class.save_pretrained(hf_config_tokenizer_path)
++            if hasattr(self.processing_class, "save_pretrained"):
++                self.processing_class.save_pretrained(hf_config_tokenizer_path)
++            elif hasattr(self.processing_class, "tokenizer") and hasattr(self.processing_class.tokenizer, "save_pretrained"):
++                # DSv4 custom processor has no save_pretrained; persist tokenizer instead
++                self.processing_class.tokenizer.save_pretrained(hf_config_tokenizer_path)
++                logger.warning("processing_class has no save_pretrained; saved tokenizer only")
+         self.hf_config.save_pretrained(hf_config_tokenizer_path)
+         if hasattr(self.hf_config, "name_or_path") and self.hf_config.name_or_path:
+             try:
+diff --git a/verl/utils/megatron/tensor_parallel.py b/verl/utils/megatron/tensor_parallel.py
+index dc7a3f81e3bcc8f76f82e11aa1b226735ef125fa..cc808d7f16842c6c65c330379ded2faa5e1fd18e 100644
+--- a/verl/utils/megatron/tensor_parallel.py
++++ b/verl/utils/megatron/tensor_parallel.py
+@@ -17,6 +17,7 @@ Utilities for using tensor_parallel in megatron
+ """
+ 
+ from typing import TYPE_CHECKING
++import os
+ 
+ import torch
+ import torch.distributed as dist
+@@ -207,6 +208,14 @@ def vocab_parallel_log_probs_from_logits(logits, labels):
+     """TODO(zhangchi.usc1992): We may change the implementation later"""
+     from megatron.core import tensor_parallel
+ 
++    if os.environ.get("DSV4_FP32_LOGPROBS", "0") == "1":
++        # serve 侧 log_softmax 在 fp32 计算；对齐训练侧 logsumexp 精度，消除系统性偏置。
++        # .float() 同时产生副本，避免 cross_entropy 的 in-place 减法污染原始 logits。
++        logits = logits.float()
++    if os.environ.get("DSV4_ALIGN_LOGSOFTMAX") == "1" and mpu.get_tensor_model_parallel_world_size() == 1:
++        flat = logits.reshape(-1, logits.shape[-1])
++        log_probs = flat.log_softmax(dim=-1, dtype=torch.float32)
++        return log_probs.gather(1, labels.reshape(-1, 1)).reshape(labels.shape)
+     return -tensor_parallel.vocab_parallel_cross_entropy(vocab_parallel_logits=logits, target=labels)
+ 
+ 
+diff --git a/verl/utils/tokenizer/continuous_token_wiring.py b/verl/utils/tokenizer/continuous_token_wiring.py
+index 446348f672e889f33f222b88ef1f5b12cf761a3e..b804dcb06287f6a425c91223dc9794c1ffc1b973 100644
+--- a/verl/utils/tokenizer/continuous_token_wiring.py
++++ b/verl/utils/tokenizer/continuous_token_wiring.py
+@@ -36,7 +36,7 @@ from .continuous_token import (
+     QwenVLContinuousTokenBuilder,
+     VLContinuousTokenBuilder,
+ )
+-from .deepseek import DeepSeekV4ContinuousTokenBuilder
++from .deepseek import DeepSeekV4ContinuousTokenBuilder, DeepSeekV4VLContinuousTokenBuilder
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -73,6 +73,7 @@ class ContinuousTokenModelFamily(str, Enum):
+     GLM4V = "glm4v"
+     DEEPSEEK_VL2 = "deepseekvl2"
+     DEEPSEEKV4 = "deepseekv4"
++    DEEPSEEKV4_VL = "deepseekv4vl"
+ 
+ 
+ _CONTINUOUS_TOKEN_BUILDER_REGISTRY: dict[ContinuousTokenModelFamily, type[Any]] = {
+@@ -101,6 +102,7 @@ _CONTINUOUS_TOKEN_BUILDER_REGISTRY: dict[ContinuousTokenModelFamily, type[Any]]
+     ContinuousTokenModelFamily.GLM4V: GLM46VContinuousTokenBuilder,
+     ContinuousTokenModelFamily.DEEPSEEK_VL2: DeepSeekVL2ContinuousTokenBuilder,
+     ContinuousTokenModelFamily.DEEPSEEKV4: DeepSeekV4ContinuousTokenBuilder,
++    ContinuousTokenModelFamily.DEEPSEEKV4_VL: DeepSeekV4VLContinuousTokenBuilder,
+ }
+ 
+ CONTINUOUS_TOKEN_BUILDER_FAMILIES = tuple(family.value for family in _CONTINUOUS_TOKEN_BUILDER_REGISTRY)
+@@ -147,6 +149,7 @@ _TEXT_TO_VL_FAMILY: dict[ContinuousTokenModelFamily, ContinuousTokenModelFamily]
+     ContinuousTokenModelFamily.DEFAULT: ContinuousTokenModelFamily.VL_DEFAULT,
+     ContinuousTokenModelFamily.GEMMA4: ContinuousTokenModelFamily.GEMMA4_VL,
+     ContinuousTokenModelFamily.QWEN35: ContinuousTokenModelFamily.QWEN3_VL,
++    ContinuousTokenModelFamily.DEEPSEEKV4: ContinuousTokenModelFamily.DEEPSEEKV4_VL,
+ }
+ 
+ 
+diff --git a/verl/utils/tokenizer/deepseek.py b/verl/utils/tokenizer/deepseek.py
+index 33d06e953765b49f1a3f76b522f5a8ea1b8ad801..516090fe04eea5c4dd066bafe0c17b7de0b8de51 100644
+--- a/verl/utils/tokenizer/deepseek.py
++++ b/verl/utils/tokenizer/deepseek.py
+@@ -34,7 +34,7 @@ from __future__ import annotations
+ import json
+ from typing import Any, Optional
+ 
+-from .continuous_token import ContinuousTokenBuilder, MergeResult, require_token_id
++from .continuous_token import ContinuousTokenBuilder, MergeResult, require_token_id, VLContinuousTokenMixin
+ from .tokenizer import normalize_token_ids
+ 
+ BOS_TOKEN = "<｜begin▁of▁sentence｜>"
+@@ -375,3 +375,14 @@ class DeepSeekV4ContinuousTokenBuilder(ContinuousTokenBuilder):
+             kind="context",
+             inserted_token_ids=inserted_token_ids,
+         )
++
++
++class DeepSeekV4VLContinuousTokenBuilder(VLContinuousTokenMixin, DeepSeekV4ContinuousTokenBuilder):
++    """DeepSeek-V4 vision-language continuous token builder.
++
++    Renders through the multimodal processor (official encoding_dsv4 +
++    image_processor logic) and reuses DeepSeek-V4 turn-boundary merging.
++    Selected automatically when model_type='deepseek_v4' carries a processor.
++    """
++
++    pass
+diff --git a/verl/utils/tokenizer/tokenizer.py b/verl/utils/tokenizer/tokenizer.py
+index 65f528bb8a4cefa5f283f50e652dc3635cf31580..41811b9d2609eb3c8972853f626b9c4fdf2b0d65 100644
+--- a/verl/utils/tokenizer/tokenizer.py
++++ b/verl/utils/tokenizer/tokenizer.py
+@@ -193,7 +193,34 @@ def hf_processor(name_or_path, **kwargs):
+     from transformers import AutoConfig, AutoProcessor, PreTrainedTokenizerBase
+ 
+     try:
+-        processor = AutoProcessor.from_pretrained(name_or_path, **kwargs)
++        processor = None
++        # The c05 Processor uses local sibling modules. Keep this path scoped
++        # to an explicitly trusted local DSv4 artifact.
++        import json
++        from pathlib import Path
++
++        artifact = Path(name_or_path)
++        processor_file = artifact / "processing_deepseek_v4.py"
++        if kwargs.get("trust_remote_code") and processor_file.is_file():
++            processor_config = artifact / "processor_config.json"
++            auto_map = {}
++            if processor_config.is_file():
++                auto_map = json.loads(processor_config.read_text(encoding="utf-8")).get("auto_map") or {}
++            config = AutoConfig.from_pretrained(name_or_path, **kwargs)
++            if config.model_type == "deepseek_v4" and not auto_map.get("AutoProcessor"):
++                from importlib import util
++
++                from transformers import AutoTokenizer
++
++                spec = util.spec_from_file_location("dsv4_processor_direct", processor_file)
++                module = util.module_from_spec(spec)
++                spec.loader.exec_module(module)
++                processor = module.DeepseekV4Processor(
++                    tokenizer=AutoTokenizer.from_pretrained(name_or_path, **kwargs),
++                    vocab_size=getattr(config, "vocab_size", 129280),
++                )
++        if processor is None:
++            processor = AutoProcessor.from_pretrained(name_or_path, **kwargs)
+         # In newer transformers, AutoProcessor may legitimately fall back to a
+         # tokenizer backend (e.g. TokenizersBackend) for text-only models.
+         # Treat it as "no multimodal processor" and let callers use hf_tokenizer.
+@@ -228,10 +255,14 @@ def hf_processor(name_or_path, **kwargs):
+                 model_class = Glm46VModel
+             case "MllamaProcessor":
+                 pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
++            case "DeepseekV4VLProcessor":
++                pass  # The DSv4 processor supplies its media token layout.
+             case "Gemma4Processor":
+                 # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
+                 # per-image-token check (which Qwen's processor lacks).
+                 processor.validate_inputs = lambda *args, **kwargs: None
++            case "DeepseekV4Processor":
++                pass
+             case _:
+                 raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
+ 
+diff --git a/verl/utils/vllm/npu_expert_layout.py b/verl/utils/vllm/npu_expert_layout.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8d647a24d24989ea74b3985c4cbda04be7c4fa5
+--- /dev/null
++++ b/verl/utils/vllm/npu_expert_layout.py
+@@ -0,0 +1,61 @@
++# Copyright 2025 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Ascend weight sync: put the fused MoE expert weights back into checkpoint layout.
++
++``AscendUnquantizedFusedMoEMethod.process_weights_after_loading`` transposes the fused
++expert weights into the inference layout -- ``w13_weight`` from ``[E, 2 * intermediate,
++hidden]`` to ``[E, hidden, 2 * intermediate]``, ``w2_weight`` from ``[E, hidden,
++intermediate]`` to ``[E, intermediate, hidden]``. ``RoutedExperts.weight_loader`` and
++the trainer's per-expert ``w1``/``w3``/``w2`` tensors are both in checkpoint
++orientation, so loading a sync bucket into the transposed parameter narrows the wrong
++dimension (half of ``hidden`` instead of ``intermediate``) and the copy fails with a
++shape error on the first weight sync.
++
++Ascend's other linears handle a reload themselves: their loaders accept the checkpoint
++layout and re-apply whatever layout the kernel wants (``AscendColumnParallelLinear``
++reshapes ``wo_a`` to ``[n_local_groups, ., o_lora_rank]`` in place), and the runtime
++performs the TP-weight switch from the layer's own state, which is why only the MoE
++parameters need to be reverted here. vLLM re-runs ``process_weights_after_loading``
++after the sync (see ``update_weights_from_ipc`` step 3), which transposes the experts
++back into the inference layout.
++"""
++
++
++def restore_expert_checkpoint_layout(models) -> int:
++    """Undo the Ascend MoE expert transpose on every layer of ``models``.
++
++    Returns the number of modules whose parameters were reverted. Modules whose expert
++    weights are already in checkpoint layout (or that are not fused-MoE modules at all)
++    are left untouched, so calling this repeatedly is safe.
++    """
++    reverted = 0
++    for model in models:
++        for module in model.modules():
++            w13 = getattr(module, "w13_weight", None)
++            w2 = getattr(module, "w2_weight", None)
++            if w13 is None or w2 is None or w13.dim() != 3 or w2.dim() != 3:
++                continue
++            # Inference layout: w13 [E, hidden, 2i], w2 [E, i, hidden]; the checkpoint
++            # layout pairs w13.shape[2] with w2.shape[1] instead.
++            if w13.shape[1] == w2.shape[2] and w13.shape[2] == 2 * w2.shape[1]:
++                # Views on purpose: one layer's w13 is 2.11 GiB and the rollout engine
++                # has already filled its pool, so materialising a contiguous copy runs
++                # out of memory. The weight loaders narrow and copy into strided
++                # tensors, and process_weights_after_loading transposes the same
++                # storage back (also copy-free), so no copy is needed anywhere.
++                module.w13_weight.data = w13.data.transpose(1, 2)
++                module.w2_weight.data = w2.data.transpose(1, 2)
++                reverted += 1
++    return reverted
+diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/engine/megatron/transformer_impl.py
+index 354c3a372d8132d214795b5e6515755eb3c537da..d43465e759b84653367aa6020b41f1be9b4397ee 100644
+--- a/verl/workers/engine/megatron/transformer_impl.py
++++ b/verl/workers/engine/megatron/transformer_impl.py
+@@ -160,6 +160,40 @@ def _attach_dcp_recorded_routes(losses_reduced: list[dict], layers_topk_idx: tor
+         )
+ 
+ 
++
++def _enable_dsv4_vision_bridge() -> None:
++    """Claim the vision bridge for DeepseekV4ForCausalLM.
++
++    The mindspeed autoload .pth wraps AutoBridge.from_hf_pretrained /
++    from_hf_config and runs register_model_plugins() INSIDE the factory,
++    which re-imports the text *_bridge modules and re-claims the shared
++    architecture key AFTER any early register() call. Claiming once at
++    engine-init time is therefore overwritten before dispatch. Patch
++    AutoBridge.__init__ to re-claim on every construction: it runs after
++    the lazy plugin scan and before the dispatch lookup.
++    """
++    import functools
++
++    from mindspeed_bridge.models.deepseek_v4_flash_vision.deepseek_v4_flash_vision_bridge import (
++        register as _vision_register,
++    )
++    import megatron.bridge.models.conversion.auto_bridge as _auto_bridge_mod
++
++    _vision_register()  # claim now; harmless if overwritten later
++
++    auto_bridge_cls = _auto_bridge_mod.AutoBridge
++    if getattr(auto_bridge_cls, "_dsv4_vision_claim_patched", False):
++        return
++    _orig_init = auto_bridge_cls.__init__
++
++    @functools.wraps(_orig_init)
++    def _patched_init(self, *args, **kwargs):
++        _vision_register()  # re-claim AFTER lazy plugin scan, BEFORE dispatch
++        _orig_init(self, *args, **kwargs)
++
++    auto_bridge_cls.__init__ = _patched_init
++    auto_bridge_cls._dsv4_vision_claim_patched = True
++
+ class MegatronEngine(BaseEngine):
+     # mcore keeps model-parallel-local params resident and moves large host
+     # buffers every step; pinning the whole delta snapshot set on top of that
+@@ -308,6 +342,8 @@ class MegatronEngine(BaseEngine):
+                 }
+             )
+         self.provider = None
++        if os.environ.get("DSV4_VISION_BRIDGE", "0") == "1":
++            _enable_dsv4_vision_bridge()
+         from verl.models.mcore.bridge import AutoBridge
+ 
+         # Use Megatron-Bridge to convert HF config to Megatron config
+@@ -449,7 +485,7 @@ class MegatronEngine(BaseEngine):
+         self.tf_config = updated_tf_config
+         print(f"module: {len(module)}")
+ 
+-        if self.engine_config.use_dist_checkpointing:
++        if self.engine_config.use_dist_checkpointing and self.engine_config.dist_checkpointing_path:
+             load_mcore_dist_weights(
+                 module, self.engine_config.dist_checkpointing_path, is_value_model=self.is_value_model
+             )
+@@ -1344,7 +1380,10 @@ class MegatronEngineWithLMHead(MegatronEngine):
+                 multi_modal_inputs,
+                 logits_processor=logits_processor,
+                 logits_processor_args=logits_processor_args,
+-                vision_model=hasattr(self.model_config.hf_config, "vision_config"),
++                vision_model=(
++                    hasattr(self.model_config.hf_config, "vision_config")
++                    or any(k in type(unwrap_model(model)).__name__.lower() for k in ("vision", "vlm"))
++                ),
+                 pad_token_id=self.model_config.tokenizer.pad_token_id,
+                 data_format=data_format,
+                 mtp_enable_train=self.model_config.mtp.enable and self.model_config.mtp.enable_train,
+diff --git a/verl/workers/rollout/vllm_rollout/utils.py b/verl/workers/rollout/vllm_rollout/utils.py
+index 213b0727b3b98e60a33c8a4b5f0ac2fc6bb7f023..96930e33693e2524f8714d6dc75099772100f35f 100644
+--- a/verl/workers/rollout/vllm_rollout/utils.py
++++ b/verl/workers/rollout/vllm_rollout/utils.py
+@@ -18,6 +18,7 @@ import json
+ import logging
+ import os
+ import platform
++import re
+ import signal
+ import threading
+ from collections.abc import Mapping
+@@ -56,6 +57,8 @@ VLLM_LORA_PATH = "simon_lora_path"
+ 
+ VLLM_ASCEND_REQUIRED_ENV_VARS = {"VLLM_ALL2ALL_BACKEND": "flashinfer_all2allv", "VLLM_ASCEND_ENABLE_NZ": "0"}
+ 
++_XFER_EXPERT_RE = re.compile(r"\.experts\.(\d+)\.(?:w1|w2|w3)\.weight$")
++
+ 
+ def _resolve_vllm_weight_sync_local_rank(worker_local_rank: int, parallel_config: Any) -> int:
+     worker_local_rank = int(worker_local_rank)
+@@ -276,6 +279,17 @@ class vLLMColocateWorkerExtension:
+             for model in self._iter_all_models():
+                 restore_moe_expert_maps(model)
+ 
++        # Ascend leaves the fused MoE expert weights in a transposed inference layout
++        # (w13 [E, hidden, 2*inter], w2 [E, inter, hidden]); the expert loaders and the
++        # trainer's per-expert tensors are checkpoint layout, so revert before the load.
++        # The Ascend linears re-apply their own layouts while loading (wo_a, ...) and
++        # step 3 re-runs process_weights_after_loading, which transposes the experts
++        # back for the kernels.
++        if is_npu_available and not (peft_config and base_sync_done):
++            from verl.utils.vllm.npu_expert_layout import restore_expert_checkpoint_layout
++
++            restore_expert_checkpoint_layout(self._iter_all_models())
++
+         if self._is_qat_model:
+             # QAT (compressed-tensors): Prepare for weight loading BEFORE receiving any buckets
+             from verl.utils.qat import prepare_qat_for_load_weights
+@@ -397,6 +411,13 @@ class vLLMColocateWorkerExtension:
+             logger.info(f"vLLM load weights, loaded_params: {len(weights)}")
+         else:
+             param_updates, buffer_updates, named_buffers = split_buffer_updates(self.model_runner.model, weights)
++            if (
++                param_updates
++                and peft_config is None
++                and is_npu_available
++                and os.environ.get("DSV4_XFER_NO_RECV_EXPERT_FILTER", "0") != "1"
++            ):
++                param_updates = self._xfer_drop_nonlocal_experts(param_updates)
+             # Add the FP8 related logic here as sharding manager has been deprecated.
+             # Check if FP8 quantization is enabled and apply appropriate weight loading
+             if is_quantized_model(self.model_runner.vllm_config):
+@@ -414,6 +435,7 @@ class vLLMColocateWorkerExtension:
+             else:
+                 if param_updates:
+                     for model in self._iter_all_models():
++                        patch_vllm_moe_model_weight_loader(model)
+                         model_updates = drop_tied_alias_updates(model, param_updates)
+                         if peft_config is None:
+                             model.load_weights(model_updates)
+@@ -427,6 +449,41 @@ class vLLMColocateWorkerExtension:
+                     f"loaded_params: {len(param_updates)}, loaded_buffers: {loaded_buffers}"
+                 )
+ 
++    def _xfer_local_expert_ids(self):
++        ids = getattr(self, "_xfer_local_expert_id_set", "__unset__")
++        if ids != "__unset__":
++            return ids
++        ranges = set()
++        for model in self._iter_all_models():
++            if hasattr(model, "runnable") and "ACLGraphWrapper" in str(type(model)):
++                model = model.runnable
++            for module in model.modules():
++                start = getattr(module, "physical_expert_start", None)
++                n_local = getattr(module, "n_local_physical_experts", None)
++                if start is not None and n_local is not None:
++                    ranges.add((int(start), int(n_local)))
++        # A single global filter is valid only for homogeneous expert layouts.
++        # For heterogeneous layers, let each layer's expert-aware loader decide
++        # ownership; otherwise the first layer silently drops valid weights.
++        ids = None
++        if len(ranges) == 1:
++            start, n_local = next(iter(ranges))
++            ids = set(range(start, start + n_local))
++        self._xfer_local_expert_id_set = ids
++        return ids
++
++    def _xfer_drop_nonlocal_experts(self, param_updates):
++        ids = self._xfer_local_expert_ids()
++        if ids is None:
++            return param_updates
++        kept = []
++        for name, tensor in param_updates:
++            match = _XFER_EXPERT_RE.search(name)
++            if match is not None and int(match.group(1)) not in ids:
++                continue
++            kept.append((name, tensor))
++        return kept
++
+     def _get_zmq_handle(self) -> str:
+         """Get ZMQ handle for communication.
+ 
+diff --git a/verl/workers/rollout/vllm_rollout/vllm_async_server.py b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
+index 08619552f77203b3d1f29f1f6fb912ee274142d6..f73e66b4e4a1dbdc1210d87cb7f428965edc5d44 100644
+--- a/verl/workers/rollout/vllm_rollout/vllm_async_server.py
++++ b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
+@@ -485,6 +485,12 @@ class vLLMHttpServer:
+         engine_args = AsyncEngineArgs.from_cli_args(args)
+         usage_context = UsageContext.OPENAI_API_SERVER
+         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
++        # In multi-node DP, arg_utils can infer hybrid load balancing
++        # from data_parallel_start_rank on the non-headless node, but verl runs
++        # remote nodes headless -> RuntimeError in wait_for_engine_startup.
++        # verl does its own request routing, force internal DP LB semantics.
++        vllm_config.parallel_config.data_parallel_hybrid_lb = False
++        vllm_config.parallel_config.data_parallel_external_lb = False
+         vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
+ 
+         fn_args = set(dict(inspect.signature(AsyncLLM.from_vllm_config).parameters).keys())
+@@ -1443,6 +1449,9 @@ class vLLMHttpServer:
+             and getattr(mtp_config, "enable", False)
+             and getattr(mtp_config, "enable_rollout", False)
+         )
++        env_level = os.environ.get("DSV4_VLLM_SLEEP_LEVEL")
++        if env_level is not None:
++            return int(env_level)
+         if mtp_rollout_enabled or self.lora_as_adapter or is_torch_npu_available(check_device=False):
+             return 1
+         return 2

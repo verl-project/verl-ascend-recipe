@@ -10,6 +10,8 @@ import tempfile
 from pathlib import Path
 from zipfile import ZipFile
 
+VERL_PATCH = Path(__file__).resolve().parent.parent / "patch/A5/verl-dsv4-vision-a5.patch"
+
 
 def git(repo, *args, patch=None):
     return (
@@ -39,7 +41,10 @@ def verify(manifest, archive):
             for key in ("commit", "expected_candidate_tree"):
                 if not re.fullmatch(r"[0-9a-f]{40}", pin[key]):
                     raise ValueError(f"Invalid {key} for {repo}")
-            patches = [bundle.read(name) for name in pin.get("candidate_patch_series", ())]
+            patches = [
+                VERL_PATCH.read_bytes() if repo == "verl" and name == "patches/verl.patch" else bundle.read(name)
+                for name in pin.get("candidate_patch_series", ())
+            ]
             if patches and hashlib.sha256(b"".join(patches)).hexdigest() != pin["candidate_patch_series_sha256"]:
                 raise ValueError(f"Patch series SHA-256 mismatch for {repo}")
             result[repo] = patches

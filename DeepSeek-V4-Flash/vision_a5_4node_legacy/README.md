@@ -17,7 +17,7 @@
 
 ## 1. 准备源码和运行环境
 
-[REQUIRED_VERL.txt](REQUIRED_VERL.txt) 记录 veRL 基础提交。通用安装器只安装基础版本。本 recipe 使用 `replay_source_patches.py` 从 [公开预发布](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1) 获取补丁包，按 [源码清单](source-lock.json) 回放并校验 10 个仓库及 13 份补丁。使用 Linux、Python 3.12、Git 和 curl。已有补丁包时，在命令中加 `--archive /path/to/patches.zip`。只传 `--archive` 可校验归档。
+[REQUIRED_VERL.txt](REQUIRED_VERL.txt) 记录 veRL 基础提交。通用安装器只安装基础版本。本 recipe 使用 `replay_source_patches.py` 从 [公开预发布](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1) 获取其余仓库的补丁。[veRL 补丁](../patch/A5/verl-dsv4-vision-a5.patch) 随本 recipe 提交。脚本从仓库读取 veRL 补丁，从 ZIP 读取其他补丁，按 [源码清单](source-lock.json) 校验并回放 10 个仓库及 13 份补丁。使用 Linux、Python 3.12、Git 和 curl。已有补丁包时，在命令中加 `--archive /path/to/patches.zip`。只传 `--archive` 可校验归档。
 
 ```bash
 python3 replay_source_patches.py --output "$PWD/sources"
