@@ -82,7 +82,7 @@ python ../examples/launch_dsv4_vision_a5_grpo.py --profile baseline50 --check-co
 python ../examples/launch_dsv4_vision_a5_grpo.py --profile baseline50 --launch
 ```
 
-[启动参数](../examples/dsv4_vision_a5_grpo_overrides.txt) 保留原基线的训练、Rollout、HCCL／TransferQueue 和数值对齐设置。`--example` 可查看启动参数示例，`--dry-run` 可预览实际参数。
+[启动脚本](../examples/launch_dsv4_vision_a5_grpo.py) 内含训练、Rollout、HCCL／TransferQueue 和数值对齐参数。已移除固定源码和历史加载路径均未使用的相关性转储与不匹配暂停开关。`--example` 可查看启动参数示例，`--dry-run` 可预览实际参数。
 
 ## 验证
 
