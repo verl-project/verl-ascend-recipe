@@ -18,6 +18,8 @@ echo 3 > /proc/sys/vm/drop_caches || true
 echo 1 > /proc/sys/vm/compact_memory || true
 
 export RAY_DEDUP_LOGS=0
+# Ray 认证模式：默认 disabled，可通过环境变量覆盖
+export RAY_AUTH_MODE="${RAY_AUTH_MODE:-disabled}"
 export HYDRA_FULL_ERROR=1
 export VLLM_ASCEND_ENABLE_NZ=0
 export PYTORCH_NPU_ALLOC_CONF=max_split_size_mb:128
@@ -35,26 +37,35 @@ export RAY_memory_usage_threshold=0.99
 export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
 
 
-# 机器配置：A5=4机x8卡，UBX=2机x16卡
-CLUSTER_PROFILE=${CLUSTER_PROFILE:-A5}
+# 测试配置：ubx_acc=精度测试（UBX 2机x16卡），ubx_perf=性能测试（1机x16卡），a5=A5 2机x8卡
+CLUSTER_PROFILE=${CLUSTER_PROFILE:-ubx_acc}
 
 # 是否启用 MXFP8 低精度：True 或 False
 export ENABLE_MXFP8="${ENABLE_MXFP8:-False}"
 
 # 是否忽略 EOS：性能测试 True，精度测试 False
-export IGNORE_EOS="${IGNORE_EOS:-True}"
-
 case "${CLUSTER_PROFILE}" in
-  UBX)
+  ubx_acc)
     export NNODES=2
     export NPUS_PER_NODE=16
+    export IGNORE_EOS="${IGNORE_EOS:-False}"
+    RUN_SUFFIX=ubx_acc
     ;;
-  A5)
-    export NNODES=4
+  ubx_perf)
+    export NNODES=1
+    export NPUS_PER_NODE=16
+    export IGNORE_EOS="${IGNORE_EOS:-True}"
+    RUN_SUFFIX=ubx_perf
+    ;;
+  a5)
+    export NNODES=2
     export NPUS_PER_NODE=8
+    export IGNORE_EOS="${IGNORE_EOS:-True}"
+    # A5 2机x8卡与 ubx_perf 共用同一套并行配置（EP16/rollout TP8）
+    RUN_SUFFIX=ubx_perf
     ;;
   *)
-    echo "Unsupported CLUSTER_PROFILE: ${CLUSTER_PROFILE}. Expected A5 or UBX." >&2
+    echo "Unsupported CLUSTER_PROFILE: ${CLUSTER_PROFILE}. Expected ubx_acc, ubx_perf or a5." >&2
     exit 1
     ;;
 esac
@@ -81,7 +92,8 @@ echo $MASTER_ADDR
 echo $CURRENT_IP
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-DEFAULT_SH="${SCRIPT_DIR}/run_grpo_qwen3_moe_30b_megatron_32k_ubx.sh"
+# 按测试配置选择对应的 run 脚本：run_grpo_qwen3_moe_30b_megatron_32k_${RUN_SUFFIX}.sh
+DEFAULT_SH="${DEFAULT_SH:-${SCRIPT_DIR}/run_grpo_qwen3_moe_30b_megatron_32k_${RUN_SUFFIX}.sh}"
 echo "Use $DEFAULT_SH"
 
 if [ "$MASTER_ADDR" = "$CURRENT_IP" ]; then
