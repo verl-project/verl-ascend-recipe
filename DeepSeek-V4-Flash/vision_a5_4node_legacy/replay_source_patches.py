@@ -11,6 +11,11 @@ from pathlib import Path
 from zipfile import ZipFile
 
 VERL_PATCH = Path(__file__).resolve().parent.parent / "patch/A5/verl-dsv4-vision-a5.patch"
+RELEASE = "https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/download/c05-post4-draft-inputs-v1"
+SOURCE_PROFILES = {
+    "post4": ("source-lock.json", "c05-post4-source-patches.zip"),
+    "post7": ("source-lock-post7.json", "c05-post7-minimal-source-patches.zip"),
+}
 
 
 def git(repo, *args, patch=None):
@@ -72,8 +77,8 @@ def replay(sources, patches_by_repo, output):
         print(repo, pin["commit"], tree, flush=True)
 
 
-def run(archive, output):
-    lock = Path(__file__).with_name("source-lock.json")
+def run(archive, output, lock_name):
+    lock = Path(__file__).with_name(lock_name)
     manifest = json.loads(lock.read_text(encoding="utf-8"))
     patches = verify(manifest, archive)
     print(f"Verified {len(patches)} source pins and {sum(map(len, patches.values()))} patches", flush=True)
@@ -85,16 +90,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, help="Local source patch archive. With no --output, only verify it.")
     parser.add_argument("--output", type=Path, help="New directory for anonymous source fetch and patch replay")
+    parser.add_argument("--source-profile", choices=SOURCE_PROFILES, default="post7")
     options = parser.parse_args()
     if options.output is None and options.archive is None:
         parser.error("provide --output to replay the patches, or --archive to verify a local archive")
     if options.output is not None and (options.output.exists() or options.output.is_symlink()):
         parser.error(f"choose a new source directory: {options.output}")
+    lock_name, archive_name = SOURCE_PROFILES[options.source_profile]
     if options.archive is not None:
-        run(options.archive, options.output)
+        run(options.archive, options.output, lock_name)
     else:
-        release = "https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/download/c05-post4-draft-inputs-v1"
         with tempfile.TemporaryDirectory() as tmp:
-            archive = Path(tmp) / "c05-post4-source-patches.zip"
-            subprocess.run(["curl", "-fsSL", f"{release}/{archive.name}", "-o", str(archive)], check=True)
-            run(archive, options.output)
+            archive = Path(tmp) / archive_name
+            subprocess.run(["curl", "-fsSL", f"{RELEASE}/{archive.name}", "-o", str(archive)], check=True)
+            run(archive, options.output, lock_name)

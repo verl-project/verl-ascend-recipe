@@ -1,4 +1,4 @@
-"""Replay the recorded c05 launch arguments inside its legacy A5 runtime."""
+"""Replay the recorded c05 launch arguments on the selected A5 runtime."""
 
 import argparse
 import ipaddress
@@ -15,6 +15,7 @@ from string import Template
 
 ROOT = Path(__file__).resolve().parent
 WORKER_ENV = "ray_kwargs.ray_init.runtime_env.env_vars."
+TORCH_NPU_VERSIONS = {"post7": "2.10.0.post7", "post4": "2.10.0.post4"}
 BASELINE_50_OVERRIDES = {
     "trainer.experiment_name": "geo3k-full-bs64n8-p1024r512-100step-c05-2net-head26-eval10-nockpt",
     "trainer.save_freq": "-1",
@@ -153,14 +154,16 @@ def main():
         default="checkpoint",
         help="Use baseline50 for the historical run with checkpoint saves disabled.",
     )
+    parser.add_argument("--runtime", choices=TORCH_NPU_VERSIONS, default="post7")
     mode = parser.parse_args()
     values, env, args = plan(mode.example, profile=mode.profile)
     if mode.example or mode.dry_run:
         print(json.dumps(args, indent=2))
         return 0
     check_files(values)
-    if version("torch-npu") != "2.10.0.post4":
-        raise ValueError("Use the legacy c05 runtime with torch-npu 2.10.0.post4")
+    expected_torch_npu = TORCH_NPU_VERSIONS[mode.runtime]
+    if version("torch-npu") != expected_torch_npu:
+        raise ValueError(f"The {mode.runtime} runtime requires torch-npu {expected_torch_npu}")
     if mode.check_config:
         with tempfile.TemporaryDirectory(prefix="c05-compose-") as scratch:
             values, env, args = plan(output_override=scratch, profile=mode.profile)

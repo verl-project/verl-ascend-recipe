@@ -1,6 +1,6 @@
 # DeepSeek-V4 Flash Vision 四机 A5 GRPO
 
-沿用 c05 四机基线的训练与推理配置。训练使用 Megatron PP4 和非 THD BSHD，Rollout 使用 IE3 vLLM 0.30.0、TP1/DP32/EP32、BF16 KV 和 sleep level 2。环境为 CANN 9.2.0、torch-npu 2.10.0.post4 和 Transformers 5.14.1。
+沿用 c05 四机基线的训练与推理配置。训练使用 Megatron PP4，Rollout 使用 vLLM 0.30.0、TP1/DP32/EP32、BF16 KV 和 sleep level 2。默认目标环境为标准 A5 CANN 9.2.1、torch-npu 2.10.0.post7 和 Transformers 5.14.1。
 
 | Profile | 评测 | Checkpoint |
 | --- | --- | --- |
@@ -17,14 +17,34 @@
 
 ## 1. 准备源码和运行环境
 
-[REQUIRED_VERL.txt](REQUIRED_VERL.txt) 记录 veRL 基础提交。通用安装器只安装基础版本。本 recipe 使用 `replay_source_patches.py` 从 [公开预发布](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1) 获取其余仓库的补丁。[veRL 补丁](../patch/A5/verl-dsv4-vision-a5.patch) 随本 recipe 提交。脚本从仓库读取 veRL 补丁，从 ZIP 读取其他补丁，按 [源码清单](source-lock.json) 校验并回放 10 个仓库及 13 份补丁。使用 Linux、Python 3.12、Git 和 curl。已有补丁包时，在命令中加 `--archive /path/to/patches.zip`。只传 `--archive` 可校验归档。
+| | 默认 post7 候选 | 历史 post4 |
+| --- | --- | --- |
+| 运行环境 | 标准 A5 CANN 9.2.1，torch-npu 2.10.0.post7 | CANN 9.2.0，torch-npu 2.10.0.post4 |
+| 推理源码 | vLLM 0.30.0，vLLM Ascend `83c11467` 与 19 文件补丁（+479 / −116） | 历史 IE3 源码和配套 wheel |
+| 源码回放 | 默认或 `--source-profile post7` | `--source-profile post4` |
+| 启动器 | 默认或 `--runtime post7` | `--runtime post4` |
+| 验收 | 10 仓源码和 13 份补丁可回放。配套 wheel、A5 训推和四机指标待验收 | 已记录历史四机结果及 post4 wheel 导入检查 |
+
+[REQUIRED_VERL.txt](REQUIRED_VERL.txt) 记录 veRL 基础提交。回放脚本根据 [post7 源码清单](source-lock-post7.json) 校验 [精简补丁 ZIP](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/download/c05-post4-draft-inputs-v1/c05-post7-minimal-source-patches.zip)，并使用 PR 内的 [veRL 补丁](../patch/A5/verl-dsv4-vision-a5.patch)。使用 Linux、Python 3.12、Git 和 curl。已下载 ZIP 时可通过 `--archive /path/to/patches.zip` 指定，单独使用 `--archive` 可验证归档。
 
 ```bash
 python3 replay_source_patches.py --output "$PWD/sources"
 export VERL_DIR="$PWD/sources/verl"
+bridge="$PWD/sources/MindSpeed-Bridge"
+third_party="$bridge/3rdparty"
+export LEGACY_PYTHONPATH="$VERL_DIR:$bridge:$third_party/Megatron-LM:$third_party/Megatron-Bridge/src:$third_party/MindSpeed:$third_party/MegatronAdaptor:$third_party/TransformerEngineNPU"
 ```
 
-从同一个预发布下载以下两个 IE3 wheel。环境配置和构建记录见 [验证记录](#验证)。自行构建时使用 [A5 CMake 兼容补丁](../patch/A5/vllm-ascend-a5-post4-cmake.patch)。
+按 [vLLM Ascend 0.30.0 发布说明](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0.post2) 准备 post7 的 A5 构建环境，从回放后的 `sources/vllm` 和 `sources/vllm-ascend` 构建并安装配套 wheel。将 `HC_POST_LIBRARY` 指向这套环境对应的 HC post 原生共享库。扩展缓存也应由该环境独立准备。
+
+post7 精简补丁排除了 Kimi 分片 Indexer、Mamba 配对缓存、量化特例和调试代码，并复用上游的 Attention Sink 和视觉恢复修复。MindSpeed-Bridge 使用同一商发提交上的精简运行补丁。当前源码可回放，安装和启动步骤仍需用新构建的 post7 wheel 验收。
+
+<details>
+<summary>历史 post4 源码与 wheel</summary>
+
+用 `python3 replay_source_patches.py --source-profile post4 --output "$PWD/sources"` 回放 [post4 清单](source-lock.json)，启动器加 `--runtime post4`。
+
+从[公开预发布](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1)下载以下两个 IE3 wheel。环境配置和构建记录见 [验证记录](#验证)。自行构建时使用 [A5 CMake 兼容补丁](../patch/A5/vllm-ascend-a5-post4-cmake.patch)。
 
 ```bash
 CORE_WHEEL=vllm-0.30.0+empty-cp312-cp312-linux_aarch64.whl
@@ -39,6 +59,8 @@ bridge="$PWD/sources/MindSpeed-Bridge"
 third_party="$bridge/3rdparty"
 export LEGACY_PYTHONPATH="$VERL_DIR:$bridge:$third_party/Megatron-LM:$third_party/Megatron-Bridge/src:$third_party/MindSpeed:$third_party/MegatronAdaptor:$third_party/TransformerEngineNPU:$PWD/vllm-core:$PWD/ie3-wheel"
 ```
+
+</details>
 
 ## 2. 准备模型和数据
 
@@ -108,5 +130,5 @@ python ../examples/launch_dsv4_vision_a5_grpo.py --profile baseline50 --launch
 | baseline50 | Step 50，0.9980226159 | 每 10 步评测，关闭 checkpoint 保存 |
 
 - CPU 已通过公开源码补丁重放、固定 veRL 的 Geo3K 视觉输入检查、两个 profile 的 Hydra 配置对照，以及两份 IE3 wheel 的配对导入和 `npu_hc_post` 注册。
-- 公开候选镜像固定为 `quay.io/ascend/vllm-ascend@sha256:9d9f92deae77ad3a71081b3b7a6d087751c8856f0a777ffaf29ee6f58949e25a`。镜像运行、A5 原生算子执行、完整 BF16 加载及使用默认奖励的四机 50 步指标对照仍待实测。
+- post4 公开候选镜像固定为 `quay.io/ascend/vllm-ascend@sha256:9d9f92deae77ad3a71081b3b7a6d087751c8856f0a777ffaf29ee6f58949e25a`。镜像运行、A5 原生算子执行、完整 BF16 加载及使用默认奖励的四机 50 步指标对照仍待实测。
 - 历史源码版本、脚本指纹和 wheel 构建记录见[完整验证记录](https://github.com/RiceOnlyPig/verl-ascend-recipe/blob/d8b7a95b104e3bc467d16c62dc90aa026b16eda8/DeepSeek-V4-Flash/vision_a5_4node_legacy/validation.json)。
