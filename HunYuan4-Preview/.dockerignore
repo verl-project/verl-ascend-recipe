@@ -1,0 +1,10 @@
+*
+!Dockerfile
+!patch/
+!patch/*.patch
+!examples/
+!examples/*.sh
+!examples/*.py
+!baseline.sha256
+!README.md
+!REQUIRED_VERL.txt

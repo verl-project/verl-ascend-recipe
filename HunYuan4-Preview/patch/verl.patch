@@ -1,0 +1,206 @@
+--- a/verl/utils/megatron_utils.py
++++ b/verl/utils/megatron_utils.py
+@@ -50,6 +50,15 @@
+ 
+ def get_model_config(model):
+     return get_attr_wrapped_model(model, "config", allow_none=False)
++
++
++def freeze_non_expert_parameters(model):
++    """Select routed expert weights before DDP creates gradient buckets."""
++    chunks = model if isinstance(model, (list, tuple)) else (model,)
++    for chunk in chunks:
++        for name, param in chunk.named_parameters():
++            param.requires_grad_(".mlp.experts." in name)
++    return model
+ 
+ 
+ def _assert_muon_layer_wise_ddp_supported() -> None:
+@@ -385,6 +394,11 @@
+             post_model_creation_callbacks.append(value_model_hook)
+         if override_model_config.get("moe_config", {}).get("freeze_moe_router", False):
+             post_model_creation_callbacks.append(freeze_moe_router)
++        if os.getenv("VERL_TRAIN_ONLY_EXPERTS", "").strip().lower() in {"1", "true", "yes", "on"}:
++            # Register before DDP/FSDP wrapping.  Freezing after
++            # provide_distributed_model would leave gradient buckets and optimizer
++            # state allocated for the supposedly frozen base model.
++            post_model_creation_callbacks.append(freeze_non_expert_parameters)
+         if provider is not None:
+             # When using PEFT with Megatron-Bridge, we must apply PEFT transformation
+             # BEFORE wrapping the model in DDP. This is required because:
+--- a/verl/workers/engine/megatron/transformer_impl.py
++++ b/verl/workers/engine/megatron/transformer_impl.py
+@@ -80,7 +80,7 @@
+ from verl.workers.config import HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
+ 
+ from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
+-from ..utils import postprocess_batch_func, prepare_micro_batches
++from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches
+ from .utils import set_random_seed
+ 
+ logger = logging.getLogger(__file__)
+@@ -983,7 +983,7 @@
+                     losses_reduced[0]["metrics"] = {}
+                 losses_reduced[0]["metrics"].update(metrics)
+ 
+-        if RouterReplayHelper.is_r2_record_action(self.tf_config):
++        if self.enable_routing_replay and RouterReplayHelper.is_r2_record_action(self.tf_config):
+             if self.tf_config.virtual_pipeline_model_parallel_size is not None:
+                 # config = self.actor_module[0].module.module.config
+                 vp_size = len(self.module)
+@@ -1014,7 +1014,7 @@
+                 )
+             else:
+                 output = postprocess_batch_func(output_lst=losses_reduced, indices=indices, data=data)
+-            if RouterReplayHelper.is_r2_record_action(self.tf_config) and dcp_group is None:
++            if self.enable_routing_replay and RouterReplayHelper.is_r2_record_action(self.tf_config) and dcp_group is None:
+                 output["model_output"]["routed_experts"] = layers_topk_idx
+         if enable_routing_replay:
+             RouterReplay.clear_global_indices()
+@@ -1297,13 +1297,13 @@
+         else:
+             vp_rank = 0
+ 
+-        if RouterReplayHelper.is_replay_backward_action(self.tf_config, vp_rank):
++        if self.enable_routing_replay and RouterReplayHelper.is_replay_backward_action(self.tf_config, vp_rank):
+             router_instance_list = RouterReplayHelper.get_micro_batch_router_list(self.tf_config, vp_rank)
+             for router in router_instance_list:
+                 router.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+             set_model_router_replay_action(unwrapped_model, RouterReplayAction.REPLAY_FORWARD)
+ 
+-        if RouterReplayHelper.is_replay_forward_action(self.tf_config, vp_rank):
++        if self.enable_routing_replay and RouterReplayHelper.is_replay_forward_action(self.tf_config, vp_rank):
+             layers_topk_idx = model_inputs["routed_experts"]
+             replay_mask = None
+             if self.engine_config.router_replay.mode == "R3":
+@@ -1407,13 +1407,13 @@
+             )
+ 
+         # Router replay: record routing decisions for R2 mode
+-        if RouterReplayHelper.is_r2_record_action(self.tf_config, vp_rank):
++        if self.enable_routing_replay and RouterReplayHelper.is_r2_record_action(self.tf_config, vp_rank):
+             merge_router_topk_indices(
+                 None, input_ids, self.mini_layer_topk_idx_list, self.tf_config, vp_rank, local_cp_size=local_cp_size
+             )
+ 
+         # Router replay: switch to backward replay mode for next backward pass
+-        if RouterReplayHelper.is_replay_forward_action(self.tf_config, vp_rank):
++        if self.enable_routing_replay and RouterReplayHelper.is_replay_forward_action(self.tf_config, vp_rank):
+             router_instance_list = RouterReplayHelper.get_micro_batch_router_list(self.tf_config, vp_rank)
+             for router in router_instance_list:
+                 router.set_router_replay_action(RouterReplayAction.REPLAY_BACKWARD)
+@@ -1443,7 +1443,7 @@
+             metrics = {}
+         output = {"loss": loss.detach().item(), "metrics": metrics}
+         if forward_only or not self.engine_config.dynamic_context_parallel:
+-            output["model_output"] = model_output
++            output["model_output"] = detach_tree(model_output)
+         if self.engine_config.dynamic_context_parallel:
+             output[DCP_SAMPLE_IDS] = tu.get_non_tensor_data(data, key=DCP_SAMPLE_IDS, default=None)
+             output[DCP_GROUP_LEADER] = tu.get_non_tensor_data(data, key=DCP_GROUP_LEADER, default=False)
+--- a/verl/workers/engine/utils.py
++++ b/verl/workers/engine/utils.py
+@@ -130,6 +130,19 @@
+     return micro_batches, batch_idx_list
+ 
+ 
++def detach_tree(obj):
++    """Strip autograd graphs from nested model outputs before Ray transport."""
++    if isinstance(obj, torch.Tensor):
++        return obj.detach() if obj.requires_grad else obj
++    if isinstance(obj, dict):
++        return {k: detach_tree(v) for k, v in obj.items()}
++    if isinstance(obj, list):
++        return [detach_tree(v) for v in obj]
++    if isinstance(obj, tuple):
++        return tuple(detach_tree(v) for v in obj)
++    return obj
++
++
+ def postprocess_batch_func(output_lst, indices, data: TensorDict):
+     """postprocess the output of a forward_backward_batch.
+     output_lst is a list of dict containing outputs for each micro-batch
+--- a/verl/workers/rollout/vllm_rollout/utils.py
++++ b/verl/workers/rollout/vllm_rollout/utils.py
+@@ -281,12 +281,19 @@
+             quant_reload_states = [
+                 (model, prepare_quanted_weights_for_loading(model)) for model in self._iter_all_models()
+             ]
++        elif os.getenv("HY4_RL_DENSE_GATE_CPU_STAGING") == "1":
++            from vllm.model_executor.model_loader.reload import initialize_layerwise_reload
++
++            with torch.device(self.device):
++                for model in self._iter_all_models():
++                    patch_vllm_moe_model_weight_loader(model)
++                    initialize_layerwise_reload(model)
++
++        # =========================== step 2: receive weights and update ===========================
+         else:
+-            # TODO(wuxibin): not need anymore for newer vllm version.
+             for model in self._iter_all_models():
+                 patch_vllm_moe_model_weight_loader(model)
+ 
+-        # =========================== step 2: receive weights and update ===========================
+         receiver = BucketedWeightReceiver(
+             zmq_handle=self._get_zmq_handle(),
+             device=self.device,
+@@ -310,6 +317,15 @@
+                 )
+                 lora_weights.clear()
+                 return
++            if not use_shm and os.getenv("HY4_RL_DENSE_GATE_CPU_STAGING") == "1":
++                # HY4's layerwise loader retains the gate until up_proj arrives.
++                # Take ownership before the receiver acknowledges this IPC bucket.
++                weights = [
++                    (name, tensor.detach().to(device="cpu", copy=True))
++                    if name == "model.layers.0.mlp.gate_proj.weight"
++                    else (name, tensor)
++                    for name, tensor in weights
++                ]
+             self._update_weights(
+                 weights,
+                 peft_config=peft_config,
+@@ -338,8 +354,15 @@
+ 
+             for model, reload_state in quant_reload_states:
+                 process_quanted_weights_after_loading(model, reload_state)
++        elif os.getenv("HY4_RL_DENSE_GATE_CPU_STAGING") == "1":
++            from vllm.model_executor.model_loader.reload import finalize_layerwise_processing
++
++            # All buckets have now been loaded. Rebuild attention/Ascend kernel
++            # tensors once, after every checkpoint-format parameter is present.
++            with torch.device(self.device):
++                for model, model_config in self._iter_all_models_with_config():
++                    finalize_layerwise_processing(model, model_config)
+         else:
+-            # Some post-load transforms are non-idempotent; run once after all buckets.
+             from vllm.model_executor.model_loader.utils import process_weights_after_loading
+ 
+             for model, model_config in self._iter_all_models_with_config():
+--- a/verl/workers/rollout/vllm_rollout/vllm_async_server.py
++++ b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
+@@ -927,7 +927,23 @@
+         self.global_steps = global_steps
+ 
+     async def wait_for_requests_to_drain(self):
+-        await self.engine.wait_for_requests_to_drain()
++        if os.getenv("HY4_DP_DRAIN_BARRIER") != "1":
++            await self.engine.wait_for_requests_to_drain()
++            return
++        core = self.engine.engine_core
++        engines = tuple(core.core_engines)
++        expected = int(os.environ["HY4_DP_DRAIN_EXPECTED_ENGINES"])
++        if len(engines) != expected or len(set(engines)) != expected:
++            raise RuntimeError(f"Expected {expected} distinct DP engines, got {engines!r}")
++        async with asyncio.timeout(300):
++            await self.engine.pause_generation(mode="wait", clear_cache=False)
++            paused = await asyncio.gather(*(
++                core._call_utility_async("is_scheduler_paused", engine=engine) for engine in engines
++            ))
++        if not all(value is True for value in paused):
++            raise RuntimeError(f"Missing DP pause acknowledgement: {paused!r}")
++        if self.engine.output_processor.request_states or core.reqs_in_flight:
++            raise RuntimeError("Rollout requests remain after all schedulers acknowledged pause")
+ 
+     async def abort_all_requests(self, reset_prefix_cache: bool = True) -> dict[str, Any]:
+         """Abort all ongoing generation requests.

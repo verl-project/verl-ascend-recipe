@@ -1,0 +1,51 @@
+--- a/megatron/core/optimizer/distrib_optimizer.py
++++ b/megatron/core/optimizer/distrib_optimizer.py
+@@ -784,6 +784,8 @@
+         optimizer state (e.g., exp_avg, exp_avg_sq) are stored in a separate
+         checkpoint file by calling 'save_parameter_state()'.
+         """
++        if self.optimizer is None:
++            return {}
+         inner_state_dict = self.optimizer.state_dict()
+         state_dict = {}
+ 
+@@ -867,6 +869,10 @@
+         - state_order : The index of a parameter within the shared parameter
+             list.
+         """
++        if self.optimizer is None:
++            if state_dict:
++                raise ValueError("Cannot load nonempty optimizer state into a stub")
++            return
+         if self.ddp_config.use_megatron_fsdp:
+             # When using Megatron-FSDP, directly load the optimizer state
+             # into the wrapped optimizer.
+@@ -1441,6 +1447,8 @@
+ 
+         Regular state dict parameters are saved on DP rank 0 and loaded on all ranks.
+         """
++        if self.optimizer is None:
++            return {}
+         if sharding_type is not None:
+             log_single_rank(
+                 logger,
+--- a/megatron/core/optimizer/optimizer.py
++++ b/megatron/core/optimizer/optimizer.py
+@@ -1552,6 +1552,8 @@
+ 
+         steps = []
+         for optimizer in self.chained_optimizers:
++            if optimizer.is_stub_optimizer:
++                continue
+             for param_group in optimizer.optimizer.param_groups:
+                 if len(param_group['params']) > 0 and 'step' in param_group:
+                     steps.append(param_group['step'])
+@@ -1559,6 +1561,8 @@
+         assert len(steps) <= 1, f"steps: {steps}"
+         step = steps[0] if len(steps) == 1 else None
+         for optimizer in self.chained_optimizers:
++            if optimizer.is_stub_optimizer:
++                continue
+             for param_group in optimizer.optimizer.param_groups:
+                 if len(param_group['params']) > 0 and 'step' in param_group:
+                     param_group['step'] = step
