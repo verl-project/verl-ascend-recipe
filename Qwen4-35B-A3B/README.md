@@ -55,6 +55,6 @@ MODE=exact TOTAL_TRAINING_STEPS=3 bash "$RUN"
 
 ## 验证结果
 
-在 A5 单机 8 卡上，手工安装环境连续完成了 197 步 DAPO-Math-17K 训练。仅统计已完成的步骤，rollout 与 old、old 与 update 两组 FP32 log-prob 各比较 23,274,019 个有效回答 token，逐位差异均为 0。
+在 A5 单机 8 卡上，手工安装环境连续完成了 197 步 DAPO-Math-17K 训练，Reward 整体呈上升趋势。仅统计已完成的步骤，rollout 与 old、old 与 update 两组 FP32 log-prob 各比较 23,274,019 个有效回答 token，逐位差异均为 0。
 
-使用相同四仓补丁构建的独立 RL 镜像另行完成了 3 步端到端验证。A3 已核验基础镜像，尚未验证训练。
+使用相同四仓补丁构建的独立 RL 镜像另行完成了 3 步端到端验证。
