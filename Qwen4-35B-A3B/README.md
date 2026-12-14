@@ -12,9 +12,7 @@
 
 ### DAPO-Math-17K 训练与 AIME 2025 评测
 
-每步取 16 条 prompt，每条采样 5 个回答，197 步共生成 15,760 个训练回答。训练使用的[数学评分函数](https://github.com/verl-project/verl/blob/a36088ec1cc5d5d7c5752876ce67df1a54da1adb/verl/experimental/reward_loop/reward_score/math_dapo.py#L252-L282)对正确回答给 +1，错误回答给 −1。下图仅在统计时换算为**答对 1 分、答错 0 分**，每步判对率为 `(critic/rewards/mean + 1) / 2`。深色线取当前步及前 9 步的平均值。
-
-![DAPO 回答判对率及 10 步移动平均，前 10 步为 28.63%，最后 10 步为 65.75%](docs/images/dapo-reward-197-steps.png)
+每步取 16 条 prompt，每条采样 5 个回答，197 步共生成 15,760 个训练回答。训练使用的[数学评分函数](https://github.com/verl-project/verl/blob/a36088ec1cc5d5d7c5752876ce67df1a54da1adb/verl/experimental/reward_loop/reward_score/math_dapo.py#L252-L282)对正确回答给 +1，错误回答给 −1。下表按答对 1 分、答错 0 分统计，判对率由 `(critic/rewards/mean + 1) / 2` 换算。
 
 | 统计区间 | 答对数 / 训练回答数 | 判对率 |
 | --- | ---: | ---: |
@@ -23,10 +21,6 @@
 | 第 1–197 步 | 8,684 / 15,760 | 55.10% |
 
 AIME 2025 固定使用同一组 30 道题，每题贪心生成一次。按验证文件中的 `acc` 统计，训练前及每 10 步评测一次，共 20 轮。第 197 步没有单独评测。
-
-![AIME 2025 正确率与阶段均值，四个阶段的平均正确率依次为 36.67%、40.67%、41.33% 和 42.00%](docs/images/aime2025-stage-accuracy.png)
-
-绿色实线表示每 5 轮的平均正确率，按时间顺序分组，覆盖全部 20 轮。蓝色虚线连接训练前的基线和各组代表点。代表点在评测结束后选取，每组取最接近均值的一轮，同分时取较晚的一轮。逐轮结果有波动，其中 7 轮的正确率低于上一轮。
 
 | AIME 2025 评测 | 答对题数 | 正确率 |
 | --- | ---: | ---: |
@@ -117,10 +111,15 @@ docker pull "$IMAGE"
 
 本次使用默认并行配置，actor 和 reference 均为 FSDP=8、EP=8、PLE VP=8、CP=1。rollout 为 TP=4、PP=1。每步 16 条 prompt，每条采样 5 个回答，prompt 和 response 上限分别为 1024 和 2048 tokens。使用 GRPO 和 actor KL loss，系数为 0.01，学习率为 `1e-6`。训练数据按原顺序读取，每卡每个 micro-batch 处理 1 条序列。
 
+启动脚本默认读取以下容器内路径。按此布局挂载时可以直接运行。路径不同时，在启动前用同名环境变量覆盖，例如 `export MODEL_PATH=/inputs/my-model`。
+
+| 环境变量 | 默认路径 |
+| --- | --- |
+| `MODEL_PATH` | `/inputs/Qwen4-35B-A3B` |
+| `TRAIN_FILE` | `/inputs/dapo-math-17k/train.jsonl` |
+| `TEST_FILE` | `/inputs/AIME2025/test.parquet` |
+
 ```bash
-export MODEL_PATH=/inputs/Qwen4-35B-A3B
-export TRAIN_FILE=/inputs/dapo-math-17k/train.jsonl
-export TEST_FILE=/inputs/AIME2025/test.parquet
 export RUN="$RECIPE_DIR/examples/run_qwen4_35b_a3b_fsdp_turbo.sh"
 bash "$RUN" --dry-run
 # 确认设备空闲、路径和参数正确后，先跑一步

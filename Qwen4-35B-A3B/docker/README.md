@@ -105,13 +105,11 @@ docker exec -it qwen4-rl-950 bash
 source /opt/qwen4/activate.sh
 python3 "$RECIPE_DIR/runtime.py" verify
 
-export MODEL_PATH=/inputs/Qwen4-35B-A3B
-export TRAIN_FILE=/inputs/dapo-math-17k/train.jsonl
-export TEST_FILE=/inputs/AIME2025/test.parquet
-
+# 使用 /inputs 下的默认路径。如需覆盖，请在启动前设置 MODEL_PATH、TRAIN_FILE 或 TEST_FILE。
+bash "$RUN" --dry-run
 MODE=exact TOTAL_TRAINING_STEPS=3 FAIL_ON_NONZERO=0 bash "$RUN"
 ```
 
-模型需包含完整 PLE 权重，数据字段见[准备权重与数据](../README.md#3-准备权重与数据)。默认 FSDP/EP/VP 均为 8，rollout TP=4，每步 16 条 prompt，每条采样 5 次，长度上限为 1024/2048，actor KL loss 系数为 0.01。
+模型需包含完整 PLE 权重，默认路径见[启动训练](../README.md#4-启动训练)，数据字段见[准备权重与数据](../README.md#3-准备权重与数据)。默认 FSDP/EP/VP 均为 8，rollout TP=4，每步 16 条 prompt，每条采样 5 次，长度上限为 1024/2048，actor KL loss 系数为 0.01。
 
 `MODE=exact` 采集并复核两组 FP32 log-prob，`MODE=train` 关闭证据采集。证据可能包含输入 token 和部分模型参数，请限制输出目录的访问权限。默认不保存 checkpoint，不自动恢复训练。周期评测参数见[启动训练](../README.md#4-启动训练)。

@@ -5,9 +5,12 @@ umask 077
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 # shellcheck source=/dev/null
 source "$here/env.sh"
-: "${MODEL_PATH:?Set MODEL_PATH to the local Qwen4-35B-A3B checkpoint}"
-: "${TRAIN_FILE:?Set TRAIN_FILE to the prepared DAPO training data}"
-: "${TEST_FILE:?Set TEST_FILE to the validation data}"
+
+# 默认使用容器内的 /inputs 挂载，可通过同名环境变量覆盖。
+MODEL_PATH=${MODEL_PATH:-/inputs/Qwen4-35B-A3B}
+TRAIN_FILE=${TRAIN_FILE:-/inputs/dapo-math-17k/train.jsonl}
+TEST_FILE=${TEST_FILE:-/inputs/AIME2025/test.parquet}
+
 MODEL_PATH=$(realpath "$MODEL_PATH")
 TRAIN_FILE=$(realpath "$TRAIN_FILE")
 TEST_FILE=$(realpath "$TEST_FILE")

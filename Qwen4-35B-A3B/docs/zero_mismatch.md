@@ -1,6 +1,6 @@
 # 检查 rollout、old 和 update 的 log-prob 一致性
 
-训练前先完成[安装与自检](../README.md)，并设置 `RUN`、`MODEL_PATH`、`TRAIN_FILE`、`TEST_FILE` 和 `WORKSPACE_DIR`。在空闲节点用默认的一次 PPO epoch 和一个完整 mini-batch 采集两步。
+训练前先完成[安装与自检](../README.md)，并设置 `RUN` 和 `WORKSPACE_DIR`。如果模型或数据不在[默认路径](../README.md#4-启动训练)，可设置 `MODEL_PATH`、`TRAIN_FILE` 或 `TEST_FILE` 覆盖。在空闲节点用默认的一次 PPO epoch 和一个完整 mini-batch 采集两步。
 
 ```bash
 MODE=exact TOTAL_TRAINING_STEPS=2 bash "$RUN"
