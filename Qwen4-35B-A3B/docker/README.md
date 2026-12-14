@@ -1,30 +1,10 @@
-# Qwen4-35B-A3B · Ascend 950 RL 镜像
+# 在 Ascend 950DT 上构建并运行 Qwen4 RL 镜像
 
-适用环境为 **Linux ARM64、Ascend 950DT（A5）单机 8 卡、openEuler 24.03 LTS SP4**。镜像面向 DAPO-Math-17K 上的 GRPO 训练，使用 FSDPTurbo 训练和 vLLM-Ascend 推理。
-
-| 交付项 | 名称 |
-| --- | --- |
-| Dockerfile | [Dockerfile.qwen4_35b_a3b.950.openeuler24.03.rl](Dockerfile.qwen4_35b_a3b.950.openeuler24.03.rl) |
-| 镜像标签 | `qwen4_35b_a3b-950-openeuler24.03-rl` |
-| 本地镜像名示例 | `verl-ascend-recipe:qwen4_35b_a3b-950-openeuler24.03-rl` |
-
-## A5 验证结果
-
-使用本目录的 Dockerfile 构建镜像后，在全新容器中运行 3 步 DAPO GRPO。仅挂载设备、驱动、输入和独立的本地输出目录。四仓均从镜像内的 `/opt/qwen4` 加载，运行前没有补装依赖或挂载原开发环境的源码与编译缓存。
-
-| 训练步 | 整步耗时（秒） | 吞吐（tokens/s/卡） | 有效回答 token | rollout 与 old 差异数 | old 与 update 差异数 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 1 | 586.83 | 32.01 | 137,534 | 0 | 0 |
-| 2 | 239.51 | 87.00 | 153,610 | 0 | 0 |
-| 3 | 238.07 | 86.47 | 153,137 | 0 | 0 |
-
-[逐位复核](../docs/zero_mismatch.md)覆盖 240 个回答，两组 FP32 log-prob 各比较 444,281 个有效 token，最大绝对误差均为 0。训练和独立复核均正常退出。排除首步后，后两步平均耗时 238.79 秒，按有效 prompt 和回答总 token 数计算的区间吞吐为 86.73 tokens/s/卡。该短跑用于验证生成、更新和权重同步，未运行 AIME 评测。
-
-镜像沿用 [recipe 提交 745d2df](https://github.com/xssty123/verl-ascend-recipe/tree/745d2dfab0be00703f40dab97ec41861cb2b3385/Qwen4-35B-A3B) 的四仓补丁和 Python TextGR 实现。[197 步长跑](../README.md#a5-实测结果)使用手工安装环境。两次实测的四仓 Git 树一致。下文的镜像标签用于本地构建，未发布预构建镜像。
+适用于 Linux ARM64 单机 8 卡。使用 [Dockerfile](Dockerfile.qwen4_35b_a3b.950.openeuler24.03.rl) 从 A5 openEuler 基础镜像构建本地 RL 镜像，内置打过补丁的四仓、原生扩展和训练环境。下文的 RL 标签仅供本地构建，Quay 提供的是基础推理镜像。
 
 ## 构建镜像
 
-使用 ARM64 Linux 构建机。进入 `verl-ascend-recipe` 仓库根目录后执行以下命令。构建上下文必须是 **`Qwen4-35B-A3B/`**，其中包含 [install.sh](../install.sh)、[runtime.py](../runtime.py)、[四仓补丁](../patch/)及[训练示例](../examples/run_qwen4_35b_a3b_fsdp_turbo.sh)。
+从仓库根目录执行。构建上下文为 `Qwen4-35B-A3B/`。需要访问 Quay、GitHub、GitCode、openEuler、Python 包源和算子下载源。
 
 ```bash
 cd Qwen4-35B-A3B || exit 1
@@ -36,29 +16,11 @@ docker build \
     -t "$IMAGE" .
 ```
 
-Dockerfile 固定了 [Quay A5 基础镜像的 ARM64 摘要](../docs/images.md#镜像里的依赖)，四仓提交和预期 Git 树见 [REQUIRED_VERL.txt](../REQUIRED_VERL.txt)。
-
-需要访问 Quay、GitHub、GitCode、openEuler、华为云 PyPI 和算子下载源。可用 `--build-arg PIP_INDEX_URL=...` 指定包源。若 GitHub 受限，可用 `--build-arg GITHUB_BASE=...` 指定受信任的 GitHub 镜像前缀，替换 Git URL 中的 `https://github.com`。构建参数中不要放凭据。基础镜像和 Git 提交均有固定摘要或版本校验。Git 浅克隆生成的开发版包号可能与完整历史不同，核对源码时请以提交和补丁树为准。
-
-## 镜像内容
-
-| 组件 | 本次安装基线 |
-| --- | --- |
-| Python / CANN | `3.12.13` / `9.3.0.P253` |
-| torch / torch-npu / triton-ascend | `2.10.0+cpu` / `2.10.0.post7` / `3.6.0.post2` |
-| flash-linear-attention-npu-a5 / flash-attn-npu | `26.11.0.dev20261126+7b0b1b7` / `0.6.0` |
-| Transformers / kernels / NumPy | `5.26.0` / `0.19.1` / `2.5.5` |
-| Ray / TransferQueue / tensordict / torchdata | `2.48.0` / `0.1.12` / `0.10.0` / `0.11.0` |
-| PyArrow / PyAV / TensorBoard | `24.0.0` / `18.1.1` / `2.22.0` |
-| TorchCodec | `v0.10.0` 源码编译 CPU 版，实测 FFmpeg `6.1.1` |
-
-构建顺序为 **vLLM → vLLM-Ascend → verl → FSDPTurbo**。vLLM 使用 `VLLM_TARGET_DEVICE=empty`，vLLM-Ascend 按 `ascend950dt_9582` 编译，catlass 固定到 `41bf90da`。构建时 `VLLM_BATCH_INVARIANT=1`，训练时为 `0`。推理侧构建副本位于 `/opt/qwen4/build`，与运行源码使用相同的补丁树。可编辑安装和软链接依赖这些目录。
-
-原始镜像的 Transformers 5.19.0 缺少 `qwen4_moe`，本次采用 5.26.0。实测的 Transformers 和 NumPy 与部分包的版本声明有冲突，两套环境的 `pip check` 均返回非零。安装细节见[版本差异与排查](../docs/images.md#版本差异与排查)。镜像内 `/opt/qwen4/packages.json` 记录构建时解析出的包版本。
+四仓基线和补丁树见 [REQUIRED_VERL.txt](../REQUIRED_VERL.txt)。如需替换包源或 GitHub 下载地址，可传入 `--build-arg PIP_INDEX_URL=...` 或 `--build-arg GITHUB_BASE=...`，请使用可信源且不要在参数中写入凭据。
 
 ## 启动容器
 
-**建议将 `OUTPUT_DIR` 设在宿主机本地 SSD 或 NVMe 上。** [启动脚本](../examples/run_qwen4_35b_a3b_fsdp_turbo.sh)会在每次运行目录下创建 `tmp/`，供 Ray 和临时文件使用。第一次将输出目录挂到 NFS 时，首步 rollout 中 Triton 清理临时目录出现 `OSError: [Errno 39] Directory not empty`，随后推理引擎退出。使用同一镜像和训练参数，将输出切换至本地 NVMe 后完成了上述 3 步。可在训练结束后再将需要保留的文件归档至共享盘。
+建议把 `OUTPUT_DIR` 放在宿主机本地 SSD 或 NVMe 上。Ray 和 Triton 使用运行目录下的临时文件。实测在 NFS 上遇到过 Triton 清理目录失败并导致推理引擎退出，切换至本地 NVMe 后通过。
 
 在允许使用特权容器、host 网络和 host IPC 的专用节点上执行。先确认设备 0–7 空闲、宿主机 `/dev/shm` 空间充足。将 `INPUT_DIR` 换成存放权重和数据集的绝对路径。容器内 `/inputs` 只读，`/opt/qwen4/runs` 将日志、评测结果和证据写回宿主机。不要用宿主机目录覆盖整个 `/opt/qwen4`。
 
@@ -97,19 +59,193 @@ df -h /dev/shm
 docker exec -it qwen4-rl-950 bash
 ```
 
-## 运行 GRPO
+进入容器后按 [启动训练](../README.md#启动训练) 激活环境、完成自检并运行 GRPO。每次打开新 shell 都需执行 `source /opt/qwen4/activate.sh`。
 
-在容器内执行。`activate.sh` 由 Dockerfile 生成，负责加载 CANN、ATB、虚拟环境和四仓源码。每个新 shell 都需重新激活。首次使用容器时，`runtime.py verify` 在实际设备上生成训练脚本需要的 `/opt/qwen4/environment.json`，更换设备或环境后应重新生成。
+## 基础镜像与版本
+
+| 设备 | Quay 基础镜像 | 多架构索引摘要 |
+| --- | --- | --- |
+| A5 | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a5-openeuler` | `sha256:942b9d0f23ada4758f4fc2687c4684c72493d70c9872ab9d40013f32fce3410d` |
+| A3 | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a3-openeuler` | `sha256:cafa8e559367fcee1ff0878ef80cc7da8064e259f8e8c998a27c3e94d23fadb8` |
+
+两款基础镜像均提供 ARM64 和 AMD64 构建。Dockerfile 固定 A5 ARM64 manifest，`SOC_VERSION=ascend950dt_9582`，不适用于直接替换成 A3 标签。容器内可查阅 `/usr/share/vllm-ascend/build-info.json` 和 RL 镜像的 `/opt/qwen4/packages.json`。
+
+| 组件 | 本次安装基线 |
+| --- | --- |
+| Python / CANN | `3.12.13` / `9.3.0.P253` |
+| torch / torch-npu / triton-ascend | `2.10.0+cpu` / `2.10.0.post7` / `3.6.0.post2` |
+| flash-linear-attention-npu-a5 / flash-attn-npu | `26.11.0.dev20261126+7b0b1b7` / `0.6.0` |
+| Transformers / kernels / NumPy | `5.26.0` / `0.19.1` / `2.5.5` |
+| Ray / TransferQueue / tensordict / torchdata | `2.48.0` / `0.1.12` / `0.10.0` / `0.11.0` |
+| PyArrow / PyAV / TensorBoard | `24.0.0` / `18.1.1` / `2.22.0` |
+| TorchCodec | `v0.10.0` 源码编译 CPU 版，实测 FFmpeg `6.1.1` |
+
+A5 基础镜像的 Transformers 5.19.0 缺少 `qwen4_moe`，因此先安装 5.26.0，再补装训练依赖。保留镜像的 triton-ascend 3.6.0.post2，直接安装 verl 原始 `requirements-npu.txt` 会要求 3.2.2。实测的 Transformers 和 NumPy 与部分依赖声明冲突，`pip check` 仍会返回非零。
+
+## 手工安装
+
+如果已准备好匹配的原生扩展、训练依赖、CANN 和 ATB，可复用当前 Python 环境。从仓库根目录执行以下命令，使用新的工作目录。执行安装脚本前请勿加载本目录的 `setup/env.sh`。
 
 ```bash
-source /opt/qwen4/activate.sh
-python3 "$RECIPE_DIR/runtime.py" verify
-
-# 使用 /inputs 下的默认路径。如需覆盖，请在启动前设置 MODEL_PATH、TRAIN_FILE 或 TEST_FILE。
-bash "$RUN" --dry-run
-MODE=exact TOTAL_TRAINING_STEPS=3 FAIL_ON_NONZERO=0 bash "$RUN"
+export RECIPE_DIR="$PWD/Qwen4-35B-A3B"
+export WORKSPACE_DIR="$HOME/q4-work"
+bash "$RECIPE_DIR/setup/install.sh"
+export RUN="$RECIPE_DIR/examples/run_qwen4_35b_a3b_fsdp_turbo.sh"
 ```
 
-模型需包含完整 PLE 权重，默认路径见[启动训练](../README.md#4-启动训练)，数据字段见[准备权重与数据](../README.md#3-准备权重与数据)。默认 FSDP/EP/VP 均为 8，rollout TP=4，每步 16 条 prompt，每条采样 5 次，长度上限为 1024/2048，actor KL loss 系数为 0.01。
+如果从原始 A5 推理镜像开始，请跳过以上命令，使用下方完整流程。
 
-`MODE=exact` 采集并复核两组 FP32 log-prob，`MODE=train` 关闭证据采集。证据可能包含输入 token 和部分模型参数，请限制输出目录的访问权限。默认不保存 checkpoint，不自动恢复训练。周期评测参数见[启动训练](../README.md#4-启动训练)。
+<details>
+<summary>从 A5 基础推理镜像手工安装四仓</summary>
+
+在仓库根目录使用上面的[启动容器命令](#启动容器)，先做以下替换。
+
+- 将 `IMAGE` 设为 `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a5-openeuler`，将容器名改成未使用的名称。
+- 保留设备、驱动和 `/inputs`，把输出挂载替换为 `-v "$OUTPUT_DIR:/work"`，另加 `-v "$PWD:/recipe:ro"`。
+
+以下操作在同一容器内依次执行。
+
+**1. 加载环境并应用补丁**
+
+```bash
+export RECIPE_DIR=/recipe/Qwen4-35B-A3B
+export WORKSPACE_DIR=/work/q4-6645
+export BUILD_DIR=/work/q4-build
+export Q4_ENV=/opt/qwen4
+mkdir -p "$WORKSPACE_DIR" "$Q4_ENV/cache"
+cd /work
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+ir=/usr/local/Ascend/cann-9.3.0/share/info/ascendnpu-ir/bin/set_env.sh
+if [[ -f "$ir" ]]; then source "$ir"; fi
+source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
+export LD_LIBRARY_PATH="/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export XDG_CACHE_HOME="$Q4_ENV/cache" HF_HOME="$Q4_ENV/cache/hf"
+export PIP_CACHE_DIR="$Q4_ENV/cache/pip" TORCH_EXTENSIONS_DIR="$Q4_ENV/cache/torch"
+export MAX_JOBS=6 CMAKE_BUILD_PARALLEL_LEVEL=6 CARGO_BUILD_JOBS=4 OMP_NUM_THREADS=1
+# 可按网络环境替换为其他可信包源
+export PIP_INDEX_URL=https://mirrors.huaweicloud.com/repository/pypi/simple/
+npu-smi info
+python3 -m pip list --format=json > "$WORKSPACE_DIR/packages-base.json"
+python3 -m venv --system-site-packages "$Q4_ENV/venv"
+source "$Q4_ENV/venv/bin/activate"
+python3 -m pip --version
+```
+
+如有本地 Git 镜像，可设置 `LOCAL_REPOS_DIR` 指向包含 `verl/`、`FSDPTurbo/`、`vllm/` 和 `vllm-ascend/` 的目录。四仓补丁应用在暂存区，出现四个 `Verified` 后再继续。
+
+```bash
+bash "$RECIPE_DIR/setup/install.sh" --source-only
+```
+
+**2. 准备独立的构建目录**
+
+构建会写入源码目录。将两份推理补丁重放到独立副本，并对比 Git 树。请保留构建目录，可编辑安装和原生库链接都依赖它。
+
+```bash
+(
+    set -eo pipefail
+    mkdir -p "$BUILD_DIR"
+    for repo in vllm vllm-ascend; do
+        src="$WORKSPACE_DIR/$repo"
+        dst="$BUILD_DIR/$repo"
+        tree=$(git -C "$src" write-tree)
+        test ! -e "$dst"
+        git clone --no-hardlinks --no-checkout "$src" "$dst"
+        git -C "$dst" checkout --detach "$(git -C "$src" rev-parse HEAD)"
+        git -C "$src" diff --cached --binary --no-ext-diff --no-textconv HEAD |
+            git -C "$dst" -c apply.whitespace=nowarn apply --index
+        test "$(git -C "$dst" write-tree)" = "$tree"
+        git -C "$dst" diff --exit-code --quiet
+    done
+    dst="$BUILD_DIR/vllm-ascend"
+    sub=csrc/third_party/catlass
+    ref=$(git -C "$dst" rev-parse ":$sub")
+    test "$ref" = 41bf90da655bba3c66d0acd7e00abe33960ecfd6
+    if [[ -n "${LOCAL_REPOS_DIR:-}" && -e "$LOCAL_REPOS_DIR/vllm-ascend/$sub/.git" ]]; then
+        git clone --no-hardlinks --no-checkout "$LOCAL_REPOS_DIR/vllm-ascend/$sub" "$dst/$sub"
+        git -C "$dst/$sub" checkout --detach "$ref"
+    else
+        git -C "$dst" submodule update --init --recursive -- "$sub"
+    fi
+    test "$(git -C "$dst/$sub" rev-parse HEAD)" = "$ref"
+    test -d "$dst/$sub/include"
+)
+```
+
+**3. 依次安装 vLLM、vLLM-Ascend、verl、FSDPTurbo**
+
+```bash
+# vLLM
+python3 -c 'import setuptools, setuptools_scm, setuptools_rust, wheel, packaging, jinja2' ||
+    python3 -m pip install 'setuptools>=77,<81' 'setuptools-scm>=8' 'setuptools-rust>=1.9' wheel packaging jinja2
+VLLM_TARGET_DEVICE=empty python3 -m pip install --no-build-isolation --no-deps -e "$BUILD_DIR/vllm"
+```
+
+```bash
+# vLLM-Ascend
+(
+    set -e
+    test "${SOC_VERSION:-}" = ascend950dt_9582 || { echo 'Check the A5 image and SOC_VERSION' >&2; exit 1; }
+    export GIT_CONFIG_GLOBAL="$Q4_ENV/git-build.config"
+    export PYTHONPATH="$BUILD_DIR/vllm${PYTHONPATH:+:$PYTHONPATH}"
+    export VLLM_BATCH_INVARIANT=1 COMPILE_CUSTOM_KERNELS=1
+    python3 -c 'import pybind11, cmake' || python3 -m pip install 'cmake>=3.26' pybind11
+    python3 -m pip install -v --no-build-isolation --no-deps -e "$BUILD_DIR/vllm-ascend"
+    test -d "$BUILD_DIR/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer"
+)
+```
+
+```bash
+# verl
+python3 -m pip install --only-binary=:all: \
+    transformers==5.26.0 kernels==0.19.1 numpy==2.5.5 tensorboard==2.22.0
+python3 -c 'from transformers.models.qwen4_moe import configuration_qwen4_moe as cfg; print(cfg.__file__)'
+python3 "$RECIPE_DIR/setup/runtime.py" deps
+python3 -m pip install --no-build-isolation --no-deps -e "$WORKSPACE_DIR/verl"
+```
+
+```bash
+# FSDPTurbo
+python3 -m pip install --no-build-isolation --no-deps -e "$WORKSPACE_DIR/FSDPTurbo"
+python3 -m pip install pyarrow==24.0.0
+```
+
+**4. 构建 CPU 版 TorchCodec**
+
+实测 ARM64 的 TorchCodec 0.11.0 wheel 依赖 CUDA 库 `libnvrtc.so.13`。使用 FFmpeg 开发包和 TorchCodec v0.10.0 源码进行 CPU 构建。
+
+```bash
+(
+    set -eo pipefail
+    dnf -y --disablerepo='*' --enablerepo='OS,everything,EPOL,update' \
+        --setopt=install_weak_deps=False install ffmpeg-devel
+    pkg-config --modversion libavcodec libavformat libavfilter libavdevice libavutil libswscale libswresample
+    git clone --depth 1 --branch v0.10.0 https://github.com/meta-pytorch/torchcodec.git "$Q4_ENV/torchcodec"
+    cd "$Q4_ENV/torchcodec"
+    test "$(git rev-parse HEAD)" = 0b261b98080925f2b709712a5491a1e8dd817065
+    export TORCH_DEVICE_BACKEND_AUTOLOAD=0 ENABLE_CUDA=OFF BUILD_VERSION=0.10.0
+    export TORCHCODEC_DISABLE_COMPILE_WARNING_AS_ERROR=1
+    export CMAKE_PREFIX_PATH="$(python3 -c 'import pybind11; print(pybind11.get_cmake_dir())')${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+    export MAX_JOBS=4 CMAKE_BUILD_PARALLEL_LEVEL=4
+    python3 -m pip install --no-build-isolation --no-deps -e .
+)
+```
+
+**5. 完成运行时自检**
+
+先让 [runtime.py](../setup/runtime.py) 从构建副本定位原生扩展，再通过 [env.sh](../setup/env.sh) 加载四仓运行源码。自检确认 NPU 类型、算子和导入路径，并保存 `$WORKSPACE_DIR/environment.json`。
+
+```bash
+(
+    set -e
+    python3 -c 'import pyarrow; from torchcodec.decoders import AudioDecoder, VideoDecoder'
+    export PYTHONPATH="$BUILD_DIR/vllm:$BUILD_DIR/vllm-ascend${PYTHONPATH:+:$PYTHONPATH}"
+    bash "$RECIPE_DIR/setup/install.sh" --runtime-only
+)
+export RUN="$RECIPE_DIR/examples/run_qwen4_35b_a3b_fsdp_turbo.sh"
+bash "$RUN" --dry-run
+```
+
+自检通过后，可按 [启动训练](../README.md#启动训练) 中的 `MODE=exact` 命令启动。手工环境已激活自己的 venv，无需执行 RL 镜像专用的 `activate.sh`。再次进入时请恢复各目录变量、加载 CANN 和 ATB，并执行 `source "$Q4_ENV/venv/bin/activate"`。
+
+</details>

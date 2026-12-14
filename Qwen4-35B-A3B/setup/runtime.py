@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(os.environ["WORKSPACE_DIR"]).resolve()
-HERE = Path(__file__).resolve().parent
+RECIPE = Path(__file__).resolve().parents[1]
 REPOS = {"verl": "verl", "fsdp_turbo": "FSDPTurbo", "vllm": "vllm", "vllm_ascend": "vllm-ascend"}
 
 
@@ -84,7 +84,7 @@ def prepare():
         source = Path(spec.origin).resolve().parent
         dest = ROOT / REPOS[name] / name
         if source == dest:
-            raise RuntimeError("Start a fresh shell without the recipe PYTHONPATH before running install.sh")
+            raise RuntimeError("Start a fresh shell without the recipe PYTHONPATH before running setup/install.sh")
         print(f"Native artifacts for {name} from {source}")
         link(source / "_version.py", dest / "_version.py")
         if name == "vllm_ascend":
@@ -109,7 +109,7 @@ def prepare():
         script = source_root / "scripts/build_textgr_chunks.py"
         subprocess.run([sys.executable, str(script), str(source_root)], check=True)
         native = source_root / "runtime/q4_textgr_chunks/q4_textgr_chunks.so"
-    src = Path(native).resolve(strict=True) if native else HERE / "ops/q4_textgr_chunks.py"
+    src = Path(native).resolve(strict=True) if native else RECIPE / "ops/q4_textgr_chunks.py"
     dst = target / ("q4_textgr_chunks.so" if native else "q4_textgr_chunks.py")
     if any(p != dst for p in target.glob("q4_textgr_chunks.*")):
         raise RuntimeError("Use a fresh workspace to change TextGR implementations")

@@ -1,4 +1,4 @@
-# The root install_verl.sh installs only the verl base. Use this recipe's install.sh.
+# The root install_verl.sh installs only the verl base. Use this recipe's setup/install.sh.
 UPSTREAM=https://github.com/verl-project/verl.git
 MODE=pinned_commit
 COMMIT=a36088ec1cc5d5d7c5752876ce67df1a54da1adb

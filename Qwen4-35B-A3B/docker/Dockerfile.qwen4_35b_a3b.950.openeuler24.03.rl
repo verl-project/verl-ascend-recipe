@@ -30,13 +30,14 @@ RUN test "$(uname -m)" = aarch64 && [[ "$MAX_JOBS" =~ ^[1-9][0-9]*$ ]] && \
         > "$WORKSPACE_DIR/activate.sh"
 
 # Use the recipe's pins and patch checks. Do not include the host checkout or logs.
-COPY REQUIRED_VERL.txt install.sh runtime.py env.sh /opt/qwen4/recipe/
+COPY REQUIRED_VERL.txt /opt/qwen4/recipe/
+COPY setup/install.sh setup/runtime.py setup/env.sh /opt/qwen4/recipe/setup/
 COPY patch/*.patch /opt/qwen4/recipe/patch/
 RUN if [[ "$GITHUB_BASE" != https://github.com ]]; then \
         export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.${GITHUB_BASE%/}/.insteadOf" \
             GIT_CONFIG_VALUE_0=https://github.com/; \
     fi; \
-    bash "$RECIPE_DIR/install.sh" --source-only
+    bash "$RECIPE_DIR/setup/install.sh" --source-only
 
 # Native builds write into the source tree. Replay the staged patches in separate
 # checkouts and keep them at stable paths for editable installs and runtime links.
@@ -77,7 +78,7 @@ RUN source ./activate.sh; \
         transformers==5.26.0 kernels==0.19.1 numpy==2.5.5 tensorboard==2.22.0; \
     printf '%s\n' 'pyarrow==24.0.0' 'tensordict==0.10.0' 'torchdata==0.11.0' \
         'TransferQueue==0.1.12' 'av==18.1.1' > "$WORKSPACE_DIR/training-constraints.txt"; \
-    PIP_CONSTRAINT="$WORKSPACE_DIR/training-constraints.txt" python3 "$RECIPE_DIR/runtime.py" deps; \
+    PIP_CONSTRAINT="$WORKSPACE_DIR/training-constraints.txt" python3 "$RECIPE_DIR/setup/runtime.py" deps; \
     python3 -m pip install --no-build-isolation --no-deps -e "$WORKSPACE_DIR/verl"; \
     python3 -m pip install --no-build-isolation --no-deps -e "$WORKSPACE_DIR/FSDPTurbo"; \
     python3 -m pip install pyarrow==24.0.0
@@ -100,14 +101,14 @@ RUN source ./activate.sh; \
 
 COPY ops/q4_textgr_chunks.py /opt/qwen4/recipe/ops/
 COPY examples/run_qwen4_35b_a3b_fsdp_turbo.sh /opt/qwen4/recipe/examples/
-COPY check_evidence.py /opt/qwen4/recipe/
+COPY tools/check_evidence.py /opt/qwen4/recipe/tools/
 # Link the rebuilt extensions now. Only the target NPU host can generate environment.json.
 RUN source ./activate.sh; \
     PYTHONPATH="$BUILD_DIR/vllm:$BUILD_DIR/vllm-ascend${PYTHONPATH:+:$PYTHONPATH}" \
-        python3 "$RECIPE_DIR/runtime.py" prepare; \
+        python3 "$RECIPE_DIR/setup/runtime.py" prepare; \
     python3 -m pip list --format=json > "$WORKSPACE_DIR/packages.json"; \
     printf '%s\n' \
-        'source "$RECIPE_DIR/env.sh" || return 1' \
+        'source "$RECIPE_DIR/setup/env.sh" || return 1' \
         'export RUN="$RECIPE_DIR/examples/run_qwen4_35b_a3b_fsdp_turbo.sh"' \
         >> "$WORKSPACE_DIR/activate.sh"
 

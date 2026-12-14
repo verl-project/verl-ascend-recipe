@@ -7,10 +7,11 @@ if [[ -n "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_INDEX_FILE:-}" ]]; then
     exit 1
 fi
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+recipe=$(cd -- "$here/.." && pwd)
 : "${WORKSPACE_DIR:?Set WORKSPACE_DIR to a new dedicated directory}"
 case "${1:-}" in
     ""|--source-only|--runtime-only) ;;
-    *) echo "Usage: bash install.sh [--source-only|--runtime-only]" >&2; exit 2 ;;
+    *) echo "Usage: bash setup/install.sh [--source-only|--runtime-only]" >&2; exit 2 ;;
 esac
 [[ $# -le 1 ]] || exit 2
 mkdir -p -- "$WORKSPACE_DIR"
@@ -22,7 +23,7 @@ names=(verl FSDPTurbo vllm vllm-ascend)
 keys=(VERL FSDP_TURBO VLLM VLLM_ASCEND)
 
 field() {
-    awk -F= -v k="$1" '$1==k {print $2; n++} END {exit n!=1}' "$here/REQUIRED_VERL.txt"
+    awk -F= -v k="$1" '$1==k {print $2; n++} END {exit n!=1}' "$recipe/REQUIRED_VERL.txt"
 }
 
 for i in "${!names[@]}"; do
@@ -34,7 +35,7 @@ for i in "${!names[@]}"; do
     commits[i]=$(field "${prefix}COMMIT")
     trees[i]=$(field "${key}_TREE")
     patch=$(field "${key}_PATCH")
-    patches[i]="$here/$patch"
+    patches[i]="$recipe/$patch"
     if [[ "${1:-}" != --runtime-only && ( -e "$name" || -L "$name" ) ]]; then
         echo "Refusing to overwrite $WORKSPACE_DIR/$name" >&2
         exit 1

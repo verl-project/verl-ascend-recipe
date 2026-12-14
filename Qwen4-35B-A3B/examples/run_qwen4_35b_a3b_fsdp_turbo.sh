@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 # shellcheck source=/dev/null
-source "$here/env.sh"
+source "$here/setup/env.sh"
 
 # 默认使用容器内的 /inputs 挂载，可通过同名环境变量覆盖。
 MODEL_PATH=${MODEL_PATH:-/inputs/Qwen4-35B-A3B}
@@ -83,7 +83,10 @@ if (( dry_run )); then
     run_dir="$WORKSPACE_DIR/preview"
     ray_tmp=/tmp/qwen4-preview
 else
-    [[ -r "$WORKSPACE_DIR/environment.json" ]] || { echo "Run install.sh first" >&2; exit 1; }
+    if [[ ! -r "$WORKSPACE_DIR/environment.json" ]]; then
+        echo "Missing environment.json. Run python3 $here/setup/runtime.py verify in the prepared environment." >&2
+        exit 1
+    fi
     python3 - "$WORKSPACE_DIR/environment.json" <<'PYENV'
 import json
 import sys
@@ -91,7 +94,7 @@ import sys
 with open(sys.argv[1], encoding="utf-8") as stream:
     installed = json.load(stream)
 if installed["interpreter"] != sys.executable:
-    raise SystemExit("Activate the Python environment used by install.sh")
+    raise SystemExit("Activate the Python environment used for setup/runtime.py verify")
 print("TextGR", installed["textgr"], installed["textgr_sha256"], flush=True)
 PYENV
     mkdir -p "$WORKSPACE_DIR/runs" "$HF_MODULES_CACHE"
@@ -265,5 +268,5 @@ printf '%q ' python3 -m verl.trainer.main_ppo "${args[@]}" > "$run_dir/command.s
 echo >> "$run_dir/command.sh"
 python3 -m verl.trainer.main_ppo "${args[@]}" 2>&1 | tee "$log_file"
 if [[ "$mode" == exact ]]; then
-    python3 "$here/check_evidence.py" "$Q4_EXACT_EVIDENCE" --steps "$TOTAL_TRAINING_STEPS"
+    python3 "$here/tools/check_evidence.py" "$Q4_EXACT_EVIDENCE" --steps "$TOTAL_TRAINING_STEPS"
 fi
