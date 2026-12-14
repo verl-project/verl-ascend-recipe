@@ -1,0 +1,198 @@
+diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/engine/megatron/transformer_impl.py
+--- a/verl/workers/engine/megatron/transformer_impl.py
++++ b/verl/workers/engine/megatron/transformer_impl.py
+@@ -1024,6 +1024,9 @@
+         )
+ 
+         enable_routing_replay = tu.get_non_tensor_data(data, key="enable_routing_replay", default=False)
++        if enable_routing_replay:
++            from r3_evidence import begin_scope
++            begin_scope(forward_only)
+ 
+         if enable_routing_replay:
+             # Set to REPLAY mode: for R3 mode or actor update phase in R2 mode
+@@ -1362,10 +1369,14 @@
+         batch: TensorDict = next(batch_iter)
+         from hy4_top64_live_taps import actor_case, actor_forward
+         from hy4_top32_fused_qkv_scoring import old_logp_fused
++        from nine_o_projection import native_control, install_dense
+ 
+         case, prompt_tokens = actor_case(batch)
+         from hy4_top64_ordered_experts import DEFAULT_WEIGHT_STAGE, routing_weight_stage
+ 
++        from nine_moe_control import shared_tile_mode
++        shared_tiles = tu.get_non_tensor_data(batch, key="hy4_shared_tiles", default=False)
++        native_o = tu.get_non_tensor_data(batch, key="hy4_native_o_control", default=False)
+         scoring = tu.get_non_tensor_data(batch, key="hy4_fused_qkv_scoring", default=False)
+ 
+         weight_stage = tu.get_non_tensor_data(batch, key="hy4_moe_weight_stage", default=DEFAULT_WEIGHT_STAGE)
+@@ -1416,6 +1427,9 @@
+         loss_mask = model_inputs["loss_mask"]
+ 
+         unwrapped_model = unwrap_model(model)
++        install_dense(unwrapped_model)
++        from dual78_fp32_head import install as install_fp32_head
++        install_fp32_head(unwrapped_model)
+         cp_layout = self._get_context_parallel_layout(unwrapped_model)
+         if hasattr(unwrapped_model, "vp_stage"):
+             vp_rank = unwrapped_model.vp_stage
+@@ -1519,7 +1533,7 @@
+                 if batch_num_tokens > 0:
+                     mtp_loss_normalization_factor = routed_num_tokens / batch_num_tokens
+ 
+-            with (old_logp_fused(scoring), routing_weight_stage(weight_stage),
++            with (shared_tile_mode(shared_tiles), native_control(native_o), old_logp_fused(scoring), routing_weight_stage(weight_stage),
+                   actor_forward(case, prompt_tokens, input_ids, unwrapped_model)):
+                 output = forward_fn(
+                     model,
+@@ -1528,6 +1542,7 @@
+                     logits_processor=logits_processor,
+                     logits_processor_args=logits_processor_args,
+                     vision_model=hasattr(self.model_config.hf_config, "vision_config"),
++                    prompt_lengths=input_ids.offsets().diff() - batch["response_mask"].sum(-1),
+                     pad_token_id=self.model_config.tokenizer.pad_token_id,
+                     data_format=data_format,
+                     mtp_enable_train=self.model_config.mtp.enable and self.model_config.mtp.enable_train,
+diff --git a/verl/trainer/ppo/ray_trainer.py b/verl/trainer/ppo/ray_trainer.py
+--- a/verl/trainer/ppo/ray_trainer.py
++++ b/verl/trainer/ppo/ray_trainer.py
+@@ -1535,12 +1535,15 @@
+                     [str(uuid.uuid4()) for _ in range(len(batch.batch))], dtype=object
+                 )
+ 
++                request_uids = batch.non_tensor_batch["uid"].copy()
+                 gen_batch = self._get_gen_batch(batch)
+ 
+                 # pass global_steps to trace
+                 gen_batch.meta_info["global_steps"] = self.global_steps
+                 rollout_n = self.config.actor_rollout_ref.rollout.n
+                 gen_batch_output = gen_batch.repeat(repeat_times=rollout_n, interleave=True)
++                gen_batch_output.non_tensor_batch["hy4_candidate_id"] = np.tile(np.arange(rollout_n), len(request_uids))
++                gen_batch_output.non_tensor_batch["hy4_parent_uid"] = np.repeat(request_uids, rollout_n)
+ 
+                 if self.config.algorithm.adv_estimator == AdvantageEstimator.REMAX:
+                     # NOTE: REMAX needs one sampled rollout plus one greedy baseline per prompt.
+@@ -1612,6 +1615,7 @@
+                     # repeat to align with repeated responses in rollout
+                     batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
+                     batch = batch.union(gen_batch_output)
++                    batch.non_tensor_batch["hy4_candidate_id"] = np.tile(np.arange(rollout_n), len(request_uids))
+ 
+                     if "response_mask" not in batch.batch.keys():
+                         batch.batch["response_mask"] = compute_response_mask(batch)
+@@ -1660,7 +1664,7 @@
+                                 from hy4_top64_long_reward import capture_rollout
+ 
+                                 capture_rollout(batch, self.global_steps, self.global_steps - 1)
+-                            old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch, trace=not reward_long)
++                            old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch, trace=not reward_long, fused_qkv=reward_long)
+                             if self.global_steps == 1 and os.getenv("HY4_TOP64_RL_EVIDENCE"):
+                                 from hy4_top64_rl_gate import output_root, publish
+ 
+diff --git a/verl/workers/rollout/vllm_rollout/utils.py b/verl/workers/rollout/vllm_rollout/utils.py
+--- a/verl/workers/rollout/vllm_rollout/utils.py
++++ b/verl/workers/rollout/vllm_rollout/utils.py
+@@ -249,9 +249,25 @@
+         if not raw_sampler.__file__.endswith('/setup/overlay/sampler.py'):
+             raise RuntimeError(f'Raw-logp sampling support overlay missing: {raw_sampler.__file__}')
+         worker_sampler = self.model_runner.sampler
+-        if type(worker_sampler).forward is not raw_sampler.Sampler.forward:
+-            raise RuntimeError('The rollout sampler does not inherit the audited raw-logp forward')
+-        worker_sampler._hy4_sampling_support = (vocab_size, tuple(banned_token_ids or ()))
++        if self.use_v2_model_runner:
++            from vllm.v1.worker.gpu.sample.sampler import Sampler as V2Sampler
++            from hy4_top64_raw_scoring import apply_sampling_support
++
++            if type(worker_sampler).__call__ is not V2Sampler.__call__ or worker_sampler.logprobs_mode != "raw_logprobs":
++                raise RuntimeError("Expected the V2 raw-logprobs sampler")
++            support = (vocab_size, tuple(banned_token_ids or ()))
++            if not hasattr(worker_sampler, "_hy4_original_sample"):
++                worker_sampler._hy4_original_sample = worker_sampler.sample
++
++            def sample_with_support(logits, *args, **kwargs):
++                sampling_logits = apply_sampling_support(logits.clone(), *support)
++                return worker_sampler._hy4_original_sample(sampling_logits, *args, **kwargs)
++
++            worker_sampler.sample = sample_with_support
++        else:
++            if type(worker_sampler).forward is not raw_sampler.Sampler.forward:
++                raise RuntimeError("Expected the V1 raw-logprobs sampler")
++            worker_sampler._hy4_sampling_support = (vocab_size, tuple(banned_token_ids or ()))
+         for model in self._iter_all_models():
+             # patch weight loader to support MoE model
+             patch_vllm_moe_model_weight_loader(model)
+@@ -416,6 +432,7 @@
+             str(weight_audit), before, snapshot(audit_model),
+             get_tensor_model_parallel_rank(),
+         )
++        audit_model._hy4_loaded_version = version
+         logger.info("HY4 static reload checked=%s changed_samples=%s changed_addresses=%s", checked, changed, moved)
+ 
+     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
+diff --git a/verl/experimental/agent_loop/single_turn_agent_loop.py b/verl/experimental/agent_loop/single_turn_agent_loop.py
+--- a/verl/experimental/agent_loop/single_turn_agent_loop.py
++++ b/verl/experimental/agent_loop/single_turn_agent_loop.py
+@@ -104,6 +104,12 @@
+             extra_fields=output.extra_fields,
+         )
+ 
++        item = output.extra_fields["hy4_rollout_observation"]
++        from r3_evidence import digest_ids
++        item["r3_sha256"] = digest_ids(output.routed_experts,len(output.prompt_ids)+len(output.response_ids)-1)
++        item["parent_uid"] = str(kwargs["hy4_parent_uid"])
++        item["candidate"] = int(kwargs["hy4_candidate_id"])
++
+         # keeping the schema consistent with tool_agent_loop
+         output.extra_fields.update({"turn_scores": [], "tool_rewards": []})
+ 
+diff --git a/verl/models/mcore/model_forward.py b/verl/models/mcore/model_forward.py
+--- a/verl/models/mcore/model_forward.py
++++ b/verl/models/mcore/model_forward.py
+@@ -128,7 +128,7 @@
+             data_format: "thd" or "bshd", default is "thd",
+             why we need this?
+                 for some new models, GPT-OSS, the thd format is not supported, so we need to use the bshd format.
+-            When using the bshd format, we have to add paddings to the input_ids to meet the longest sequence length, 
++            When using the bshd format, we have to add paddings to the input_ids to meet the longest sequence length,
+             so it is recommended to disable dynamic batch size and set batch size to 1
+             """
+             assert fp8 is None, "fp8 is not supported for bshd format yet"
+@@ -278,6 +278,7 @@
+     cp_layout: str = "zigzag",
+     router_padding_mask: torch.Tensor | None = None,
+     mtp_loss_normalization_factor: float | None = None,
++    prompt_lengths=None,
+ ):
+     """Default forward pass for GPT models with optional sequence packing."""
+ 
+@@ -367,14 +368,20 @@
+                 packed_seq_params.cu_seqlens_q = logical_offsets
+                 packed_seq_params.cu_seqlens_kv = logical_offsets
+                 # HY4-VL needs the global [3, batch, seq] table before its vision merge and THD packing.
++                from nine_visual_position import visual_layout_ids
++                layout_ids = (visual_layout_ids(input_ids_rmpad, attention_mask, prompt_lengths)
++                              if prompt_lengths is not None else input_ids_rmpad)
++                model_kwargs["visual_layout_ids"] = layout_ids
+                 position_ids = build_mrope(
+-                    input_ids=input_ids_rmpad, position_ids=None, attention_mask=attention_mask,
++                    input_ids=layout_ids, position_ids=None, attention_mask=attention_mask,
+                     image_grid_thw=model_kwargs.get("image_grid_thw"),
+                 )
+ 
+         if router_padding_mask is not None:
+             model_kwargs["padding_mask"] = router_padding_mask
+ 
++        from hy4_top64_live_taps import align_packed_probe
++        align_packed_probe(packed_seq_params, input_ids_rmpad, attention_mask)
+         output_orig = model(
+             input_ids=input_ids_rmpad,
+             attention_mask=attention_mask,
+@@ -428,7 +435,7 @@
+         data_format: "thd" or "bshd", default is "thd",
+         why we need this?
+             for some new models, GPT-OSS, the thd format is not supported, so we need to use the bshd format.
+-        When using the bshd format, we have to add paddings to the input_ids to meet the longest sequence length, 
++        When using the bshd format, we have to add paddings to the input_ids to meet the longest sequence length,
+         so it is recommended to disable dynamic batch size and set batch size to 1
+         """
+         assert local_cp_size is None, "dynamic_CP is not supported for bshd format"

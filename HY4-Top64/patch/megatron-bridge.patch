@@ -1,0 +1,296 @@
+diff --git a/src/megatron/bridge/models/conversion/param_mapping.py b/src/megatron/bridge/models/conversion/param_mapping.py
+--- a/src/megatron/bridge/models/conversion/param_mapping.py
++++ b/src/megatron/bridge/models/conversion/param_mapping.py
+@@ -16,6 +16,8 @@
+ import re
+ from abc import ABC, abstractmethod
+ from typing import Any, Callable, Dict, Generic, List, Optional, Tuple, TypeVar, Union
++
++import os
+ 
+ import torch
+ import torch.distributed
+@@ -379,7 +381,7 @@
+                 tensor_spec = None
+ 
+             tensor_spec_output: list[Optional[tuple]] = [None] * self.pp_size
+-            torch.distributed.all_gather_object(tensor_spec_output, tensor_spec, group=self.pp_group)
++            torch.distributed.all_gather_object(tensor_spec_output, tensor_spec, group=_hy4_export_cpu_group(self.pp_group))
+             self._tensor_spec_output_cache[cache_key] = tensor_spec_output
+ 
+         # ------------------------------------------------------------------
+@@ -405,26 +407,22 @@
+                 f"cache_key={cache_key}"
+             )
+ 
+-        # ------------------------------------------------------------------
+-        # 3.  Ensure every rank has an allocated tensor with the right shape
+-        #     and dtype before the broadcast.
+-        # ------------------------------------------------------------------
++        # Export data owns CPU storage throughout PP conversion. GPU model
++        # parameters used by checkpoint export are copied before communication.
++        shape, dtype, tensor_parallel, partition_dim = target_tensor_spec
+         if tensor is None:
+-            shape, dtype, tensor_parallel, partition_dim = target_tensor_spec
+-            # Use CPU by default, unless CUDA is available
+-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+-            tensor = torch.empty(shape, dtype=dtype, device=device)
+-            if tensor_parallel is not None:
+-                tensor.tensor_model_parallel = tensor_parallel
+-            if partition_dim is not None:
+-                tensor.partition_dim = partition_dim
+-
+-        # ------------------------------------------------------------------
+-        # 4.  Broadcast from the source PP rank to all other PP ranks.
+-        # ------------------------------------------------------------------
++            tensor = torch.empty(shape, dtype=dtype, device="cpu")
++        else:
++            tensor = tensor.detach().to("cpu", copy=True).contiguous()
++        groups = _hy4_init_norm_cpu_pp_groups(self.pp_group,
++            (getattr(self, "tp_group", None), getattr(self, "ep_group", None), getattr(self, "_etp_group", None)))
++        ranks = tuple(torch.distributed.get_process_group_ranks(self.pp_group))
+         global_src = torch.distributed.get_global_rank(group=self.pp_group, group_rank=src_rank)
+-        torch.distributed.broadcast(tensor, src=global_src, group=self.pp_group)
+-
++        torch.distributed.broadcast(tensor.reshape(-1).view(torch.uint8), src=global_src, group=groups[ranks])
++        if tensor_parallel is not None:
++            tensor.tensor_model_parallel = tensor_parallel
++        if partition_dim is not None:
++            tensor.partition_dim = partition_dim
+         return tensor
+ 
+     def broadcast_obj_from_pp_rank(self, obj: Optional[Any], cache_key: Optional[str] = None) -> Any:
+@@ -452,38 +450,16 @@
+         if cache_key is not None and cache_key in self._broadcast_obj_cache:
+             return self._broadcast_obj_cache[cache_key]
+ 
+-        # ------------------------------------------------------------------
+-        # 1. Gather presence flags from all PP ranks to find the source rank
+-        # ------------------------------------------------------------------
+-        has_obj = obj is not None
+-        obj_flags = [None] * self.pp_size
+-        torch.distributed.all_gather_object(obj_flags, has_obj, group=self.pp_group)
+-
+-        # ------------------------------------------------------------------
+-        # 2. Identify the first owning rank (lowest PP stage with the object).
+-        #    Certain architectures (MLA, MTP, tied embeddings) place the same
+-        #    parameter on multiple PP ranks — pick the first owner.
+-        # ------------------------------------------------------------------
+-        src_rank = None  # Rank *inside* the PP group
+-        for rank, flag in enumerate(obj_flags):
+-            if flag:
+-                src_rank = rank
+-                break
+-
+-        if src_rank is None:
++        # Gather the objects directly. The previous flag all_gather followed by
++        # broadcast_object_list failed during PP4 initial weight synchronization
++        # when the sender closed the second collective. A single collective keeps
++        # the same first-non-None-owner semantics without that extra rendezvous.
++        gathered_objects = [None] * self.pp_size
++        torch.distributed.all_gather_object(gathered_objects, obj, group=_hy4_export_cpu_group(self.pp_group))
++
++        result = next((value for value in gathered_objects if value is not None), None)
++        if result is None:
+             raise ValueError("Object must exist on at least one PP rank")
+-
+-        # ------------------------------------------------------------------
+-        # 3. Broadcast the object from the source rank to all ranks
+-        # ------------------------------------------------------------------
+-
+-        # Use broadcast_object_list which is more robust than all_gather_object
+-        obj_list = [obj]
+-        pp_ranks = torch.distributed.get_process_group_ranks(self.pp_group)
+-        global_src = pp_ranks[src_rank]
+-        torch.distributed.broadcast_object_list(obj_list, src=global_src, group=self.pp_group)
+-
+-        result = obj_list[0]
+ 
+         # Cache the result for future calls (only if cache_key is provided)
+         if cache_key is not None:
+@@ -522,7 +498,7 @@
+             return tensor
+ 
+         global_src = torch.distributed.get_global_rank(group=self.tp_group, group_rank=src_rank)
+-        torch.distributed.broadcast(tensor, src=global_src, group=self.tp_group)
++        torch.distributed.broadcast(tensor, src=global_src, group=_hy4_export_cpu_group(self.tp_group) if tensor.device.type == "cpu" else self.tp_group)
+         return tensor
+ 
+     def _get_shard_spec(
+@@ -595,6 +571,9 @@
+         if self.tp_size == 1:
+             return splits[0].to(device=device, dtype=dtype) if splits else None
+ 
++        if os.getenv("HY4_TOP32_COLD_GLOO") == "1":
++            return _hy4_scatter_cpu_shards(splits, output_shape, dtype, device, src_rank, self.tp_group)
++
+         output = torch.empty(output_shape, dtype=dtype, device=device)
+         global_src = torch.distributed.get_global_rank(group=self.tp_group, group_rank=src_rank)
+ 
+@@ -624,7 +603,7 @@
+             return [tensor]
+ 
+         gathered = [torch.empty_like(tensor) for _ in range(self.tp_size)]
+-        torch.distributed.all_gather(gathered, tensor, group=self.tp_group)
++        _hy4_export_all_gather(gathered, tensor, group=self.tp_group)
+         return gathered
+ 
+     @staticmethod
+@@ -798,7 +777,7 @@
+ 
+         # Gather weights from all EP ranks
+         gathered_weights = [torch.empty_like(megatron_weights) for _ in range(self.ep_size)]
+-        torch.distributed.all_gather(gathered_weights, megatron_weights, group=self.ep_group)
++        _hy4_export_all_gather(gathered_weights, megatron_weights, group=self.ep_group)
+ 
+         # this should be in the right order because of the all-gather
+         weights_dict = {}
+@@ -860,7 +839,7 @@
+ 
+         # Gather weights from all EP ranks
+         gathered_weights = [torch.empty_like(megatron_weights) for _ in range(self.ep_size)]
+-        torch.distributed.all_gather(gathered_weights, megatron_weights, group=self.ep_group)
++        _hy4_export_all_gather(gathered_weights, megatron_weights, group=self.ep_group)
+ 
+         # this should be in the right order because of the all-gather
+         weights_dict = {}
+@@ -1280,6 +1259,10 @@
+         else:
+             # the parameter may not be called "weight"
+             target_device = next(megatron_module.parameters()).device
++        if self.tp_size > 1 and os.getenv("HY4_TOP32_COLD_GLOO_BROADCAST") == "1":
++            return _hy4_broadcast_cpu_weight(
++                hf_weights, self.tp_group, 0, torch.device("npu", torch.cuda.current_device())
++            )
+         hf_weights = hf_weights.to(device=target_device)
+         if self.tp_size == 1:
+             return hf_weights
+@@ -3767,3 +3750,128 @@
+     k = kv_reshaped[k_slice].reshape(-1, hidden_size)
+     v = kv_reshaped[v_slice].reshape(-1, hidden_size)
+     return k, v
++
++
++
++def prepare_hy4_export_cpu_groups():
++    from datetime import timedelta
++    from megatron.core import parallel_state as mpu
++
++    global _HY4_EXPORT_CPU_GROUPS
++    if _HY4_EXPORT_CPU_GROUPS:
++        return
++    dist = torch.distributed
++    rank = dist.get_rank()
++    actual = tuple(tuple(dist.get_process_group_ranks(group)) for group in (
++        mpu.get_tensor_model_parallel_group(), mpu.get_pipeline_model_parallel_group(),
++        mpu.get_expert_model_parallel_group(),
++    ))
++    expected_tp = 4 if os.getenv("HY4_TOP64_LONG_REWARD") == "1" else 2
++    dual = (os.getenv("HY4_TOP64_DUAL_GRAPH") == "1"
++            and os.getenv("HY4_TOP64_FOUR_NODE") != "1")
++    world_size = 16 if dual else 32
++    supported = {(expected_tp, 2 if dual else 4, 8)}
++    if dual and expected_tp == 4:
++        supported.add((4, 4, 4))
++    if dist.get_world_size() != world_size or tuple(map(len, actual)) not in supported:
++        raise RuntimeError(
++            f"Unexpected HY4 CPU export topology on rank {rank}: {actual}; "
++            f"expected world size {world_size} and (TP, PP, EP) in {sorted(supported)}"
++        )
++    bootstrap = dist.new_group(backend="gloo", timeout=timedelta(minutes=10))
++    import hy4_top64_cpu_export
++
++    hy4_top64_cpu_export.CPU_EXPORT_WORLD = bootstrap
++    memberships = [None] * dist.get_world_size()
++    dist.all_gather_object(memberships, actual, group=bootstrap)
++    groups = sorted({ranks for membership in memberships for ranks in membership})
++    if any(not ranks or not all(ranks in memberships[member] for member in ranks) for ranks in groups):
++        raise RuntimeError("Megatron ranks disagree on TP, PP or EP memberships")
++    for ranks in groups:
++        group = dist.new_group(ranks=list(ranks), backend="gloo", timeout=timedelta(minutes=10))
++        if rank in ranks:
++            _HY4_EXPORT_CPU_GROUPS[ranks] = group
++    print(f"HY4 CPU export groups ready rank={rank} groups={sorted(_HY4_EXPORT_CPU_GROUPS)}", flush=True)
++
++
++from hy4_top64_cpu_export import CPU_EXPORT_GROUPS as _HY4_EXPORT_CPU_GROUPS
++
++
++def _hy4_init_norm_cpu_pp_groups(pp_group, extra_groups=()):
++    required = (tuple(torch.distributed.get_process_group_ranks(group))
++                for group in (pp_group, *extra_groups)
++                if group is not None and torch.distributed.get_world_size(group) > 1)
++    if not all(ranks in _HY4_EXPORT_CPU_GROUPS for ranks in required):
++        raise RuntimeError("HY4 CPU export group missing for mapping")
++    return _HY4_EXPORT_CPU_GROUPS
++
++
++def _hy4_export_cpu_group(group):
++    if group is None:
++        return group
++    ranks = tuple(torch.distributed.get_process_group_ranks(group))
++    return globals().get("_HY4_EXPORT_CPU_GROUPS", {}).get(ranks, group)
++
++
++def _hy4_export_all_gather(outputs, tensor, group=None, async_op=False):
++    if tensor.device.type != "cpu":
++        return torch.distributed.all_gather(outputs, tensor, group=group, async_op=async_op)
++    assert not async_op, "CPU export gathers are synchronous ownership transfers"
++    if torch.distributed.get_world_size(group) == 1:
++        assert len(outputs) == 1
++        outputs[0].copy_(tensor)
++        return None
++    cpu_group = _hy4_export_cpu_group(group)
++    assert torch.distributed.get_backend(cpu_group) == "gloo", "CPU export group was not initialized"
++    source = tensor.contiguous().reshape(-1).view(torch.uint8)
++    sizes = [value.nbytes for value in outputs]
++    if (
++        len(set(sizes)) == 1 and sizes[0] == source.numel()
++        and all(value.device.type == 'cpu' and value.is_contiguous() for value in outputs)
++    ):
++        # Let Gloo write exact bytes directly into the existing output tensors.
++        raw_views = [value.view(-1).view(torch.uint8) for value in outputs]
++        return torch.distributed.all_gather(raw_views, source, group=cpu_group)
++    raw_outputs = [torch.empty(size, dtype=torch.uint8, device="cpu") for size in sizes]
++    if len(set(sizes)) == 1 and sizes[0] == source.numel():
++        torch.distributed.all_gather(raw_outputs, source, group=cpu_group)
++    else:
++        # Preserve the original variable-size gather contract without relying
++        # on backend support for uneven all_gather outputs.
++        local = torch.distributed.get_rank(cpu_group)
++        for index, raw in enumerate(raw_outputs):
++            if index == local:
++                assert raw.numel() == source.numel()
++                raw.copy_(source)
++            root = torch.distributed.get_global_rank(cpu_group, index)
++            torch.distributed.broadcast(raw, src=root, group=cpu_group)
++    for destination, raw in zip(outputs, raw_outputs):
++        destination.copy_(raw.view(destination.dtype).reshape(destination.shape))
++    return None
++
++
++def _hy4_scatter_cpu_shards(splits, output_shape, dtype, device, src_rank, tp_group):
++    dist = torch.distributed
++    ranks = tuple(dist.get_process_group_ranks(tp_group))
++    group = _HY4_EXPORT_CPU_GROUPS[ranks]
++    output = torch.empty(output_shape, dtype=dtype, device="cpu")
++    scatter_list = None
++    if dist.get_group_rank(tp_group, dist.get_rank()) == src_rank:
++        scatter_list = [
++            shard.to(device="cpu", dtype=dtype).contiguous().view(-1).view(torch.uint8)
++            for shard in splits
++        ]
++    dist.scatter(output.view(-1).view(torch.uint8), scatter_list, src=ranks[src_rank], group=group)
++    return output.to(device=device)
++
++
++def _hy4_broadcast_cpu_weight(weight, tp_group, src_rank, device):
++    dist = torch.distributed
++    ranks = tuple(dist.get_process_group_ranks(tp_group))
++    group = _HY4_EXPORT_CPU_GROUPS[ranks]
++    if dist.get_group_rank(tp_group, dist.get_rank()) == src_rank:
++        output = weight.to(device="cpu").contiguous()
++    else:
++        output = torch.empty(weight.shape, dtype=weight.dtype, device="cpu")
++    dist.broadcast(output.view(-1).view(torch.uint8), src=ranks[src_rank], group=group)
++    return output.to(device=device)

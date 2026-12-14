@@ -1,0 +1,181 @@
+{
+  "megatron/core/distributed/param_and_grad_buffer.py": {
+    "after": "a09c1f24427eae78ddea22f9e9f92f380b0b71341e8871f9fbd07436b1aa5dae",
+    "before": "3fa532862dbf10bde79efac5c8f1aeb539df12d0378b99d0a48552d6a7168d3b",
+    "patch": "megatron-lm"
+  },
+  "megatron/core/models/common/embeddings/rope_utils.py": {
+    "after": "3336ffa9dae3c2f0e91dea8bf99bd3142bcf8512023325e8c12285be92a7d1a0",
+    "before": "c350622b92f44382253b83941c2eb49bebf8cca0cf710406c7a695914ad0fc07",
+    "patch": "megatron-lm"
+  },
+  "megatron/core/optimizer/clip_grads.py": {
+    "after": "37d70405bcf6131f2c527e3de4edd7223dac0ff58bdf7459f37f4f5b239dab62",
+    "before": "e2b7d4e0222219081cdce8432fff5689b40af30f049434cde20dc026464bd50f",
+    "patch": "megatron-lm"
+  },
+  "megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py": {
+    "after": "1411242cd4d1a408650f0d35dd238d944359811a80e2d9c7702071701d1b2048",
+    "before": "6a7f96e2afd0081991aff86424e5fdd9c07bce8c2636728baa0b8b2c8b4f2be2",
+    "patch": "megatron-lm"
+  },
+  "megatron/core/optimizer/distrib_optimizer.py": {
+    "after": "b40848794cf874f2172b16d9d6bb8e863853f1333ec8e1962fba229cb6ed71c3",
+    "before": "d9a85a051307f771d8d16495840798a4ec61fad0d25d8062050362fab4574d33",
+    "patch": "megatron-lm"
+  },
+  "megatron/core/pipeline_parallel/p2p_communication.py": {
+    "after": "a20e251f210b4b5de4a1c8f1b5496b130d7e82aa2bea4604cc71e5d733505d90",
+    "before": "d34aff2655a452e312aa24e93d0576bf7c0c94ca31173ff1b8e5af4e088622c4",
+    "patch": "megatron-lm"
+  },
+  "megatron/core/transformer/moe/token_dispatcher.py": {
+    "after": "436df876fa120c51502c2eb1b1ace06922b03186a00b69c5d231edea8299dd94",
+    "before": "0c1c98aef81b9ed1904e61cca390f97f8ffd9a71b267ebfad6c0d88a72a6d374",
+    "patch": "megatron-lm"
+  },
+  "mindspeed_bridge/models/hy_v4/modelling_hy_v4/dsa.py": {
+    "after": "156b9f3b412d67d54a206a6d250a70741ddd5a05f6b04bcb4153222aa2e3dc05",
+    "before": "112976ac88fef51cfd1ca9f49c4abedda6845660618d61779af3ef4b117c82dc",
+    "patch": "mindspeed-bridge"
+  },
+  "mindspeed_bridge/models/hy_v4/modelling_hy_v4/spec.py": {
+    "after": "4c4d47dcd3991a382da368ff108d13b37e17974b1d2335f1ef18466d9dfd23f5",
+    "before": "a914610ca66ca08e8da80a24c57b8656087a29289bec7706ae9c103de9e9e140",
+    "patch": "mindspeed-bridge"
+  },
+  "mindspeed_bridge/models/hy_v4/modelling_hy_v4/swiglu_with_limit_fused.py": {
+    "after": "0c22a2a864b07da0b85c201fec71590627ce85f125daadf31b2273c5173f195f",
+    "before": "ba12c38d93437d2117b23086c9dcf693685c08423895c6f2a6f628ba53c6e2a1",
+    "patch": "mindspeed-bridge"
+  },
+  "mindspeed_bridge/models/hy_v4_vl/modelling_hy_v4_vl/hy_v4_vl_model.py": {
+    "after": "285a2daf6a60d6ba748509cbefb3dd34d4f3ab66b924a6e14f65cf61b346a8dc",
+    "before": "f490c32d6521bd679321eda782a00625b9c093b68d7f95637305e6c54abb262c",
+    "patch": "mindspeed-bridge"
+  },
+  "src/megatron/bridge/models/conversion/param_mapping.py": {
+    "after": "cdef16e8320e51372b09539e600cdc98165916372cb360e15bcc654930ae9820",
+    "before": "5872642376325b7713602123a43d74d101129133ca0996bfce52c18752d8d2af",
+    "patch": "megatron-bridge"
+  },
+  "verl/experimental/agent_loop/single_turn_agent_loop.py": {
+    "after": "57335c443db4f32434c0148dafabff66620f250544006378d8580b1f04c13d4d",
+    "before": "03cdf08298708f35d629e04439c66fc373f3ef8cb1d3fb7d3249728cc0fe55c2",
+    "patch": "verl-hy4"
+  },
+  "verl/models/mcore/model_forward.py": {
+    "after": "b630e39f17957b5a7acceaaf089f6abcf4fad2f7aa00dfb63d343da1c8707ed9",
+    "before": "2982d309ab3973e1b6d62d2a70381c8f4523afbdaeda6d6ef528d89322875c50",
+    "patch": "verl-hy4"
+  },
+  "verl/third_party/vllm/__init__.py": {
+    "after": "33e90bf59be78366c9ced135b39af2dc802be908b7dbc35c6a45f40c626d1cc2",
+    "before": "33e90bf59be78366c9ced135b39af2dc802be908b7dbc35c6a45f40c626d1cc2",
+    "patch": null
+  },
+  "verl/trainer/ppo/ray_trainer.py": {
+    "after": "ad6b5fee654b1c56c3c24e2ea380e82c6e8f35fc0f269061096931da42cd365d",
+    "before": "e5894d84b1bc78f5fba1670a8cd7e07bec98d65c6b0190ad62edc49f40a5b593",
+    "patch": "verl-hy4"
+  },
+  "verl/utils/megatron/router_replay_patch.py": {
+    "after": "be6e308bc7c13db6e5b865859b66dbc231ef7a892ba3228601d855e02fbd628a",
+    "before": "72dc8f5aee607a360484a084b74c09179a4ca1729250177110d38c80e0be3bfb",
+    "patch": "verl"
+  },
+  "verl/utils/megatron/router_replay_utils.py": {
+    "after": "720a8978748cddb85faa090ac82a30ba82e27a1caf60c726ebf82c7488f38072",
+    "before": "c745ff026bc2d56bece5d925ee3dd9a372a413cbeb7bcf7f8a75c0703aa6aabd",
+    "patch": "verl"
+  },
+  "verl/utils/megatron_utils.py": {
+    "after": "a5f2cf6fa64acb1c377da32c29add7e67cebc5fc83e8b640b36dece6f12a9f9c",
+    "before": "a5f2cf6fa64acb1c377da32c29add7e67cebc5fc83e8b640b36dece6f12a9f9c",
+    "patch": null
+  },
+  "verl/utils/profiler/mstx_profile.py": {
+    "after": "a97e9ff1f301de1baf19dab4c9f95a5bf6119dd47581dd52e938075fad023c10",
+    "before": "a97e9ff1f301de1baf19dab4c9f95a5bf6119dd47581dd52e938075fad023c10",
+    "patch": null
+  },
+  "verl/workers/config/optimizer.py": {
+    "after": "9cbb10ef336bd067cecf768be0cef1db03322eb8ffc56f2200f148c6eeb30a00",
+    "before": "9cbb10ef336bd067cecf768be0cef1db03322eb8ffc56f2200f148c6eeb30a00",
+    "patch": null
+  },
+  "verl/workers/engine/megatron/transformer_impl.py": {
+    "after": "4e3da38e3c84d7212c6c0f5301bd8d0a8c0c8f084d154b21560dbed69921b2e2",
+    "before": "1e9683c4ba64312122d1079397065268d7513902b8bae3e9f23ff6fa6761be32",
+    "patch": "verl-hy4",
+    "patches": [
+      "verl",
+      "verl-hy4"
+    ]
+  },
+  "verl/workers/engine_workers.py": {
+    "after": "69a32af78345eb77dab1d185ba61c0e3b9ebb22bb9f7ebfe238f857c330ba671",
+    "before": "69a32af78345eb77dab1d185ba61c0e3b9ebb22bb9f7ebfe238f857c330ba671",
+    "patch": null
+  },
+  "verl/workers/rollout/llm_server.py": {
+    "after": "053e2214f440b44cf6a625e8586dc1ec1115390dbe352d0e859720d125f7242c",
+    "before": "053e2214f440b44cf6a625e8586dc1ec1115390dbe352d0e859720d125f7242c",
+    "patch": null
+  },
+  "verl/workers/rollout/vllm_rollout/bucketed_weight_transfer.py": {
+    "after": "bd923ac9a35f34dc4eae4e5f023922fd16381b9ff4e94bd1f5743b2dab70a2eb",
+    "before": "bd923ac9a35f34dc4eae4e5f023922fd16381b9ff4e94bd1f5743b2dab70a2eb",
+    "patch": null
+  },
+  "verl/workers/rollout/vllm_rollout/utils.py": {
+    "after": "b9518d5835c10fde3144dd8d909497c53ac7eae93396ba91efec9af71510cb9a",
+    "before": "f641067817c6adf41a4db4a467f6525ac260d1208668f01a9bdfdb85c2d68f4e",
+    "patch": "verl-hy4"
+  },
+  "verl/workers/rollout/vllm_rollout/vllm_async_server.py": {
+    "after": "66449dcaf2a61e19ce7c9deb66f5301203485204ad6f404d51ec75e66681dcd4",
+    "before": "66449dcaf2a61e19ce7c9deb66f5301203485204ad6f404d51ec75e66681dcd4",
+    "patch": null
+  },
+  "verl/workers/rollout/vllm_rollout/vllm_rollout.py": {
+    "after": "88115b4c2267bf0fcbcfcc988e5b93ab1c8ef90b5240ec59689eec75a03c9e1b",
+    "before": "88115b4c2267bf0fcbcfcc988e5b93ab1c8ef90b5240ec59689eec75a03c9e1b",
+    "patch": null
+  },
+  "vllm/model_executor/layers/linear.py": {
+    "after": "2241bde470b1fcda3b367b119d82a2b733c4b35bea71e115641c6f81080bdbdc",
+    "before": "094fdf956c35bcfcb44b924a4ff60bb1768285963e4e1ae27f3022dd7e1e852d",
+    "patch": "vllm"
+  },
+  "vllm/model_executor/layers/vocab_parallel_embedding.py": {
+    "after": "3d2f5ad1c96c5e6dd6fd9bcc8340b30526afcea96183ec5713bfb95454056f34",
+    "before": "d42574ac79bd7d7847548784d2272c7c40cbd93fe6cdadb15e8c2db79d2074d7",
+    "patch": "vllm"
+  },
+  "vllm/model_executor/parameter.py": {
+    "after": "068055e01b452835a3489a85dc15416b89070f8ecc8996b32a32a5a231302a4d",
+    "before": "ff6054fbd19ec932c548d562c6f4cc4506383b71cbe411fcfd554c8b1d87b510",
+    "patch": "vllm"
+  },
+  "vllm/models/hy_v4/nvidia/model.py": {
+    "after": "03c94238c143ee6da3cc53005f481c3f9d6619510448f265bed71f5777cd84cf",
+    "before": "f48b8e9c683a8be05e23e1ad10a5ca2e31ffed05c605db2d6251ef786bdf9f36",
+    "patch": "vllm"
+  },
+  "vllm/models/hy_v4/nvidia/moe.py": {
+    "after": "59a5e6fc55f892c1f17c66c25a9b9f1d9467ea5357360919aa471a5ab9b82ce2",
+    "before": "8d55295e8d0b49efea2ad7f52a7d7e3f3154260eb28e04463fac935cfdfd7d70",
+    "patch": "vllm"
+  },
+  "vllm/v1/sample/sampler.py": {
+    "after": "9c8df16abc07d0a4f443b286ff17a4ccc4d282d690967feb009a99d5afbf71a9",
+    "before": "f95805b2c6d06218c724826aa5f881a606e8d0a534a566aee7c85948520dd216",
+    "patch": "vllm"
+  },
+  "vllm/v1/worker/gpu/model_runner.py": {
+    "after": "14f706581fb10ef682891fb52a9124d0105878fc58a5c9a6507eac2b0da28cc0",
+    "before": "174c93db921c23cf0396eee4764be25b2bd2d4b6a06e9fa41ce3598b884ce8ce",
+    "patch": "vllm"
+  }
+}

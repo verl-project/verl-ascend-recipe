@@ -1,0 +1,307 @@
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1768,6 +1768,7 @@
+                 )
+ 
+         attn_metadata = None
++        prepare_attn = None
+         slot_mappings_by_layer = None
+         if not (dummy_run and skip_attn_for_dummy_run):
+             input_batch.dcp_local_seq_lens = maybe_prepare_dcp_local_seq_lens(
+@@ -1808,8 +1809,8 @@
+                     [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
+                     for groups in attn_groups
+                 ]
+-            attn_metadata = self.model_state.prepare_attn(
+-                input_batch,
++            prepare_attn = functools.partial(
++                self.model_state.prepare_attn, input_batch,
+                 batch_desc.cg_mode,
+                 block_tables,
+                 slot_mappings,
+@@ -1861,6 +1862,13 @@
+             # values above.
+             **self.model_state.prepare_inputs(input_batch, self.req_states),
+         }
++        if prepare_attn is not None:
++            # The encoder may have updated the multimodal positions for this chunk.
++            positions = model_inputs["positions"]
++            if positions is not None and positions.ndim == 2:
++                attn_metadata = prepare_attn(rotary_positions=positions)
++            else:
++                attn_metadata = prepare_attn()
+         if not self.is_first_pp_rank:
+             # Update for non-first PP ranks.
+             model_inputs["input_ids"] = None
+@@ -1946,6 +1954,9 @@
+                 else:
+                     # Eager (NONE): call the raw model directly.
+                     model_output = self.model(**model_inputs)
++                    if not dummy_run:
++                        from r3_evidence import v2_forward
++                        v2_forward(self, input_batch, model_inputs)
+ 
+         self.kv_connector.finish_forward()
+ 
+diff --git a/vllm/models/hy_v4/nvidia/model.py b/vllm/models/hy_v4/nvidia/model.py
+--- a/vllm/models/hy_v4/nvidia/model.py
++++ b/vllm/models/hy_v4/nvidia/model.py
+@@ -148,6 +148,10 @@
+         self.hc_mlp_layer = HYV4HCLayer(
+             config, layer_idx, prefix=f"{prefix}.hc_mlp_layer"
+         )
++        if self.enable_ihc:
++            from hy4_ihc_gate_tiles import bind
++            bind(self.hc_attn_layer.hc_pre, rollout=True, announce=layer_idx == 0)
++            bind(self.hc_mlp_layer.hc_pre, rollout=True)
+ 
+     def forward(
+         self,
+@@ -203,8 +207,11 @@
+         hidden_states, post_gates, residual = self.hc_mlp_layer.pre(hidden_states)
+         hidden_states = self.post_attention_layernorm(hidden_states)
+         hidden_states = self.mlp(hidden_states)
++        from hy4_top64_live_taps import rollout_layer_tap
++        rollout_layer_tap(f"layers.{self.layer_idx}", "mlp.pre_residual", hidden_states)
+         hidden_states = self.hc_mlp_layer.post(hidden_states, residual, post_gates)
+ 
++        rollout_layer_tap(f"layers.{self.layer_idx}", "mlp.output", hidden_states)
+         # Under iHC the residual is carried inside hidden_states.
+         return hidden_states, None
+ 
+@@ -374,8 +381,16 @@
+             # prepare_input, and residual is unused.
+             residual = None if self.enable_ihc else intermediate_tensors["residual"]
+ 
++        from hy4_top64_live_taps import rollout_tap
++
++        if get_pp_group().is_first_rank:
++            rollout_tap("embedding", hidden_states)
++        rollout_tap("model.position_ids", positions if positions.ndim == 1 else positions.movedim(-1, 0))
+         for layer in islice(self.layers, self.start_layer, self.end_layer):
++            label = f"layer{layer.layer_idx:02}"
++            rollout_tap(f"{label}.input", hidden_states)
+             hidden_states, residual = layer(positions, hidden_states, residual)
++            rollout_tap(f"{label}.output", hidden_states)
+ 
+         if not get_pp_group().is_last_rank:
+             if self.enable_ihc:
+@@ -403,8 +418,10 @@
+         param = params_dict[name]
+         weight_loader = typing.cast(Callable[..., bool], param.weight_loader)
+         loaded_local_expert = False
+-        for expert_id in range(num_experts):
+-            curr_expert_weight = loaded_weight[expert_id]
++        from hy4_top64_ep_ipc import loader_experts
++
++        for row, expert_id in enumerate(loader_experts(name, loaded_weight, num_experts)):
++            curr_expert_weight = loaded_weight[row]
+             success = weight_loader(
+                 param,
+                 curr_expert_weight,
+@@ -573,10 +590,14 @@
+                 if "learnable_sink_param" in name:
+                     if is_pp_missing_parameter(name, self):
+                         continue
+-                    narrow_weight = loaded_weight[head_rank_start:head_rank_end]
+-                    n = narrow_weight.shape[0]
+-                    with torch.no_grad():
+-                        params_dict[name][:n].copy_(narrow_weight)
++                    from hy4_top64_local_ipc import loader_slice
++
++                    narrow_weight = loader_slice(loaded_weight, 0, head_rank_start, n_local_head)
++                    param = params_dict[name]
++                    weight_loader = getattr(
++                        param, "weight_loader", default_weight_loader
++                    )
++                    weight_loader(param, narrow_weight)
+                 else:
+                     if is_expert_weight:
+                         # An expert weight that is not mapped to this rank.
+diff --git a/vllm/model_executor/parameter.py b/vllm/model_executor/parameter.py
+--- a/vllm/model_executor/parameter.py
++++ b/vllm/model_executor/parameter.py
+@@ -147,9 +147,9 @@
+ 
+     def load_column_parallel_weight(self, loaded_weight: torch.Tensor):
+         shard_size = self.data.shape[self.output_dim]
+-        loaded_weight = loaded_weight.narrow(
+-            self.output_dim, self.tp_rank * shard_size, shard_size
+-        )
++        from hy4_top64_local_ipc import loader_slice
++
++        loaded_weight = loader_slice(loaded_weight, self.output_dim, self.tp_rank * shard_size, shard_size)
+         assert self.data.shape == loaded_weight.shape
+         self.data.copy_(loaded_weight)
+ 
+@@ -169,9 +169,9 @@
+         param_data = self.data
+ 
+         param_data = param_data.narrow(self.output_dim, shard_offset, shard_size)
+-        loaded_weight = loaded_weight.narrow(
+-            self.output_dim, self.tp_rank * shard_size, shard_size
+-        )
++        from hy4_top64_local_ipc import loader_slice
++
++        loaded_weight = loader_slice(loaded_weight, self.output_dim, self.tp_rank * shard_size, shard_size)
+         assert param_data.shape == loaded_weight.shape
+         param_data.copy_(loaded_weight)
+ 
+@@ -219,9 +219,9 @@
+ 
+     def load_row_parallel_weight(self, loaded_weight: torch.Tensor):
+         shard_size = self.data.shape[self.input_dim]
+-        loaded_weight = loaded_weight.narrow(
+-            self.input_dim, self.tp_rank * shard_size, shard_size
+-        )
++        from hy4_top64_local_ipc import loader_slice
++
++        loaded_weight = loader_slice(loaded_weight, self.input_dim, self.tp_rank * shard_size, shard_size)
+ 
+         if len(loaded_weight.shape) == 0:
+             loaded_weight = loaded_weight.reshape(1)
+diff --git a/vllm/model_executor/layers/linear.py b/vllm/model_executor/layers/linear.py
+--- a/vllm/model_executor/layers/linear.py
++++ b/vllm/model_executor/layers/linear.py
+@@ -572,7 +572,9 @@
+     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
+         output_dim = getattr(param, "output_dim", None)
+ 
+-        is_sharded_weight = getattr(param, "is_sharded_weight", False)
++        from hy4_top64_local_ipc import is_tp_slice
++
++        is_sharded_weight = getattr(param, "is_sharded_weight", False) or is_tp_slice(loaded_weight)
+ 
+         param_data = param.data
+         if output_dim is not None and not is_sharded_weight:
+@@ -838,7 +840,9 @@
+                     param, shard_size, shard_offset
+                 )
+ 
+-            is_sharded_weight = getattr(param, "is_sharded_weight", False)
++            from hy4_top64_local_ipc import is_tp_slice
++
++            is_sharded_weight = getattr(param, "is_sharded_weight", False) or is_tp_slice(loaded_weight)
+             param_data = param_data.narrow(output_dim, shard_offset, shard_size)
+             start_idx = self.tp_rank * shard_size
+             if not is_sharded_weight:
+@@ -1292,7 +1296,9 @@
+                     param, shard_size, shard_offset
+                 )
+ 
+-            is_sharded_weight = getattr(param, "is_sharded_weight", False)
++            from hy4_top64_local_ipc import is_tp_slice
++
++            is_sharded_weight = getattr(param, "is_sharded_weight", False) or is_tp_slice(loaded_weight)
+             param_data = param_data.narrow(output_dim, shard_offset, shard_size)
+             if loaded_shard_id == "q":
+                 shard_rank = self.tp_rank
+@@ -1729,7 +1735,9 @@
+ 
+     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
+         input_dim = getattr(param, "input_dim", None)
+-        is_sharded_weight = getattr(param, "is_sharded_weight", False)
++        from hy4_top64_local_ipc import is_tp_slice
++
++        is_sharded_weight = getattr(param, "is_sharded_weight", False) or is_tp_slice(loaded_weight)
+ 
+         param_data = param.data
+         if input_dim is not None and not is_sharded_weight:
+diff --git a/vllm/model_executor/layers/vocab_parallel_embedding.py b/vllm/model_executor/layers/vocab_parallel_embedding.py
+--- a/vllm/model_executor/layers/vocab_parallel_embedding.py
++++ b/vllm/model_executor/layers/vocab_parallel_embedding.py
+@@ -486,6 +486,16 @@
+         start_idx = self.shard_indices.org_vocab_start_index
+         shard_size = self.shard_indices.org_vocab_end_index - start_idx
+ 
++        from hy4_top64_local_ipc import is_tp_slice, loader_slice
++
++        if is_tp_slice(loaded_weight):
++            if packed_dim is not None:
++                raise RuntimeError("Packed vocabulary tensors require native full input")
++            loaded_weight = loader_slice(loaded_weight, output_dim, start_idx, shard_size)
++            param[:shard_size].data.copy_(loaded_weight)
++            param[shard_size:].data.zero_()
++            return
++
+         # If param packed on the same dim we are sharding on, then
+         # need to adjust offsets of loaded weight by pack_factor.
+         if packed_dim is not None and packed_dim == output_dim:
+diff --git a/vllm/models/hy_v4/nvidia/moe.py b/vllm/models/hy_v4/nvidia/moe.py
+--- a/vllm/models/hy_v4/nvidia/moe.py
++++ b/vllm/models/hy_v4/nvidia/moe.py
+@@ -38,6 +38,9 @@
+         prefix: str = "",
+     ) -> None:
+         super().__init__()
++        self._hy4_first_dense = prefix.endswith("layers.0.mlp")
++        from hy4_shared_fc1_rows import ENABLED as fixed_shared
++        self._hy4_fixed_shared = fixed_shared and prefix.endswith(".shared_experts")
+         if hidden_act != "silu":
+             raise ValueError(
+                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
+@@ -60,9 +63,25 @@
+         self.act_fn = SiluAndMul()
+ 
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
+-        gate_up, _ = self.gate_up_proj(x)
++        if self._hy4_fixed_shared:
++            from hy4_shared_fc1_rows import project
++            if self.gate_up_proj.bias is not None:
++                raise ValueError("Expected bias-free TP4 shared FC1")
++            gate_up=project(x,self.gate_up_proj.weight)
++        else:
++            gate_up, _ = self.gate_up_proj(x)
+         out = self.act_fn(gate_up)
+-        out, _ = self.down_proj(out)
++        if self._hy4_first_dense:
++            from hy4_top64_live_taps import rollout_layer_tap
++            rollout_layer_tap("layers.0", "dense.input", x)
++            rollout_layer_tap("layers.0", "fc2.input", out)
++        if self._hy4_first_dense:
++            from nine_ordered_tp import row_projection
++            out = row_projection(self.down_proj,out)
++        else:
++            out, _ = self.down_proj(out)
++        if self._hy4_first_dense:
++            rollout_layer_tap("layers.0", "fc2.output", out)
+         return out
+ 
+ 
+@@ -182,9 +201,16 @@
+ 
+         # router_logits: (num_tokens, n_experts); the gate stores fp32 weights
+         # and emits fp32 logits, so no explicit upcast is needed here.
++        from hy4_top64_live_taps import rollout_layer_tap, rollout_moe
++
++        from hy4_top64_live_taps import mark_moe_row
++        mark_moe_row(self.prefix, hidden_states)
++        rollout_layer_tap(self.prefix, "moe.input", hidden_states)
+         router_logits, _ = self.gate(hidden_states)
+-
+-        final_hidden_states = self.experts(
+-            hidden_states=hidden_states, router_logits=router_logits
+-        )
++        rollout_layer_tap(self.prefix, "moe.router.logits", router_logits)
++        with rollout_moe(self.prefix):
++            final_hidden_states = self.experts(
++                hidden_states=hidden_states, router_logits=router_logits
++            )
++        rollout_layer_tap(self.prefix, "moe.final", final_hidden_states)
+         return final_hidden_states.view(orig_shape)
+diff --git a/vllm/v1/sample/sampler.py b/vllm/v1/sample/sampler.py
+--- a/vllm/v1/sample/sampler.py
++++ b/vllm/v1/sample/sampler.py
+@@ -93,6 +93,11 @@
+                 else:
+                     raw_logprobs = logits.to(torch.float32)
+ 
++        support = getattr(self, '_hy4_sampling_support', None)
++        if support is not None:
++            from hy4_top64_raw_scoring import apply_sampling_support
++
++            logits = apply_sampling_support(logits, *support)
+         # Use float32 for the logits.
+         logits = logits.to(torch.float32)
+ 

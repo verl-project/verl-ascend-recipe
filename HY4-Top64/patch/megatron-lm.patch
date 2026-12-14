@@ -1,0 +1,446 @@
+diff --git a/megatron/core/transformer/moe/token_dispatcher.py b/megatron/core/transformer/moe/token_dispatcher.py
+--- a/megatron/core/transformer/moe/token_dispatcher.py
++++ b/megatron/core/transformer/moe/token_dispatcher.py
+@@ -764,6 +764,12 @@
+             "before_finish", self.tokens_per_expert
+         )
+         self.tokens_per_expert = None
++        from hy4_top64_ordered_experts import current_weight_stage
++
++        if current_weight_stage() != "early":
++            if not self._hy4_supports_ordered_combine(global_input_tokens):
++                raise RuntimeError("Late HY4 expert weights require the ordered unpadded BF16 route")
++            global_probs = torch.ones_like(global_probs)
+         return global_input_tokens, tokens_per_expert, global_probs
+ 
+     def combine_preprocess(self, hidden_states):
+@@ -846,6 +852,13 @@
+             self.shared_experts.post_forward_comm()
+         return permutated_local_input_tokens
+ 
++    def _hy4_supports_ordered_combine(self, tokens):
++        config = self.config
++        return (config.num_moe_experts == 64 and config.moe_router_topk == 8
++                and getattr(config, "swiglu_limit", 0) > 0 and tokens.dtype == torch.bfloat16
++                and not (config.moe_permute_fusion or self.drop_and_pad
++                         or config.moe_router_padding_for_quantization or config.fp8 or config.fp4))
++
+     def combine_postprocess(self, permutated_local_input_tokens):
+         """Finalizes token reconstruction with un-permutation and reshaping.
+ 
+@@ -860,15 +873,37 @@
+             The final MoE layer output reshaped to its original dimensions.
+         """
+ 
+-        # Unpermutation 1: AlltoAll output to output
+-        output = unpermute(
+-            permutated_local_input_tokens,
+-            self.reversed_local_input_permutation_mapping,
+-            restore_shape=self.hidden_shape_before_permute,
+-            routing_map=self.routing_map,
+-            fused=self.config.moe_permute_fusion,
+-            drop_and_pad=self.drop_and_pad,
+-        )
++        config = self.config
++        if self._hy4_supports_ordered_combine(permutated_local_input_tokens):
++            from hy4_top64_ordered_experts import current_weight_stage, restore_in_expert_order
++
++            mode = current_weight_stage()
++            weights = self.probs if mode != "early" else None
++
++            verify_layout = not getattr(self, "_hy4_verified_combine_layout", False)
++            expected_rows = self.reversed_local_input_permutation_mapping if verify_layout else None
++            output = restore_in_expert_order(
++                permutated_local_input_tokens, self.routing_map, config.moe_router_topk,
++                probs=weights, expected_rows=expected_rows,
++            )
++            from hy4_top64_live_taps import actor_submodule_tap
++
++            actor_submodule_tap("moe.combine.routed_out", output, token_axis=0)
++            if verify_layout:
++                self._hy4_verified_combine_layout = True
++                if not getattr(type(self), "_hy4_reported_combine_layout", False):
++                    type(self)._hy4_reported_combine_layout = True
++                    print(f"HY4 Top64 ordered MoE combine rank={torch.distributed.get_rank()}", flush=True)
++        else:
++            # Unpermutation 1: AlltoAll output to output
++            output = unpermute(
++                permutated_local_input_tokens,
++                self.reversed_local_input_permutation_mapping,
++                restore_shape=self.hidden_shape_before_permute,
++                routing_map=self.routing_map,
++                fused=self.config.moe_permute_fusion,
++                drop_and_pad=self.drop_and_pad,
++            )
+ 
+         # Reshape the output tensor
+         output = output.view(self.hidden_shape)
+@@ -876,6 +911,9 @@
+         # Add shared experts output
+         if self.shared_experts is not None:
+             shared_expert_output = self.shared_experts.get_output()
++            from hy4_top64_live_taps import actor_submodule_tap
++
++            actor_submodule_tap("moe.combine.shared_out", shared_expert_output, token_axis=0)
+             output += shared_expert_output
+         return output
+ 
+diff --git a/megatron/core/optimizer/distrib_optimizer.py b/megatron/core/optimizer/distrib_optimizer.py
+--- a/megatron/core/optimizer/distrib_optimizer.py
++++ b/megatron/core/optimizer/distrib_optimizer.py
+@@ -418,6 +418,13 @@
+                                 shard_main_param = model_param.float().view(-1)[
+                                     param_range.start : param_range.end
+                                 ]
++                        elif config.optimizer_cpu_offload:
++                            # HY4 Top32: HDO will keep every FP32 master shard on CPU.
++                            # Allocate it there directly instead of transiently doubling the
++                            # full master-param footprint on NPU during optimizer construction.
++                            shard_main_param = shard_model_param.detach().to(
++                                device="cpu", dtype=torch.float32, copy=True
++                            )
+                         else:
+                             shard_main_param = shard_model_param.clone().float()
+ 
+@@ -441,7 +448,9 @@
+ 
+                 # fp32 params.
+                 elif model_param.type() == 'torch.cuda.FloatTensor':
+-                    shard_model_param = model_param.view(-1)[param_range.start : param_range.end]
++                    # Keep one leaf shard shared by DistributedOptimizer and HDO.
++                    # Letting HDO detach later loses the gradient/decoupled_grad attributes.
++                    shard_model_param = model_param.detach().view(-1)[param_range.start : param_range.end]
+                     model_fp32_params_this_group.append(model_param)
+                     shard_fp32_params_this_group.append(shard_model_param)
+                     tensor_parallel.copy_tensor_model_parallel_attributes(
+@@ -749,6 +758,14 @@
+         ) = self._build_model_and_main_param_groups(
+             self.gbuf_ranges, self.model_param_gbuf_map, self.opt_group_ranges, config
+         )
++
++        # The inner optimizer groups place FP32 shards before BF16/FP16 shards.
++        # Rebuild checkpoint indices in that same order, including mixed-dtype groups.
++        for group_index, (fp32_models, lowp_models) in enumerate(
++            zip(self.model_fp32_groups, self.model_float16_groups)
++        ):
++            for group_order, model_param in enumerate([*fp32_models, *lowp_models]):
++                self.model_param_group_index_map[model_param] = (group_index, group_order)
+ 
+         if isinstance(self.optimizer, HybridDeviceOptimizer):
+             self.optimizer = HybridDeviceOptimizer(
+@@ -985,7 +1002,7 @@
+             if len(steps) != 0:
+                 assert len(steps) == 1, f"steps: {steps}"
+                 step = torch.tensor(steps[0], dtype=torch.float32, device="cpu")
+-                for v in self.optimizer.state.values():
++                for v in state_dict_state.values():
+                     v["step"] = step.detach().clone()
+ 
+         # Optimizer.
+@@ -1056,7 +1073,15 @@
+                     continue
+ 
+                 tensors[k] = self.optimizer.get_unscaled_state(sharded_model_param, k)
+-            tensors["param"] = tensors.pop("master_param")
++            if "master_param" in tensors:
++                tensors["param"] = tensors.pop("master_param")
++            elif sharded_model_param.dtype == torch.float32:
++                # FP32 shards are their own master parameters.
++                tensors["param"] = self.optimizer.param_to_inner_param.get(
++                    sharded_model_param, sharded_model_param
++                ) if isinstance(self.optimizer, HybridDeviceOptimizer) else sharded_model_param
++            else:
++                raise RuntimeError("Missing master_param for low-precision optimizer shard")
+         else:
+             main_param = self.optimizer.param_groups[group_index]["params"][group_order]
+             optim_state = self.optimizer.state[main_param]
+@@ -1147,6 +1172,11 @@
+                 if not isinstance(v, torch.Tensor):
+                     continue
+                 if isinstance(self.optimizer, HybridDeviceOptimizer):
++                    if k == "param" and sharded_model_param.dtype == torch.float32:
++                        inner_param = self.optimizer.param_to_inner_param[sharded_model_param]
++                        inner_param.data.copy_(v)
++                        sharded_model_param.data.copy_(v)
++                        continue
+                     if k == "param":
+                         k = "master_param"
+                     self.optimizer.state[sharded_model_param][k] = v
+@@ -2035,6 +2065,8 @@
+                     ):
+                         # Main param & optimizer states.
+                         self._set_main_param_and_optimizer_states(model_param, src_tensors)
++        if isinstance(self.optimizer, HybridDeviceOptimizer):
++            self.optimizer._sync_hdo_state_to_sub_optimizers()
+ 
+     @torch.no_grad()
+     def load_parameter_state_from_fs_model_space(self, state_dict):
+@@ -2694,7 +2726,14 @@
+                         # the optimizer read gradients from ".decoupled_grad" instead of ".grad").
+                         shard_main_param.decoupled_grad = shard_model_grad
+                     else:
+-                        shard_main_param.grad = shard_model_grad.float()
++                        if shard_main_param.device != shard_model_grad.device:
++                            # CPU-offloaded FP32 master shards must receive an owned CPU
++                            # copy when DDP keeps model gradients on NPU.
++                            shard_main_param.grad = shard_model_grad.detach().to(
++                                device=shard_main_param.device, dtype=torch.float32, copy=True
++                            )
++                        else:
++                            shard_main_param.grad = shard_model_grad.float()
+ 
+         # Copy model groups to shard groups.
+         if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+@@ -2725,6 +2764,18 @@
+         # When using precision-aware optimizer, main params are held by self.optimizer. It will also
+         # do the work of copying data from main params to model params.
+         if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
++            # Native FP32 shards normally alias the model buffer. CPU offload
++            # rebinds their storage to the HDO master, so HDO's own copy-back
++            # updates that shard but no longer updates the model buffer.
++            # Low-precision params still use the precision-aware HDO path.
++            for shards, models in zip(self.shard_fp32_groups, self.model_fp32_groups):
++                for shard, model in zip(shards, models):
++                    world_range = self._get_model_param_range_map(model)["gbuf_world_in_bucket"]
++                    assert world_range.size == shard.nelement()
++                    assert shard.dtype == model.dtype == torch.float32
++                    gbuf_index, _, bucket_id = self.model_param_gbuf_map[model]
++                    buffer = self.buffers[gbuf_index].buckets[bucket_id].param_data
++                    buffer.view(-1)[world_range.start:world_range.end].data.copy_(shard)
+             return
+ 
+         if self.ddp_config.fp8_param_gather:
+diff --git a/megatron/core/models/common/embeddings/rope_utils.py b/megatron/core/models/common/embeddings/rope_utils.py
+--- a/megatron/core/models/common/embeddings/rope_utils.py
++++ b/megatron/core/models/common/embeddings/rope_utils.py
+@@ -122,7 +122,12 @@
+     cos_ = (torch.cos(freqs) * mscale).to(t.dtype)
+     sin_ = (torch.sin(freqs) * mscale).to(t.dtype)
+ 
+-    t = (t * cos_) + (_rotate_half(t, rotary_interleaved) * sin_)
++    if multi_latent_attention and not rotary_interleaved and t.dtype == torch.bfloat16:
++        # Match the fused MLA RoPE rounding: round once after the sum.
++        wide = t.float()
++        t = (wide * cos_.float() + _rotate_half(wide, rotary_interleaved) * sin_.float()).to(t.dtype)
++    else:
++        t = (t * cos_) + (_rotate_half(t, rotary_interleaved) * sin_)
+     return torch.cat((t, t_pass), dim=-1)
+ 
+ 
+diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
+--- a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
++++ b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
+@@ -54,8 +54,19 @@
+         overlap_cpu_optimizer_d2h_h2d: bool = True,
+         **kwargs,
+     ):
++        # DistributedOptimizer can pass FP32 shard views of trainable model
++        # parameters. Those views are non-leaf tensors and current PyTorch
++        # rejects them in Optimizer.add_param_group. Detaching only the view
++        # preserves its underlying storage; HybridDeviceOptimizer explicitly
++        # supplies gradients and copies updates back, so no autograd edge is
++        # needed here.
++        normalized_params = []
++        for group in params:
++            group = group.copy()
++            group["params"] = [param if param.is_leaf else param.detach() for param in group["params"]]
++            normalized_params.append(group)
+         super(HybridDeviceOptimizer, self).__init__(
+-            params,
++            normalized_params,
+             defaults={
+                 "offload_fraction": offload_fraction,
+                 "cpu_optimizer_cls": cpu_optimizer_cls,
+@@ -95,16 +106,20 @@
+                 else:
+                     fp32_param.requires_grad = False
+ 
+-        # Sync the grads from GPU to CPU.
++        # Sync the grads from GPU to CPU. Masters created directly on CPU are
++        # already owned by the CPU optimizer and do not need a D2H copy.
+         for optimizer in self.cpu_optimizers:
+             for param in _param_generator(optimizer):
+-                gpu_param = self.cpu_copys_map_gpu_param[param]
++                gpu_param = self.cpu_copys_map_gpu_param.get(param, param)
+                 grad = getattr(gpu_param, "decoupled_grad", gpu_param.grad)
+                 if grad is None:
+                     param.requires_grad = False
+                     continue
+ 
+                 param.requires_grad = False
++                if gpu_param is param and param.device.type == "cpu":
++                    param.grad = grad
++                    continue
+                 if param not in self.cpu_copy_map_grad:
+                     self.cpu_copy_map_grad[param] = torch.empty(
+                         param.shape, dtype=param.dtype, pin_memory=self.pin_cpu_grads, device="cpu"
+@@ -120,7 +135,9 @@
+                 self._h2d_stream.wait_stream(torch.cuda.current_stream())
+                 with torch.cuda.stream(self._h2d_stream):
+                     for param in _param_generator(optimizer):
+-                        gpu_param = self.cpu_copys_map_gpu_param[param]
++                        gpu_param = self.cpu_copys_map_gpu_param.get(param)
++                        if gpu_param is None or gpu_param is param:
++                            continue
+                         gpu_param.data.copy_(param.data, non_blocking=True)
+                 self._h2d_stream.record_event().wait(torch.cuda.current_stream())
+ 
+@@ -271,7 +288,9 @@
+                 orig_param = param
+                 cpu_copy = False
+                 if offload_params_numel < offload_threshold and param.is_cuda:
+-                    param = param.detach().clone().cpu().pin_memory()
++                    param = param.detach().clone().cpu()
++                    if self.pin_cpu_params:
++                        param = param.pin_memory()
+                     offload_params_numel += param.numel()
+                     cpu_copy = True
+                 if self.param_update_in_fp32 and param.dtype != torch.float32:
+@@ -370,6 +389,8 @@
+         if not self.param_update_in_fp32:
+             return
+         for param, v in self.state.items():
++            if param not in self.param_to_fp32_param:
++                continue
+             fp32_param = self.param_to_fp32_param[param]
+             fp32_param.data.copy_(v["master_param"])
+ 
+@@ -456,11 +477,20 @@
+         which can solve the problem of checkpoint loading for an inplace operation
+         such as loading a torch distributed checkpoint, for example.
+         """
+-        for group in self.param_groups:
+-            for param in group["params"]:
+-                param.grad = torch.randn_like(param)
+-        self.step()
+-        self.zero_grad()
++        # Loading initializes Adam state after HF weights have already been restored.
++        # The initialization step must not change either model shards or CPU masters.
++        params = [p for g in self.param_groups for p in g["params"]]
++        params += [p for opt in self.sub_optimizers for g in opt.param_groups for p in g["params"]]
++        saved_values = {p: p.detach().clone() for p in params}
++        try:
++            for group in self.param_groups:
++                for param in group["params"]:
++                    param.grad = torch.randn_like(param)
++            self.step()
++        finally:
++            for param, saved in saved_values.items():
++                param.data.copy_(saved)
++            self.zero_grad()
+ 
+     @property
+     def sub_optimizers(self):
+diff --git a/megatron/core/pipeline_parallel/p2p_communication.py b/megatron/core/pipeline_parallel/p2p_communication.py
+--- a/megatron/core/pipeline_parallel/p2p_communication.py
++++ b/megatron/core/pipeline_parallel/p2p_communication.py
+@@ -202,25 +202,32 @@
+             (recv_prev_shape, recv_next_shape)
+         """
+         config = self.config
++        shape_group = self.pp_group
++        if not config.use_ring_exchange_p2p:
++            from hy4_top64_cpu_export import cpu_export_group
++
++            shape_group = cpu_export_group(self.pp_group)
++        cpu_metadata = torch.distributed.get_backend(shape_group) == 'gloo'
++        shape_device = 'cpu' if cpu_metadata else torch.cuda.current_device()
+         recv_prev_shape_tensor = None
+         recv_next_shape_tensor = None
+         send_prev_shape_tensor = None
+         send_next_shape_tensor = None
+         if recv_prev:
+             recv_prev_shape_tensor = torch.empty(
+-                (3,), device=torch.cuda.current_device(), dtype=torch.int64
++                (3,), device=shape_device, dtype=torch.int64
+             )
+         if recv_next:
+             recv_next_shape_tensor = torch.empty(
+-                (3,), device=torch.cuda.current_device(), dtype=torch.int64
++                (3,), device=shape_device, dtype=torch.int64
+             )
+         if tensor_send_prev is not None:
+             send_prev_shape_tensor = torch.tensor(
+-                tensor_send_prev.size(), device=torch.cuda.current_device(), dtype=torch.int64
++                tensor_send_prev.size(), device=shape_device, dtype=torch.int64
+             )
+         if tensor_send_next is not None:
+             send_next_shape_tensor = torch.tensor(
+-                tensor_send_next.size(), device=torch.cuda.current_device(), dtype=torch.int64
++                tensor_send_next.size(), device=shape_device, dtype=torch.int64
+             )
+ 
+         if config.use_ring_exchange_p2p:
+@@ -235,32 +242,31 @@
+             ops = []
+             if send_prev_shape_tensor is not None:
+                 send_prev_op = torch.distributed.P2POp(
+-                    torch.distributed.isend, send_prev_shape_tensor, self.prev_rank, self.pp_group
++                    torch.distributed.isend, send_prev_shape_tensor, self.prev_rank, shape_group
+                 )
+                 ops.append(send_prev_op)
+             if recv_prev_shape_tensor is not None:
+                 recv_prev_op = torch.distributed.P2POp(
+-                    torch.distributed.irecv, recv_prev_shape_tensor, self.prev_rank, self.pp_group
++                    torch.distributed.irecv, recv_prev_shape_tensor, self.prev_rank, shape_group
+                 )
+                 ops.append(recv_prev_op)
+             if send_next_shape_tensor is not None:
+                 send_next_op = torch.distributed.P2POp(
+-                    torch.distributed.isend, send_next_shape_tensor, self.next_rank, self.pp_group
++                    torch.distributed.isend, send_next_shape_tensor, self.next_rank, shape_group
+                 )
+                 ops.append(send_next_op)
+             if recv_next_shape_tensor is not None:
+                 recv_next_op = torch.distributed.P2POp(
+-                    torch.distributed.irecv, recv_next_shape_tensor, self.next_rank, self.pp_group
++                    torch.distributed.irecv, recv_next_shape_tensor, self.next_rank, shape_group
+                 )
+                 ops.append(recv_next_op)
+             if len(ops) > 0:
+-                reqs = torch.distributed.batch_isend_irecv(ops)
++                reqs = [op.op(op.tensor, op.peer, op.group, op.tag) for op in ops]
+                 for req in reqs:
+                     req.wait()
+ 
+-            # To protect against race condition when using batch_isend_irecv().
+-            # should take this out once the bug with batch_isend_irecv is resolved.
+-            torch.cuda.synchronize()
++            if not cpu_metadata:
++                torch.cuda.synchronize()
+ 
+         recv_prev_shape = [0, 0, 0]
+         if recv_prev_shape_tensor is not None:
+diff --git a/megatron/core/distributed/param_and_grad_buffer.py b/megatron/core/distributed/param_and_grad_buffer.py
+--- a/megatron/core/distributed/param_and_grad_buffer.py
++++ b/megatron/core/distributed/param_and_grad_buffer.py
+@@ -9,6 +9,8 @@
+ from enum import Enum
+ from functools import partial
+ from typing import Dict, List, Optional, Tuple
++
++from os import getenv as _hy4_getenv
+ 
+ import torch
+ from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
+@@ -857,6 +859,8 @@
+         if is_float8tensor(param) or is_nvfp4tensor(param):
+             param_dtype = torch.uint8
+         grad_dtype = torch.float if grad_reduce_in_fp32 else param.dtype
++        if _hy4_getenv("HY4_TOP64_DUAL_GRAPH") == "1" and not grad_reduce_in_fp32:
++            grad_dtype = torch.float16
+         is_expert_parallel = not getattr(param, 'allreduce', True)
+         is_managed_by_layer_wise_optimizer = getattr(
+             param, 'is_managed_by_layer_wise_optimizer', False
+diff --git a/megatron/core/optimizer/clip_grads.py b/megatron/core/optimizer/clip_grads.py
+--- a/megatron/core/optimizer/clip_grads.py
++++ b/megatron/core/optimizer/clip_grads.py
+@@ -170,7 +170,7 @@
+     for param in parameters:
+         if use_decoupled_grad:
+             if hasattr(param, "decoupled_grad") and param.decoupled_grad is not None:
+-                assert param.decoupled_grad.dtype in [torch.float32, torch.bfloat16]
++                assert param.decoupled_grad.dtype in [torch.float32, torch.bfloat16, torch.float16]
+                 params.append(param)
+                 grads.append(to_local_if_dtensor(param.decoupled_grad).detach())
+         else:
