@@ -247,3 +247,43 @@ def test_context_export_preserves_exact_tokens_and_source_receipt(tmp_path):
     assert json.loads(out.with_suffix(".jsonl.receipt.json").read_text())["contexts"] == 1
     with pytest.raises(FileExistsError):
         build(source, out)
+
+
+@pytest.mark.parametrize(
+    ("contents", "message"),
+    [
+        ("", "tokenized rollout input is empty"),
+        ("{broken json}\n", "invalid JSON in context input at line 1"),
+        (json.dumps({"prompt_token_ids": [1, 2]}), "requires context_id and prompt_token_ids"),
+        (
+            "\n".join(
+                [
+                    json.dumps({"context_id": "same", "prompt_token_ids": [1]}),
+                    json.dumps({"context_id": "same", "prompt_token_ids": [2]}),
+                ]
+            ),
+            "context_id must be a unique nonempty string",
+        ),
+        (json.dumps({"context_id": "bad-token", "prompt_token_ids": [1, -1]}), "invalid token ID"),
+    ],
+)
+def test_context_export_rejects_invalid_input_with_readable_errors(tmp_path, contents, message):
+    source = tmp_path / "rollouts.jsonl"
+    source.write_text(contents, encoding="utf-8")
+    output = tmp_path / "contexts.jsonl"
+
+    with pytest.raises(ValueError, match=message):
+        build(source, output)
+    assert not output.exists()
+    assert not output.with_suffix(".jsonl.receipt.json").exists()
+
+
+def test_context_export_refuses_existing_receipt_without_creating_bank(tmp_path):
+    source = tmp_path / "rollouts.jsonl"
+    source.write_text(json.dumps({"context_id": "p1-r0", "prompt_token_ids": [1]}), encoding="utf-8")
+    output = tmp_path / "contexts.jsonl"
+    output.with_suffix(".jsonl.receipt.json").write_text("{}", encoding="utf-8")
+
+    with pytest.raises(FileExistsError, match="context bank or its receipt"):
+        build(source, output)
+    assert not output.exists()

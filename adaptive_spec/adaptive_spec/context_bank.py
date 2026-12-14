@@ -28,19 +28,28 @@ def build(input_path: Path, output: Path) -> int:
         raise FileExistsError("context bank or its receipt already exists")
     rows, seen = [], set()
     with input_path.open(encoding="utf-8") as stream:
-        for line in stream:
+        for line_number, line in enumerate(stream, start=1):
             if not line.strip():
                 continue
-            row = json.loads(line)
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"invalid JSON in context input at line {line_number}: {error.msg}") from error
+            if not isinstance(row, dict):
+                raise ValueError(f"context input line {line_number} must be a JSON object")
+            if "context_id" not in row or "prompt_token_ids" not in row:
+                raise ValueError(f"context input line {line_number} requires context_id and prompt_token_ids")
             identity = row["context_id"]
             prompt, response = row["prompt_token_ids"], row.get("response_token_ids", [])
             if not isinstance(identity, str) or not identity or identity in seen:
                 raise ValueError("context_id must be a unique nonempty string")
             if not isinstance(prompt, list) or not isinstance(response, list) or not prompt:
-                raise ValueError("tokenized rollout requires a nonempty prompt and a response token list")
+                raise ValueError(
+                    f"context input line {line_number} requires a nonempty prompt and a response token list"
+                )
             tokens = prompt + response
             if any(type(token) is not int or token < 0 for token in tokens):
-                raise ValueError("invalid token ID")
+                raise ValueError(f"context input line {line_number} contains an invalid token ID")
             seen.add(identity)
             rows.append({"context_id": identity, "token_ids": tokens})
     if not rows:
