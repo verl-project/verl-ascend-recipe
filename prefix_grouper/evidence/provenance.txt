@@ -1,0 +1,16 @@
+verl v0.10.0 (769b3e600203af5257caad7b7cdb4588b75e4e2e) recipe patch and executed modules (sha256)
+a4127ee41349429e3c95aec3b8b40946491f9aeeb436670718514c3ced0b8d75 patches/verl_prefix_grouper.patch
+6899d8bb22aac12bd970de3a83174e0e2de1c092a74ed95f6fb2c88409756445 verl/models/mcore/prefix_grouper_forward.py
+4e5e04e5a2bf279cacdc65967a2e73338d190b4a6eb32e59a90653194285af06 verl/models/mcore/megatron_prefix_grouper.py
+
+run metrics and logs (sha256)
+a1b6de2154862b6e60a4b966cf00f8b685e6d7d2dfd142da5d02abc47e465942 final100_batch256/metrics.jsonl
+6aa7e6e0c94a3eb845fec7b16e5fbadb09628fdfca3c01a3ccfe75570e1f0420 final100_batch256/console.log (trimmed)
+6737469415fcef17a47d49b476bc803f221b61c6c393cdd03ef6a6994384b835 final100_batch256_after_prcheck/metrics.jsonl
+c802b43275636dd71db5132238ce22baa6152658d017e0493e8e0458f9bce13c final100_batch256_after_prcheck/console.log (trimmed)
+
+environment (measured in container)
+Ascend device: Ascend910B3 (Atlas 800T A2, 8x 64GB HBM)
+torch=2.10.0+cpu, torch-npu=2.10.0.post7, vllm=0.30.0+empty, vllm-ascend=0.30.0
+megatron-core 0.18.0, MegatronAdaptor core_r0.18.0, MindSpeed 0.18.0, TransformerEngineNPU 2.17.1
+transformers 5.10.4, numpy 1.26.4, matplotlib 3.9.4

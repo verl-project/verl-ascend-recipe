@@ -1,0 +1,10 @@
+# PrefixGrouper — Qwen3-8B shared-prefix GRPO on Ascend Megatron
+UPSTREAM=https://github.com/verl-project/verl.git
+MODE=pinned_tag
+TAG=v0.10.0
+COMMIT=769b3e600203af5257caad7b7cdb4588b75e4e2e
+PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@v0.10.0
+GIT_SETUP=git clone https://github.com/verl-project/verl.git && cd verl && git checkout --detach v0.10.0 && git apply ../verl-ascend-recipe/prefix_grouper/patches/verl_prefix_grouper.patch && pip install -e .
+RECIPE_FOLDER=prefix_grouper
+NOTES=Apply patches/verl_prefix_grouper.patch to a clean verl v0.10.0 checkout. The actor_rollout_ref.actor.use_prefix_grouper field is already present upstream; the patch adds the Megatron shared-prefix forward, the Ascend sparse attention path, uid-based batch grouping and the engine config plumbing. patches/verl.patch is the original PR #178 patch kept for reference only; do not apply it.
+REFRESH=When PrefixGrouper lands upstream, drop verl_prefix_grouper.patch and move to a rolling main pin.

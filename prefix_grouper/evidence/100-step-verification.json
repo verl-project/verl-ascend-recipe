@@ -1,0 +1,24 @@
+{
+  "mode": "no GPU baseline",
+  "device_as_declared": "A2",
+  "ascend_device_name": "Ascend910B3",
+  "recorded_steps": 100,
+  "measured_training_seconds": 13551.11,
+  "tokens_per_second_per_device": 132.0866,
+  "min_tokens_per_second_per_device": 119.0703,
+  "tokens_per_second_all_devices": 1056.693,
+  "reward_window_steps": 10,
+  "first_window_mean_reward": 0.62461,
+  "last_window_mean_reward": 0.94629,
+  "greedy_gsm8k_accuracy_step0": 0.5390625,
+  "greedy_gsm8k_accuracy_step100": 0.9296875,
+  "checks": {
+    "at_least_100_steps_or_12_training_hours": true,
+    "reward_increased": true,
+    "per_device_tps_above_100": true,
+    "all_100_steps_tps_above_100": true,
+    "downstream_eval_error_within_5pp": true
+  },
+  "result": "PASS",
+  "note": "TPS computed from verl perf/throughput per step; mean/min over steps 1-100. Two 100-step runs with identical config, different seed; see also final100_batch256_after_prcheck."
+}
