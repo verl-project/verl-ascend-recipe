@@ -20,7 +20,9 @@ WORKDIR /opt/qwen4
 RUN test "$(uname -m)" = aarch64 && [[ "$MAX_JOBS" =~ ^[1-9][0-9]*$ ]] && \
     python3 -m venv --system-site-packages "$WORKSPACE_DIR/venv" && \
     printf '%s\n' \
-        'source /usr/local/Ascend/ascend-toolkit/set_env.sh || return 1' \
+        'if [[ ${1:-} != --cann-ready ]]; then' \
+        '    source /usr/local/Ascend/ascend-toolkit/set_env.sh || return 1' \
+        'fi' \
         'if [[ -f /usr/local/Ascend/cann-9.3.0/share/info/ascendnpu-ir/bin/set_env.sh ]]; then' \
         '    source /usr/local/Ascend/cann-9.3.0/share/info/ascendnpu-ir/bin/set_env.sh || return 1' \
         'fi' \
@@ -31,13 +33,41 @@ RUN test "$(uname -m)" = aarch64 && [[ "$MAX_JOBS" =~ ^[1-9][0-9]*$ ]] && \
 
 # Use the recipe's pins and patch checks. Do not include the host checkout or logs.
 COPY REQUIRED_VERL.txt /opt/qwen4/recipe/
-COPY setup/install.sh setup/runtime.py setup/env.sh /opt/qwen4/recipe/setup/
 COPY patch/*.patch /opt/qwen4/recipe/patch/
-RUN if [[ "$GITHUB_BASE" != https://github.com ]]; then \
-        export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.${GITHUB_BASE%/}/.insteadOf" \
-            GIT_CONFIG_VALUE_0=https://github.com/; \
-    fi; \
-    bash "$RECIPE_DIR/setup/install.sh" --source-only
+RUN <<'BASH'
+set -euo pipefail
+if [[ "$GITHUB_BASE" != https://github.com ]]; then
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.${GITHUB_BASE%/}/.insteadOf" GIT_CONFIG_VALUE_0=https://github.com/
+fi
+field() {
+    awk -F= -v k="$1" '$1==k {print $2; n++} END {exit n!=1}' "$RECIPE_DIR/REQUIRED_VERL.txt"
+}
+prepare_repo() {
+    local name=$1 key=$2 prefix=${2}_ url commit patch tree
+    if [[ "$key" == VERL ]]; then prefix=; fi
+    url=$(field "${prefix}UPSTREAM")
+    commit=$(field "${prefix}COMMIT")
+    patch=$(field "${key}_PATCH")
+    tree=$(field "${key}_TREE")
+    test ! -e "$name"
+    git init -q "$name"
+    git -C "$name" remote add origin "$url"
+    if ! git -C "$name" fetch --no-tags --depth=1 origin "$commit"; then
+        git -C "$name" fetch --no-tags origin
+    fi
+    git -C "$name" checkout --detach "$commit"
+    git -C "$name" -c apply.whitespace=nowarn apply --check --index "$RECIPE_DIR/$patch"
+    git -C "$name" -c apply.whitespace=nowarn apply --index "$RECIPE_DIR/$patch"
+    test "$(git -C "$name" rev-parse HEAD)" = "$commit"
+    test "$(git -C "$name" write-tree)" = "$tree"
+    git -C "$name" diff --exit-code --quiet --
+    echo "Verified $name $tree"
+}
+prepare_repo verl VERL
+prepare_repo FSDPTurbo FSDP_TURBO
+prepare_repo vllm VLLM
+prepare_repo vllm-ascend VLLM_ASCEND
+BASH
 
 # Native builds write into the source tree. Replay the staged patches in separate
 # checkouts and keep them at stable paths for editable installs and runtime links.
@@ -70,18 +100,64 @@ RUN source ./activate.sh; \
     python3 -m pip install --no-cache-dir --no-build-isolation --no-deps -v -e "$BUILD_DIR/vllm-ascend"; \
     test -d "$BUILD_DIR/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer"
 
-# 3. Install the qwen4_moe model package before runtime.py snapshots the stack.
+# 3. Install the qwen4_moe model package before pinning the image stack.
 # 4. Install FSDPTurbo without pulling in CUDA Triton. Keep PyArrow at 24.0.0.
 RUN source ./activate.sh; \
     export PIP_NO_CACHE_DIR=1; \
     python3 -m pip install --only-binary=:all: \
         transformers==5.26.0 kernels==0.19.1 numpy==2.5.5 tensorboard==2.22.0; \
     printf '%s\n' 'pyarrow==24.0.0' 'tensordict==0.10.0' 'torchdata==0.11.0' \
-        'TransferQueue==0.1.12' 'av==18.1.1' > "$WORKSPACE_DIR/training-constraints.txt"; \
-    PIP_CONSTRAINT="$WORKSPACE_DIR/training-constraints.txt" python3 "$RECIPE_DIR/setup/runtime.py" deps; \
-    python3 -m pip install --no-build-isolation --no-deps -e "$WORKSPACE_DIR/verl"; \
-    python3 -m pip install --no-build-isolation --no-deps -e "$WORKSPACE_DIR/FSDPTurbo"; \
-    python3 -m pip install pyarrow==24.0.0
+        'TransferQueue==0.1.12' 'av==18.1.1' > "$WORKSPACE_DIR/training-constraints.txt"
+
+RUN <<'BASH'
+set -eo pipefail
+source ./activate.sh
+export PIP_NO_CACHE_DIR=1
+PIP_CONSTRAINT="$WORKSPACE_DIR/training-constraints.txt" python3 - <<'PY'
+import json
+import subprocess
+import sys
+from importlib import metadata
+from pathlib import Path
+
+if sys.prefix == sys.base_prefix:
+    raise RuntimeError("Expected the dedicated RL virtual environment")
+
+record = Path("/usr/share/vllm-ascend/build-info.json")
+components = json.loads(record.read_text()).get("components", {}) if record.is_file() else {}
+keep = (
+    "torch", "torch-npu", "torchvision", "torchaudio", "triton-ascend", "numpy",
+    "transformers", "ray", "vllm", "vllm-ascend", "tilelang", "apache-tvm-ffi",
+    "flash-attn-npu", "flash-linear-attention-npu-a3", "flash-linear-attention-npu-a5",
+)
+
+def check_image():
+    for name, key in (("triton-ascend", "triton_ascend"), ("torch", "torch"), ("torch-npu", "framework_pt_adapter")):
+        installed = metadata.version(name)
+        built = components.get(key, {}).get("version")
+        print(f"{name}: installed={installed}, image={built or 'unrecorded'}")
+        if built not in (None, "unknown", "not found", installed):
+            print(f"Warning: {name} differs from the image. Preserving {installed}.", file=sys.stderr)
+
+check_image()
+pins = []
+for package in keep:
+    try:
+        pins.append(f"{package}=={metadata.version(package)}")
+    except metadata.PackageNotFoundError:
+        continue
+# Keep the image's Triton-Ascend and prevent transitive installation of CUDA Triton.
+constraints = Path("image-constraints.txt")
+constraints.write_text("\n".join([*pins, "triton<0", ""]))
+lines = Path("verl/requirements-npu.txt").read_text().splitlines()
+requirements = [line for line in lines if line and not line.startswith(("#", "triton-ascend", "tilelang", "numpy"))]
+subprocess.run([sys.executable, "-m", "pip", "install", "-c", str(constraints), *requirements], check=True)
+check_image()
+PY
+python3 -m pip install --no-build-isolation --no-deps -e "$WORKSPACE_DIR/verl"
+python3 -m pip install --no-build-isolation --no-deps -e "$WORKSPACE_DIR/FSDPTurbo"
+python3 -m pip install pyarrow==24.0.0
+BASH
 
 # The PyPI ARM64 wheel used in the initial setup required CUDA. Build for CPU.
 RUN dnf -y --disablerepo='*' --enablerepo='OS,everything,EPOL,update' \
@@ -99,19 +175,29 @@ RUN source ./activate.sh; \
     export CMAKE_PREFIX_PATH="$pybind_dir${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"; \
     python3 -m pip install --no-cache-dir --no-build-isolation --no-deps -e .
 
-COPY ops/q4_textgr_chunks.py /opt/qwen4/recipe/ops/
-COPY examples/run_qwen4_35b_a3b_fsdp_turbo.sh /opt/qwen4/recipe/examples/
-COPY tools/check_evidence.py /opt/qwen4/recipe/tools/
-# Link the rebuilt extensions now. Only the target NPU host can generate environment.json.
-RUN source ./activate.sh; \
-    PYTHONPATH="$BUILD_DIR/vllm:$BUILD_DIR/vllm-ascend${PYTHONPATH:+:$PYTHONPATH}" \
-        python3 "$RECIPE_DIR/setup/runtime.py" prepare; \
-    python3 -m pip list --format=json > "$WORKSPACE_DIR/packages.json"; \
-    printf '%s\n' \
-        'source "$RECIPE_DIR/setup/env.sh" || return 1' \
-        'export RUN="$RECIPE_DIR/examples/run_qwen4_35b_a3b_fsdp_turbo.sh"' \
-        >> "$WORKSPACE_DIR/activate.sh"
+# Expose only the generated build artifacts in the patched runtime source trees.
+RUN <<'BASH'
+set -eo pipefail
+source ./activate.sh
+shopt -s nullglob
+for pkg in vllm vllm_ascend; do
+    repo=${pkg/_/-}
+    src="$BUILD_DIR/$repo/$pkg"
+    dst="$WORKSPACE_DIR/$repo/$pkg"
+    files=("$src/_version.py")
+    if [[ "$pkg" == vllm_ascend ]]; then
+        files+=("$src/_build_info.py" "$src/_cann_ops_custom/vendors")
+        compgen -G "$src/vllm_ascend_C*.so" >/dev/null || { echo "Missing vllm_ascend_C" >&2; exit 1; }
+    fi
+    for file in "${files[@]}" "$src"/*.so; do
+        test -e "$file"
+        ln -s "$file" "$dst/${file#"$src"/}"
+    done
+done
+python3 -m pip list --format=json > "$WORKSPACE_DIR/packages.json"
+BASH
 
+COPY examples/run_qwen4_35b_a3b_fsdp_turbo.sh /opt/qwen4/recipe/examples/
 ENV VLLM_BATCH_INVARIANT=0 \
     USE_HUB_KERNELS=0 \
     XDG_CACHE_HOME=/opt/qwen4/cache \

@@ -99,142 +99,6 @@ index 0000000000000000000000000000000000000000..d02d97671fe4089919eee4f53417f15e
 +                dw.add_(torch.mm(grad_logits.t(), h[sl], out_dtype=torch.float32))
 +        gradients = (dx.view_as(x), dw.to(w.dtype), None, None)
 +        return gradients[: len(ctx.needs_input_grad)]
-diff --git a/q4_logprob_evidence.py b/q4_logprob_evidence.py
-new file mode 100644
-index 0000000000000000000000000000000000000000..cb7616394b063cd2505a0f8ad8299fef32566cc6
---- /dev/null
-+++ b/q4_logprob_evidence.py
-@@ -0,0 +1,45 @@
-+"""Read-only per-token evidence. Only active in the numerical run."""
-+
-+import os
-+import uuid
-+from pathlib import Path
-+
-+import torch
-+
-+
-+def capture(old, current, mask, phase, ids=None, step=None):
-+    target = os.getenv("Q4_EXACT_EVIDENCE")
-+    if not target:
-+        return
-+    assert old.shape == current.shape == mask.shape and old.ndim == 2
-+    if ids is not None:
-+        assert ids.shape == old.shape
-+    root = Path(target)
-+    assert root.is_dir()
-+    mask = mask.bool()
-+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
-+    assert old.dtype == current.dtype == torch.float32, (old.dtype, current.dtype)
-+    rows = []
-+    bad = total = 0
-+    peak = 0.0
-+    for j in range(len(mask)):
-+        keep = mask[j]
-+        a = old[j].detach()[keep].contiguous().cpu()
-+        b = current[j].detach()[keep].contiguous().cpu()
-+        assert torch.isfinite(a).all() and torch.isfinite(b).all()
-+        nz = (a.view(torch.int32) != b.view(torch.int32)).nonzero().flatten()
-+        bad += len(nz)
-+        total += len(a)
-+        if len(a):
-+            peak = max(peak, float((a - b).abs().max()))
-+        token_ids = None if ids is None else ids[j].detach()[keep].cpu()
-+        if token_ids is not None:
-+            assert not torch.isin(token_ids, torch.tensor([248056, 248057], dtype=token_ids.dtype)).any()
-+        rows.append(
-+            dict(index=j, positions=keep.nonzero().flatten().cpu(), ids=token_ids, base=a, independent=b, first=nz[:10])
-+        )
-+    key = f"{phase}-{rank}-{uuid.uuid4().hex}.pt"
-+    torch.save(dict(phase=phase, step=step, rank=rank, rows=rows, total=total, bad=bad, peak=peak), root / key)
-+    print("Q4_EXACT", phase, step, rank, total, bad, peak, key, flush=True)
-+    if bad and (root / "FAIL_ON_NONZERO").is_file():
-+        raise RuntimeError(f"Saved {bad} bitwise differences during {phase} at {root / key}")
-diff --git a/q4_policy_snapshot.py b/q4_policy_snapshot.py
-new file mode 100644
-index 0000000000000000000000000000000000000000..18513fc87bb356a55b0d5c08a88ea94820fa4345
---- /dev/null
-+++ b/q4_policy_snapshot.py
-@@ -0,0 +1,79 @@
-+"""Record two layer-0 policy tensors without running an extra collective."""
-+
-+import hashlib
-+import json
-+import os
-+from collections import Counter
-+from pathlib import Path
-+
-+import torch
-+
-+_calls = Counter()
-+
-+
-+def record_prompts(prompts, step):
-+    root = os.getenv("Q4_EXACT_EVIDENCE")
-+    if not root:
-+        return
-+    rows = [row.reshape(-1).detach().to(device="cpu", dtype=torch.int32).contiguous() for row in prompts.unbind()]
-+    digests = [hashlib.sha256(row.numpy().tobytes()).hexdigest() for row in rows]
-+    path = Path(root) / f"prompts-{step:04d}"
-+    torch.save(rows, path.with_suffix(".pt"))
-+    path.with_suffix(".json").write_text(json.dumps(digests))
-+
-+
-+@torch.no_grad()
-+def record(model, phase):
-+    root = os.getenv("Q4_EXACT_EVIDENCE")
-+    if not root:
-+        return
-+    sequence = _calls[phase]
-+    _calls[phase] += 1
-+    steps = int(os.environ.get("Q4_POLICY_STEPS", "2"))
-+    if sequence >= {"actor_before": 1, "actor_after": steps, "rollout": steps + 1}[phase]:
-+        return
-+    block = next((m for name, m in model.named_modules() if name.endswith("layers.0.attn_hyper_connection")), None)
-+    if block is None:
-+        print("Q4_POLICY_MISSING_LAYER", phase, sequence, flush=True)
-+        return
-+    dest = Path(root) / "policy"
-+    dest.mkdir(exist_ok=True)
-+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else -1
-+    weights, layout = {}, {}
-+    for name in ("hc_norm", "input_mix_weight_up"):
-+        param = getattr(block, name).weight.detach()
-+        placements = getattr(param, "placements", ())
-+        mesh = getattr(param, "device_mesh", None)
-+        local = param.to_local() if hasattr(param, "to_local") else param
-+        weights[name] = local.to(dtype=torch.bfloat16).contiguous().cpu()
-+        layout[name] = dict(
-+            global_shape=list(param.shape),
-+            local_shape=list(local.shape),
-+            placements=[str(s) for s in placements],
-+            mesh_ranks=mesh.mesh.flatten().tolist() if mesh is not None else None,
-+        )
-+    gamma = getattr(block, "_textgr_gamma", None)
-+    gamma_ok = None
-+    if phase == "rollout" and gamma is not None:
-+        gamma_ok = torch.equal(gamma, block.hc_norm.weight.detach().float())
-+    path = dest / f"{phase}-{sequence}-{rank}-{os.getpid()}.pt"
-+    digests = {}
-+    if phase == "rollout" and steps > 2:
-+        digests = {
-+            name: hashlib.sha256(t.view(torch.uint8).numpy().tobytes()).hexdigest() for name, t in weights.items()
-+        }
-+        weights = {}
-+    torch.save(
-+        dict(
-+            phase=phase,
-+            sequence=sequence,
-+            rank=rank,
-+            pid=os.getpid(),
-+            weights=weights,
-+            digests=digests,
-+            layout=layout,
-+            gamma_matches_current_weight=gamma_ok,
-+        ),
-+        path,
-+    )
-+    print("Q4_POLICY", phase, sequence, rank, path.name, gamma_ok, flush=True)
 diff --git a/verl/experimental/agent_loop/agent_loop.py b/verl/experimental/agent_loop/agent_loop.py
 index 228be5d4ed7b98a612fa3c595b6a1ee01c887107..a7721d345164a767e2dbae92e35bf0b0c1a73345 100644
 --- a/verl/experimental/agent_loop/agent_loop.py
@@ -337,7 +201,7 @@ index c1c3e02bdde4527c2d2dc0a1751f82ebe1430417..ba50c2a21eb34a9ddfe0d4484ce0a299
          selected_uids, partition_snapshot, _ = self._select_prompt_uids(partition_id, sampleable_keys, batch_size)
          if dapo_enabled:
 diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
-index 7fb5e3ba184638d828e67c5630cd6fa8c80e6dee..4bf65add06b5076ff9419326117373f9afb27bca 100644
+index 7fb5e3ba184638d828e67c5630cd6fa8c80e6dee..50cec7949a0e73c77814d0414f200fec90959f1d 100644
 --- a/verl/trainer/ppo/v1/trainer_base.py
 +++ b/verl/trainer/ppo/v1/trainer_base.py
 @@ -612,7 +612,10 @@ class PPOTrainer(ABC):
@@ -368,39 +232,6 @@ index 7fb5e3ba184638d828e67c5630cd6fa8c80e6dee..4bf65add06b5076ff9419326117373f9
 
          # 2. [OPTIONAL] compute reward score with colocated reward model
          if self.reward_loop_manager.reward_loop_worker_handles is None:
-@@ -1621,9 +1633,14 @@ class PPOTrainer(ABC):
-
-         fields = ["entropy", "log_probs", "response_mask"]
-         if self.config.actor_rollout_ref.rollout.calculate_log_probs:
--            fields.extend(["responses", "rollout_log_probs"])
-+            fields.extend(["responses", "rollout_log_probs", "prompts"])
-         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
-
-+        if "prompts" in data:
-+            from q4_policy_snapshot import record_prompts
-+
-+            record_prompts(data.pop("prompts"), int(self.global_steps))
-+
-         # 2. write old_log_probs and entropy back to TransferQueue
-         data["old_log_probs"] = response_from_nested(data.pop("log_probs"), data["response_mask"])
-         data["entropy"] = response_from_nested(data.pop("entropy"), data["response_mask"])
-@@ -1649,6 +1666,16 @@ class PPOTrainer(ABC):
-
-         # 4. calculate rollout vs actor logprobs diff
-         if self.config.actor_rollout_ref.rollout.calculate_log_probs:
-+            from q4_logprob_evidence import capture
-+
-+            capture(
-+                data.batch["rollout_log_probs"],
-+                data.batch["old_log_probs"],
-+                data.batch["response_mask"],
-+                "old",
-+                data.batch["responses"],
-+                int(self.global_steps),
-+            )
-             metrics.update(calculate_debug_metrics(data))
-
-         return batch
 diff --git a/verl/utils/tensor/padding.py b/verl/utils/tensor/padding.py
 index cd43b3cec74b4bac2e32864fc82fd1ca4788adc9..5085ad2a63e0faf6554208f404a50f66ff85ea2b 100644
 --- a/verl/utils/tensor/padding.py
@@ -449,7 +280,7 @@ index 65f528bb8a4cefa5f283f50e652dc3635cf31580..015788af8c08d19dd6dc7a146305d8de
                  from transformers.models.qwen3_vl import Qwen3VLModel
 
 diff --git a/verl/workers/engine/fsdp/fsdp_turbo_impl.py b/verl/workers/engine/fsdp/fsdp_turbo_impl.py
-index 90209416f0a9c12c4a5a32aba816110549388ae0..f5f712950bb790bb71ebb7ced507e18b403d8e3d 100644
+index 90209416f0a9c12c4a5a32aba816110549388ae0..a23c12cd29d303b0fdb5919a658101d8b6f6d6bf 100644
 --- a/verl/workers/engine/fsdp/fsdp_turbo_impl.py
 +++ b/verl/workers/engine/fsdp/fsdp_turbo_impl.py
 @@ -25,6 +25,22 @@ from .transformer_impl import FSDPEngineWithLMHead
@@ -495,22 +326,6 @@ index 90209416f0a9c12c4a5a32aba816110549388ae0..f5f712950bb790bb71ebb7ced507e18b
      def _build_module(self):
          from fsdp_turbo.models.utils import get_model_by_name
          from fsdp_turbo.utils.model import set_fused_overrides
-@@ -140,6 +169,9 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
-         Returns:
-             grad_norm (float): Norm of gradients before clipping.
-         """
-+        from q4_policy_snapshot import record
-+
-+        record(self.module, "actor_before")
-         assert self.optimizer_config.clip_grad is not None
-
-         # getattr fallback: some subclasses (e.g. VeOmniEngine) bypass FSDPEngine.__init__.
-@@ -167,4 +199,5 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
-             else:
-                 self.optimizer.step()
-
-+        record(self.module, "actor_after")
-         return grad_norm.item()
 diff --git a/verl/workers/engine/fsdp/models/fused_kernel.py b/verl/workers/engine/fsdp/models/fused_kernel.py
 index 34654c059d63be88c0767ba985bb98ece39028db..51f890298b9703c852d28e6c0da9c06932173f51 100644
 --- a/verl/workers/engine/fsdp/models/fused_kernel.py
@@ -855,20 +670,6 @@ index 98de4a11c5bdc4e7224e9a2c484ed7480673e5cf..dce66b3ffb1ddc33fcf09ee55ec6ccc9
          case "Gemma4Processor":
              prompt_ids = np.array(prompt_ids)
              is_image = prompt_ids == get_processor_token_id(processor, "image")
-diff --git a/verl/workers/rollout/vllm/utils/vllm_utils.py b/verl/workers/rollout/vllm/utils/vllm_utils.py
-index ae30d3fd7e6d4e2f92c7a6f100b9508bbedf5b09..dd938c245b45338b92fe2e5a59589c6efb7391af 100644
---- a/verl/workers/rollout/vllm/utils/vllm_utils.py
-+++ b/verl/workers/rollout/vllm/utils/vllm_utils.py
-@@ -427,6 +427,9 @@ class vLLMColocateWorkerExtension:
-
-                 for model, model_config in self._iter_all_models_with_config():
-                     process_weights_after_loading(model, model_config, self.device)
-+                    from q4_policy_snapshot import record
-+
-+                    record(model, "rollout")
-             else:
-                 # vLLM reruns post-load processing once, after the last bucket
-                 from vllm.model_executor.model_loader.reload import finish_reload
 diff --git a/verl/workers/rollout/vllm/vllm_async_server.py b/verl/workers/rollout/vllm/vllm_async_server.py
 index 2f1fdcfbadd52f26245aa10ef2b0c2a283766cb3..efe622c9ede1197ea1b2dcb789baf7ed816f3cb7 100644
 --- a/verl/workers/rollout/vllm/vllm_async_server.py
@@ -890,17 +691,3 @@ index 2f1fdcfbadd52f26245aa10ef2b0c2a283766cb3..efe622c9ede1197ea1b2dcb789baf7ed
          sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
          validate_topk_logprob_request(sampling_params)
          budget_warnings = getattr(self, "_topk_budget_warnings", set())
-diff --git a/verl/workers/utils/losses.py b/verl/workers/utils/losses.py
-index 64b7d3fa1ced7e6b7d786011b075c842bf913ce0..a7c2ca53506ee08ea3defd21b984dacc040e9080 100644
---- a/verl/workers/utils/losses.py
-+++ b/verl/workers/utils/losses.py
-@@ -133,6 +133,9 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
-     metrics["actor/pg_loss"] = Metric(value=pg_loss, aggregation=metric_aggregation)
-     # Response tokens whose update-forward log-prob is not bitwise equal to old_log_probs. The count is
-     # summed across microbatches; it is scaled by dp_size so the worker's DP mean yields the global count.
-+    from q4_logprob_evidence import capture
-+
-+    capture(old_log_prob, log_prob, response_mask, "update")
-     old_logprobs_mismatch = ((log_prob.float() != old_log_prob.float()) & response_mask).sum()
-     metrics["actor/old_logprobs_mismatch_count"] = Metric(
-         value=old_logprobs_mismatch * config.global_batch_info["dp_size"], aggregation=AggregationType.SUM

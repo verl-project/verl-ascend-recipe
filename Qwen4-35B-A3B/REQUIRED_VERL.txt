@@ -1,4 +1,4 @@
-# The root install_verl.sh installs only the verl base. Use this recipe's setup/install.sh.
+# The root install_verl.sh installs only the verl base. The RL Dockerfile applies all four patches.
 UPSTREAM=https://github.com/verl-project/verl.git
 MODE=pinned_commit
 COMMIT=a36088ec1cc5d5d7c5752876ce67df1a54da1adb
@@ -16,7 +16,7 @@ VLLM_ASCEND_COMMIT=ba13f3affdc293d99ee2f48b0ba40c4b85006b2c
 VLLM_ASCEND_PATCH=patch/vllm_ascend.patch
 
 # Expected Git trees after patching, before linking image artifacts.
-VERL_TREE=07afda3a2afd7b95442f7ea9c66c1a588b1cf70a
+VERL_TREE=70f3bcbbaf5c776aa25551e1a43af54655499267
 FSDP_TURBO_TREE=c254df1cb431c2ff745cef9191b5b7c03dde2587
 VLLM_TREE=bc69090a49426e898c5809e830a7cc7ffd55fce6
-VLLM_ASCEND_TREE=6f7f684b0625df7726760cb3239389015f234a48
+VLLM_ASCEND_TREE=47ca17b4dabc5b5c5496a652c17e260c13391627

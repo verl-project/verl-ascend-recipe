@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -eo pipefail
 
 umask 077
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-# shellcheck source=/dev/null
-source "$here/setup/env.sh"
+# The user sources CANN. Load ATB and the image venv before enabling nounset.
+export WORKSPACE_DIR=${WORKSPACE_DIR:-/opt/qwen4}
+if [[ ${1:-} != --dry-run ]]; then
+    # shellcheck source=/dev/null
+    source "$WORKSPACE_DIR/activate.sh" --cann-ready
+fi
+export PYTHONPATH="$WORKSPACE_DIR/verl:$WORKSPACE_DIR/FSDPTurbo:$WORKSPACE_DIR/vllm:$WORKSPACE_DIR/vllm-ascend${PYTHONPATH:+:$PYTHONPATH}"
+export USE_HUB_KERNELS=0 VLLM_BATCH_INVARIANT=0
+set -u
 
 # 默认使用容器内的 /inputs 挂载，可通过同名环境变量覆盖。
 MODEL_PATH=${MODEL_PATH:-/inputs/Qwen4-35B-A3B}
@@ -15,11 +22,11 @@ MODEL_PATH=$(realpath "$MODEL_PATH")
 TRAIN_FILE=$(realpath "$TRAIN_FILE")
 TEST_FILE=$(realpath "$TEST_FILE")
 export MODEL_PATH TRAIN_FILE TEST_FILE
-mode=${MODE:-train}
-case "$mode" in
-    train|exact) ;;
-    *) echo "MODE must be train or exact" >&2; exit 2 ;;
-esac
+
+if [[ "${MODE:-train}" != train ]]; then
+    echo "Only training is supported. Unset MODE before launching." >&2
+    exit 2
+fi
 dry_run=0
 if [[ ${1:-} == --dry-run ]]; then dry_run=1; shift; fi
 
@@ -38,7 +45,7 @@ MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-2048}
 ROLLOUT_N=${ROLLOUT_N:-5}
 TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-10}
 PROJECT_NAME=${PROJECT_NAME:-GRPO-Qwen4}
-EXPERIMENT_NAME=${EXPERIMENT_NAME:-qwen4-6645-$mode}
+EXPERIMENT_NAME=${EXPERIMENT_NAME:-qwen4-6645-train}
 if ! [[ "$TOTAL_TRAINING_STEPS" =~ ^[1-9][0-9]*$ ]]; then
     echo "TOTAL_TRAINING_STEPS must be a positive integer" >&2; exit 2
 fi
@@ -74,8 +81,8 @@ if [[ "$VP_SIZE" != 8 || "$FSDP_SIZE" != 8 || "$EP_SIZE" != 8 || "$has_ple" != 1
     echo "Expected Qwen4 MoE with PLE, FSDP=EP=VP=8." >&2; exit 2
 fi
 
-# Only the new local Ray instance inherits the run-specific cache and evidence paths.
-unset RAY_ADDRESS Q4_EXACT_EVIDENCE Q4_POLICY_STEPS Q4_CAPTURE_DIR
+# Use an independent local Ray instance.
+unset RAY_ADDRESS
 export HF_HUB_OFFLINE=1 PYTHONUNBUFFERED=1 RAY_DEDUP_LOGS=0
 export HF_MODULES_CACHE="${HF_MODULES_CACHE:-$WORKSPACE_DIR/cache/modules}"
 export PYTHONPATH="$HF_MODULES_CACHE:$PYTHONPATH"
@@ -83,27 +90,44 @@ if (( dry_run )); then
     run_dir="$WORKSPACE_DIR/preview"
     ray_tmp=/tmp/qwen4-preview
 else
-    if [[ ! -r "$WORKSPACE_DIR/environment.json" ]]; then
-        echo "Missing environment.json. Run python3 $here/setup/runtime.py verify in the prepared environment." >&2
-        exit 1
-    fi
-    python3 - "$WORKSPACE_DIR/environment.json" <<'PYENV'
-import json
-import sys
+    # Fail before starting Ray if a mount hides the patched sources or native ops.
+    python3 - <<'PY'
+import importlib
+import os
+from pathlib import Path
 
-with open(sys.argv[1], encoding="utf-8") as stream:
-    installed = json.load(stream)
-if installed["interpreter"] != sys.executable:
-    raise SystemExit("Activate the Python environment used for setup/runtime.py verify")
-print("TextGR", installed["textgr"], installed["textgr_sha256"], flush=True)
-PYENV
+import torch
+import torch_npu
+import triton
+
+if not torch.npu.is_available():
+    raise RuntimeError("No NPU available. Check device mounts and CANN.")
+root = Path(os.environ["WORKSPACE_DIR"]).resolve()
+for name, folder in (("verl", "verl"), ("fsdp_turbo", "FSDPTurbo"), ("vllm", "vllm"), ("vllm_ascend", "vllm-ascend")):
+    path = Path(importlib.import_module(name).__file__).resolve()
+    if path.parent != root / folder / name:
+        raise RuntimeError(f"Unexpected import path for {name}: {path}")
+
+from vllm_ascend.device.device_config import check_ascend_device_type
+from vllm_ascend.utils import bootstrap_custom_op_env
+
+check_ascend_device_type()
+bootstrap_custom_op_env()
+for name in ("vllm_ascend.vllm_ascend_C", "verl.trainer.main_ppo", "transfer_queue", "q4_chunk_gdn",
+             "fsdp_turbo.models.qwen.qwen4_moe.modeling_qwen4_moe", "q4_phase_gdn", "q4_textgr_backward"):
+    importlib.import_module(name)
+chunks = importlib.import_module("q4_textgr_chunks")
+if Path(chunks.__file__).resolve() != root / "vllm-ascend/q4_textgr_chunks.py" or not callable(chunks.forward):
+    raise RuntimeError(f"Unexpected TextGR module: {chunks.__file__}")
+for op in ("text_gated_residual", "_text_gated_residual_backward"):
+    getattr(torch.ops.cann_ops_transformer, op)
+PY
     mkdir -p "$WORKSPACE_DIR/runs" "$HF_MODULES_CACHE"
-    run_dir=$(mktemp -d "$WORKSPACE_DIR/runs/$(date +%Y%m%d_%H%M%S)-$mode.XXXXXX")
+    run_dir=$(mktemp -d "$WORKSPACE_DIR/runs/$(date +%Y%m%d_%H%M%S)-train.XXXXXX")
     mkdir -p "$run_dir"/{cache,logs,tmp,ckpt,val}
     cd "$run_dir"
     # The shell stays in this directory while Ray uses its short Unix socket path.
     ray_tmp="/proc/$$/cwd/tmp"
-    cp "$WORKSPACE_DIR/environment.json" "$run_dir/"
     cp "$here/examples/run_qwen4_35b_a3b_fsdp_turbo.sh" "$run_dir/launch.sh"
 fi
 LOG_DIR="$run_dir/logs"
@@ -117,17 +141,6 @@ ray_args=(
     "+ray_kwargs.ray_init.runtime_env.env_vars.VLLM_CACHE_ROOT=\"$VLLM_CACHE_ROOT\""
     '+ray_kwargs.ray_init.runtime_env.env_vars.USE_HUB_KERNELS="0"'
 )
-if [[ "$mode" == exact ]]; then
-    export Q4_EXACT_EVIDENCE="$run_dir/evidence" Q4_POLICY_STEPS="$TOTAL_TRAINING_STEPS"
-    if (( ! dry_run )); then
-        mkdir "$Q4_EXACT_EVIDENCE"
-        if [[ ${FAIL_ON_NONZERO:-0} == 1 ]]; then touch "$Q4_EXACT_EVIDENCE/FAIL_ON_NONZERO"; fi
-    fi
-    ray_args+=(
-        "+ray_kwargs.ray_init.runtime_env.env_vars.Q4_EXACT_EVIDENCE=\"$Q4_EXACT_EVIDENCE\""
-        "+ray_kwargs.ray_init.runtime_env.env_vars.Q4_POLICY_STEPS=\"$Q4_POLICY_STEPS\""
-    )
-fi
 export HCCL_CONNECT_TIMEOUT=1500
 export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
 export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
@@ -267,6 +280,3 @@ fi
 printf '%q ' python3 -m verl.trainer.main_ppo "${args[@]}" > "$run_dir/command.sh"
 echo >> "$run_dir/command.sh"
 python3 -m verl.trainer.main_ppo "${args[@]}" 2>&1 | tee "$log_file"
-if [[ "$mode" == exact ]]; then
-    python3 "$here/tools/check_evidence.py" "$Q4_EXACT_EVIDENCE" --steps "$TOTAL_TRAINING_STEPS"
-fi
