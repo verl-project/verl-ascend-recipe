@@ -4,9 +4,11 @@
 
 [A5 实测结果](#a5-实测结果) · [安装与自检](#2-安装与自检) · [四仓技术说明](docs/patches.md) · [镜像与依赖](docs/images.md) · [训推一致性检查](docs/zero_mismatch.md) · [性能统计](docs/performance.md)
 
+**A5 用户可直接[构建并运行 RL 镜像](docker/README.md)**。镜像已在 ARM64 单机 8 卡上完成 3 步 GRPO 验证，内置打好补丁的四仓源码、原生扩展和 Python 环境。使用该镜像时无需重复执行下文的手工安装步骤。
+
 ## A5 实测结果
 
-在一台配备 8 张 Ascend 950DT 的 ARM64 服务器上，使用 [`745d2df`](https://github.com/xssty123/verl-ascend-recipe/tree/745d2dfab0be00703f40dab97ec41861cb2b3385/Qwen4-35B-A3B) 和本目录的 [Python TextGR 分块实现](ops/q4_textgr_chunks.py)，连续完成 **197 个 GRPO 训练步**。任务计划运行 500 步，在第 198 步 rollout 后收到 `SIGTERM`。以下结果只统计第 1–197 步。A3 仅核验了镜像及其构建记录，尚未完成训练验证。
+以下为手工安装环境的长跑结果。在一台配备 8 张 Ascend 950DT 的 ARM64 服务器上，使用 [`745d2df`](https://github.com/xssty123/verl-ascend-recipe/tree/745d2dfab0be00703f40dab97ec41861cb2b3385/Qwen4-35B-A3B) 和本目录的 [Python TextGR 分块实现](ops/q4_textgr_chunks.py)，连续完成 **197 个 GRPO 训练步**。任务计划运行 500 步，在第 198 步 rollout 后收到 `SIGTERM`。以下结果只统计第 1–197 步。A3 仅核验了镜像及其构建记录，尚未完成训练验证。
 
 ### DAPO-Math-17K 训练与 AIME 2025 评测
 
@@ -66,7 +68,7 @@ AIME 2025 固定使用同一组 30 道题，每题贪心生成一次。按验证
 
 ## 1. 选择镜像并启动容器
 
-按服务器型号选择一个镜像。两款镜像均有 `linux/arm64` 和 `linux/amd64` 构建。实测使用 A5 ARM64，镜像摘要和依赖清单见[镜像与安装指导](docs/images.md)。
+手工安装时，按服务器型号选择一个基础推理镜像。两款镜像均有 `linux/arm64` 和 `linux/amd64` 构建。实测使用 A5 ARM64，镜像摘要和依赖清单见[镜像与安装指导](docs/images.md)。
 
 ```bash
 # A5
