@@ -4,7 +4,7 @@ set -eo pipefail
 
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
     cat <<'USAGE'
-Usage: MODEL_PATH=... DATA_DIR=... bash run-gsm8k.sh [--dry-run] [Hydra overrides...]
+Usage: MODEL_PATH=... DATA_DIR=... bash run-qwen3-30b-a3b-gsm8k.sh [--dry-run] [Hydra overrides...]
 MODEL_PATH must contain the Hugging Face model. DATA_DIR must contain
 train.parquet and test.parquet, or set TRAIN_FILE and TEST_FILE individually.
 Use VERL_REPO to select a local verl checkout instead of the installed package.

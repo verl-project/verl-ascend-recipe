@@ -15,8 +15,8 @@ From this directory, set `MODEL_PATH` to a local Hugging Face checkpoint and `DA
 ```bash
 export MODEL_PATH=/path/to/model
 export DATA_DIR=/path/to/gsm8k
-bash run-gsm8k.sh --dry-run
-bash run-gsm8k.sh
+bash run-qwen3-30b-a3b-gsm8k.sh --dry-run
+bash run-qwen3-30b-a3b-gsm8k.sh
 ```
 
 The dry run resolves the Hydra configuration without starting training. The default run uses 200 steps, 32 prompts per batch and 8 responses per prompt. Logs, checkpoints and rollouts go under a timestamped directory in `./runs` unless you set `RUN_DIR`.
@@ -24,5 +24,5 @@ The dry run resolves the Hydra configuration without starting training. The defa
 For a single training step with shorter responses and no checkpoint or evaluation, run:
 
 ```bash
-TOTAL_TRAINING_STEPS=1 MAX_RESPONSE_LENGTH=256 SAVE_FREQ=-1 TEST_FREQ=-1 bash run-gsm8k.sh
+TOTAL_TRAINING_STEPS=1 MAX_RESPONSE_LENGTH=256 SAVE_FREQ=-1 TEST_FREQ=-1 bash run-qwen3-30b-a3b-gsm8k.sh
 ```
