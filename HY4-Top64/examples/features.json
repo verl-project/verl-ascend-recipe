@@ -1,0 +1,22 @@
+{
+  "actor-fp32-sink": "",
+  "dense-native-swiglu": "",
+  "direct-actor-export": "",
+  "ep-scoped-ipc": "",
+  "fast-retry": "",
+  "recompute-only": "",
+  "reward-long": "",
+  "routing-replay": "",
+  "late-fp32-routing": "",
+  "fp32-expert-combine": "",
+  "shared-arithmetic": "",
+  "ordered-rollout-tp": "",
+  "projection-arithmetic": "",
+  "dense-arithmetic": "",
+  "ihc-eager-pre": "",
+  "fixed-ihc-gate-dot": "",
+  "fixed-qkv-rows": "",
+  "fp32-vocab-head": "",
+  "kv-normalize": "split",
+  "variant": "graph-small"
+}

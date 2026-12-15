@@ -1,0 +1,283 @@
+diff --git a/mindspeed_bridge/models/hy_v4_vl/modelling_hy_v4_vl/hy_v4_vl_model.py b/mindspeed_bridge/models/hy_v4_vl/modelling_hy_v4_vl/hy_v4_vl_model.py
+--- a/mindspeed_bridge/models/hy_v4_vl/modelling_hy_v4_vl/hy_v4_vl_model.py
++++ b/mindspeed_bridge/models/hy_v4_vl/modelling_hy_v4_vl/hy_v4_vl_model.py
+@@ -414,6 +414,7 @@
+         if pixel_values is not None and image_grid_thw is None:
+             raise ValueError("image_grid_thw is required when HY4-VL pixel_values are provided")
+ 
++        visual_layout_ids = kwargs.pop("visual_layout_ids", input_ids)
+         config = self.config
+         packed = packed_seq_params is not None
+         use_cp = int(getattr(config, "context_parallel_size", 1) or 1) > 1
+@@ -457,9 +458,20 @@
+             # Keep the embedding in [s, b, hidden] so placeholders can be located on input_ids;
+             # the image merge happens here, i.e. before the iHC broadcast inside Hy4GPTModel.
+             decoder_input = self.language_model.embedding(input_ids=input_ids, position_ids=None)
++            if bool(getattr(config, "sequence_parallel", False)) and decoder_input.size(0) != input_ids.size(1):
++                tp_group = self.language_model.pg_collection.tp
++                if decoder_input.size(0) * tp_group.size() != input_ids.size(1):
++                    raise ValueError(
++                        f"Unexpected HY4-VL sequence-parallel layout: embedding={tuple(decoder_input.shape)}, "
++                        f"input_ids={tuple(input_ids.shape)}, tp_size={tp_group.size()}."
++                    )
++                # Restore global placeholder coordinates before merging vision features.
++                decoder_input = tensor_parallel.gather_from_sequence_parallel_region(
++                    decoder_input, tensor_parallel_output_grad=False, group=tp_group,
++                ).contiguous()
+             if pixel_values is not None:
+                 features = self.vit(pixel_values, image_grid_thw)
+-                decoder_input = self._merge_visual_features(decoder_input, input_ids, features, image_grid_thw)
++                decoder_input = self._merge_visual_features(decoder_input, visual_layout_ids, features, image_grid_thw)
+             else:
+                 decoder_input = self._zero_vit_contribution(decoder_input)
+             # Pack / CP-split only after the vision merge: the replicated ViT runs on
+diff --git a/mindspeed_bridge/models/hy_v4/modelling_hy_v4/dsa.py b/mindspeed_bridge/models/hy_v4/modelling_hy_v4/dsa.py
+--- a/mindspeed_bridge/models/hy_v4/modelling_hy_v4/dsa.py
++++ b/mindspeed_bridge/models/hy_v4/modelling_hy_v4/dsa.py
+@@ -286,9 +286,14 @@
+     b, np_h, sq, skv = scores.shape
+     scores = scores * softmax_scale
+ 
+-    index_mask = torch.full((b, sq, skv), float("-inf"), device=scores.device)
+-    # scatter_ needs int64 indices; .long() is a no-op on the eager int64 path.
+-    index_mask.scatter_(-1, topk_indices.long(), 0)
++    # Fused DSA indexers may pad rows to index_topk with out-of-range indices.
++    # Route padding to a disposable column so duplicates cannot mask a real key.
++    indices = topk_indices.long()
++    valid = (indices >= 0) & (indices < skv)
++    safe_indices = torch.where(valid, indices, skv)
++    index_mask = torch.full((b, sq, skv + 1), float("-inf"), device=scores.device)
++    index_mask.scatter_(-1, safe_indices, 0)
++    index_mask = index_mask[..., :skv]
+     if causal_mask.ndim == 3:
+         # [sq,skv] broadcasts; [b,sq,skv] aligns with the per-sample scores.
+         if tuple(causal_mask.shape) != (b, sq, skv):
+@@ -927,28 +932,42 @@
+     topk_i = topk_indices.unsqueeze(2).to(torch.int32).contiguous()  # [b,s,1,k]
+     seq_lens = torch.full((b,), sq, dtype=torch.int32, device=dev)
+ 
+-    # kv_merge passes value=None; both forms read the same shared latent.
+-    kv_merge = bool(getattr(config, "fused_sparse_flash_attention_kv_merge", False))
+-    value_arg = None if kv_merge else kv_bsnd
++    # This CANN ABI requires a Tensor value. K and V share one latent storage.
++    q_rope_bsnd, k_rope_bsnd = _bsnd(q_rope), _bsnd(k_rope)
+ 
+     outs = torch_npu.npu_sparse_flash_attention(
+         query=q_abs,
+         key=kv_bsnd,
+-        value=value_arg,
++        value=kv_bsnd,
+         sparse_indices=topk_i,
+         scale_value=float(softmax_scale),
+         sparse_block_size=1,
+         block_table=None,
+         actual_seq_lengths_query=seq_lens,
+         actual_seq_lengths_kv=seq_lens,
+-        query_rope=_bsnd(q_rope),
+-        key_rope=_bsnd(k_rope),
++        query_rope=q_rope_bsnd,
++        key_rope=k_rope_bsnd,
+         layout_query="BSND",
+         layout_kv="BSND",
+         sparse_mode=3,
+         attention_mode=2,
+         return_softmax_lse=True,
+     )
++
++    from hy4_top64_live_taps import actor_submodule_tap
++
++    actor_submodule_tap("sfa.query_latent", q_abs, token_axis=1)
++    actor_submodule_tap("sfa.q_rope", q_rope_bsnd, token_axis=1)
++    actor_submodule_tap("sfa.k_rope", k_rope_bsnd, token_axis=1)
++    actor_submodule_tap("sfa.kv_latent", kv_bsnd, token_axis=1)
++    actor_submodule_tap("sfa.indices", topk_i, token_axis=1)
++    actor_submodule_tap("sfa.latent_out", outs[0], token_axis=1)
++    actor_submodule_tap("sfa.softmax_max", outs[1][:, 0], token_axis=1)
++    actor_submodule_tap("sfa.softmax_sum", outs[2][:, 0], token_axis=1)
++    if b == 1:
++        from hy4_top64_live_taps import actor_sfa_prefix
++
++        actor_sfa_prefix(kv_bsnd[0], k_rope_bsnd[0], softmax_scale, layout="BSND")
+ 
+     # Deferred V-up: consume the operator's BSND output directly, no pre-permute.
+     out = torch.einsum("bshe,hde->sbhd", outs[0], wv)
+@@ -1077,14 +1096,12 @@
+     actual_query = get_npu_tnd_seq_lengths(packed_seq_params)
+     actual_kv = get_npu_tnd_seq_lengths(packed_seq_params, kv=True)
+ 
+-    # KV merge passes value=None; both forms read the same shared latent.
+-    kv_merge = bool(getattr(config, "fused_sparse_flash_attention_kv_merge", False))
+-    value_arg = None if kv_merge else kv_tnd
++    # This CANN ABI requires a Tensor value. K and V share one latent storage.
+ 
+     outs = torch_npu.npu_sparse_flash_attention(
+         query=q_abs,
+         key=kv_tnd,
+-        value=value_arg,
++        value=kv_tnd,
+         sparse_indices=topk_i,
+         block_table=None,
+         actual_seq_lengths_query=actual_query,
+@@ -1100,6 +1117,20 @@
+         return_softmax_lse=True,
+     )
+ 
++    from hy4_top64_live_taps import actor_submodule_tap
++
++    actor_submodule_tap("sfa.query_latent", q_abs, token_axis=0)
++    actor_submodule_tap("sfa.q_rope", q_rope, token_axis=0)
++    actor_submodule_tap("sfa.k_rope", k_rope, token_axis=0)
++    actor_submodule_tap("sfa.kv_latent", kv_tnd, token_axis=0)
++    actor_submodule_tap("sfa.indices", topk_i, token_axis=0)
++    actor_submodule_tap("sfa.latent_out", outs[0], token_axis=0)
++    from hy4_top64_live_taps import actor_sfa_prefix
++
++    actor_submodule_tap("sfa.softmax_max", outs[1].reshape(t, np_h), token_axis=0)
++    actor_submodule_tap("sfa.softmax_sum", outs[2].reshape(t, np_h), token_axis=0)
++    actor_sfa_prefix(kv_tnd, k_rope, softmax_scale)
++
+     # Deferred V-up, then the sink post-scale (same math as the BSND variant).
+     out = torch.einsum("the,hde->thd", outs[0], wv)
+ 
+@@ -1116,6 +1147,7 @@
+         m = smax.reshape(t, np_h)
+         lsum = ssum.reshape(t, np_h)
+         sink_factor = lsum / (lsum + torch.exp(sink.float().view(1, -1) - m))
++        actor_submodule_tap("sfa.sink_factor", sink_factor, token_axis=0)
+ 
+     out = out.to(dtype).contiguous().reshape(t, np_h * v_head_dim)
+     return out, sink_factor
+@@ -1264,12 +1296,11 @@
+     key_rope = torch.cat([k_rope_global[global_start:global_end] for global_start, global_end, _, _, _ in docs], dim=0)
+     actual_lengths = torch.tensor(doc_lengths, dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32)
+ 
+-    # KV merge passes value=None; both forms read the same shared latent.
+-    kv_merge = bool(getattr(config, "fused_sparse_flash_attention_kv_merge", False))
++    # This CANN ABI requires a Tensor value. K and V share one latent storage.
+     outs = torch_npu.npu_sparse_flash_attention(
+         query=query_content,
+         key=key_content,
+-        value=None if kv_merge else key_content,
++        value=key_content,
+         sparse_indices=sparse_indices,
+         block_table=None,
+         actual_seq_lengths_query=actual_lengths,
+@@ -1332,6 +1363,8 @@
+ 
+     def __init__(self, *args, **kwargs):
+         super().__init__(*args, **kwargs)
++        from nine_o_projection import install
++        install(self.linear_proj)
+         config = self.config
+         section = getattr(config, "mrope_section", None)
+         self.mrope_section = [int(value) for value in section] if section else None
+@@ -1591,7 +1624,16 @@
+             )
+ 
+         # QKV down projection; the per-head K/V up-projection is skipped.
+-        q_compressed, kv_combined = self._qkv_down_projection(hidden_states)
++        from hy4_top32_fused_qkv_scoring import down_projection
++        from hy4_top64_live_taps import actor_submodule_tap
++
++        q_compressed, kv_combined = down_projection(
++            self, hidden_states, (config.q_lora_rank, config.kv_lora_rank + rope_dim)
++        )
++        actor_submodule_tap("qkv_a.input", hidden_states)
++        actor_submodule_tap("qkv_a.query", q_compressed)
++        actor_submodule_tap("qkv_a.kv", kv_combined)
++        original_q, original_kv = q_compressed, kv_combined
+         if kv_combined.size(-1) != config.kv_lora_rank + rope_dim:
+             kv_combined = gather_from_tensor_model_parallel_region(kv_combined)
+             kv_compressed, k_pos_emb = torch.split(kv_combined, [config.kv_lora_rank, rope_dim], dim=-1)
+@@ -1609,8 +1651,14 @@
+             k_pos_emb = k_pos_emb.squeeze(1)
+ 
+         q_compressed = self.q_layernorm(q_compressed)
++        kv_norm_input = kv_compressed
+         kv_compressed = self.kv_layernorm(kv_compressed)
+-
++        from hy4_top64_live_taps import actor_first_kv
++
++        actor_first_kv(hidden_states, original_q, original_kv, kv_norm_input, kv_compressed)
++
++        actor_submodule_tap("q_up.input", q_compressed, token_axis=0)
++        actor_submodule_tap("kv_norm.output", kv_compressed, token_axis=0)
+         q, _ = self.linear_q_up_proj(q_compressed)
+         q = q.view(*q.size()[:-1], self.num_attention_heads_per_partition, self.q_head_dim)
+         k_pos_emb = k_pos_emb.unsqueeze(-2)
+@@ -1620,6 +1668,12 @@
+         if packed_seq_params is None or config.context_parallel_size == 1:
+             # Training uses the full table; packed + CP still need the full offsets.
+             rotary_pos_emb = rotary_pos_emb[0:q_len]
++        actor_submodule_tap("q_up.nope", q_no_pe, token_axis=0)
++        actor_submodule_tap("rope.q_input", q_pos_emb, token_axis=0)
++        actor_submodule_tap("rope.k_input", k_pos_emb, token_axis=0)
++        actor_submodule_tap("rope.frequencies", rotary_pos_emb, token_axis=0)
++        from hy4_top64_live_taps import actor_rope_metadata
++        actor_rope_metadata(config, mscale)
+         q_pos_emb = apply_rotary_pos_emb(
+             q_pos_emb,
+             rotary_pos_emb,
+@@ -1637,6 +1691,8 @@
+             cp_group=self.pg_collection.cp,
+         )
+ 
++        actor_submodule_tap("rope.q_output", q_pos_emb, token_axis=0)
++        actor_submodule_tap("rope.k_output", k_pos_emb, token_axis=0)
+         latent = kv_compressed
+         if config.sequence_parallel and get_pg_size(self.tp_group) > 1:
+             latent = gather_from_sequence_parallel_region(latent, group=self.tp_group)
+diff --git a/mindspeed_bridge/models/hy_v4/modelling_hy_v4/swiglu_with_limit_fused.py b/mindspeed_bridge/models/hy_v4/modelling_hy_v4/swiglu_with_limit_fused.py
+--- a/mindspeed_bridge/models/hy_v4/modelling_hy_v4/swiglu_with_limit_fused.py
++++ b/mindspeed_bridge/models/hy_v4/modelling_hy_v4/swiglu_with_limit_fused.py
+@@ -12,6 +12,7 @@
+ 
+ import importlib
+ import logging
++import os
+ from functools import lru_cache
+ from typing import Callable, Optional
+ 
+@@ -114,6 +115,10 @@
+     gate, up = gate_up.chunk(2, dim=-1)
+     gate = gate.clamp(max=limit)
+     up = up.clamp(min=-limit, max=limit)
++    if gate_up.device.type == "npu" and gate_up.dtype == torch.bfloat16 and limit == 10.0:
++        import torch_npu
++
++        return torch_npu.npu_swiglu(torch.cat((gate, up), dim=-1))
+     return F.silu(gate) * up
+ 
+ 
+@@ -142,6 +147,10 @@
+ 
+     if fused:
+         if clipped_swiglu_ops() is None:
++            if os.getenv("HY4_TOP64_DUAL_GRAPH") == "1" and _ascendc_operand_ok(gate_up):
++                from hy4_clipped_swiglu_cann91 import clipped_swiglu_cann91
++
++                return clipped_swiglu_cann91(gate_up, limit)
+             raise SwiGLUBackendUnavailable(
+                 "use_fused_swiglu=True requires the AscendC fused SwiGLU operator "
+                 "cann_ops_nn.clipped_swiglu, which is unavailable in this installation. "
+diff --git a/mindspeed_bridge/models/hy_v4/modelling_hy_v4/spec.py b/mindspeed_bridge/models/hy_v4/modelling_hy_v4/spec.py
+--- a/mindspeed_bridge/models/hy_v4/modelling_hy_v4/spec.py
++++ b/mindspeed_bridge/models/hy_v4/modelling_hy_v4/spec.py
+@@ -9,6 +9,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ from typing import Optional
+ 
+ from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
+@@ -136,7 +137,8 @@
+     Only MCore's clamp-free entry points are replaced; the routed-expert clamp stays.
+     """
+ 
+-    if not bool(getattr(config, "use_fused_swiglu", False)):
++    if (not bool(getattr(config, "use_fused_swiglu", False))
++            and os.environ.get("HY4_TOP64_DENSE_SWIGLU") != "1"):
+         return
+ 
+     install_fused_mlp_swiglu()

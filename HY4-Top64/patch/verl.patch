@@ -1,0 +1,40 @@
+diff --git a/verl/utils/megatron/router_replay_patch.py b/verl/utils/megatron/router_replay_patch.py
+--- a/verl/utils/megatron/router_replay_patch.py
++++ b/verl/utils/megatron/router_replay_patch.py
+@@ -133,6 +133,8 @@
+                     f"native={tuple(native_indices.shape)}, mask={tuple(replay_mask.shape)}"
+                 )
+             indices = torch.where(replay_mask.to(scores.device).bool().unsqueeze(-1), indices, native_indices)
++        from r3_evidence import consumption
++        consumption(self, indices, replay_mask)
+         return scores.gather(1, indices), indices
+ 
+     def clear_indices(self):
+diff --git a/verl/utils/megatron/router_replay_utils.py b/verl/utils/megatron/router_replay_utils.py
+--- a/verl/utils/megatron/router_replay_utils.py
++++ b/verl/utils/megatron/router_replay_utils.py
+@@ -506,6 +506,7 @@
+         for module in getattr(chunk, "decoder", chunk).modules():
+             router = getattr(module, "router_replay", None)
+             if isinstance(module, TopKRouter) and router is not None and module.layer_number is not None:
++                router._hy4_layer_number = module.layer_number
+                 yield module.layer_number, router
+ 
+ 
+diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/engine/megatron/transformer_impl.py
+--- a/verl/workers/engine/megatron/transformer_impl.py
++++ b/verl/workers/engine/megatron/transformer_impl.py
+@@ -1196,7 +1196,12 @@
+         # avoid non-positive temperature such as padding
+         temperature[temperature <= 0] = 1e-8
+         assert torch.all(temperature > 0).item(), f"temperature tensor must be positive. Got {temperature}"
+-        logits.div_(temperature.unsqueeze(dim=-1).to(logits.dtype))
++        # Autograd forbids in-place updates on views returned by custom Functions.
++        scale = temperature.unsqueeze(dim=-1).to(logits.dtype)
++        if logits.requires_grad:
++            logits = logits / scale
++        else:
++            logits.div_(scale)
+         ret = {}
+         # sum_pi_squared is non-destructive — must run before vocab_parallel_entropy.
+         if calculate_sum_pi_squared:

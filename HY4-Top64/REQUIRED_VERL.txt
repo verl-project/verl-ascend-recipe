@@ -1,0 +1,8 @@
+# Public compatibility reference for R3 and logit scaling in patch/verl.patch only.
+# Full training requires the authorized HY4 verl snapshot in patch/sha256.json.
+UPSTREAM=https://github.com/verl-project/verl.git
+MODE=pinned_commit
+COMMIT=07ba1a854e57356ccf1c9d604898607a88e3da3e
+PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@07ba1a854e57356ccf1c9d604898607a88e3da3e
+RECIPE_FOLDER=HY4-Top64
+VERL_PATCH=patch/verl.patch
