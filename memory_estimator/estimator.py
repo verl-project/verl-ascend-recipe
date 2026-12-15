@@ -5,11 +5,13 @@ from dataclasses import asdict, dataclass
 from .config import DTYPE, Config
 from .memory import communication, gradient, optimizer, parameter, workspace
 from .memory.activation import layer_memory
+from .memory.attention import attention_memory
 from .optimization.chunk_loss import logits_bytes
 from .optimization.quantization import group_weight_bytes
 from .optimization.recompute import activation_sizes
 from .optimization.swap_activation import schedule_activation
 from .optimization.swap_optimizer import schedule_staging
+from .parallel.cp import uses_attention_model
 from .parallel.efsdp import collective_widths
 from .parallel.fsdp import Mesh
 from .parser.dtensor_parser import group_layouts
@@ -183,7 +185,18 @@ class MemoryEstimator:
                 mem = layer_memory(c, l, rank)
                 save, regenerate = activation_sizes(mem, o.recompute)
                 prefix = f"{micro}:layer:{l}"
-                schedule_activation(put, prefix, layer, save, fs, fe, bs, be, o)
+                state = 0 if o.recompute or o.swap_activation else mem.attention_state
+                schedule_activation(put, prefix, layer, save - state, fs, fe, bs, be, o)
+                if state:
+                    put(
+                        prefix + ":state_saved",
+                        state,
+                        "attention_state",
+                        layer,
+                        fs,
+                        be,
+                        source="recurrent chunk state candidate",
+                    )
                 if regenerate:
                     put(
                         prefix + ":recompute",
@@ -194,10 +207,11 @@ class MemoryEstimator:
                         be,
                         source="checkpoint candidate",
                     )
-                for phase, start, stop in [("fwd", fs, fe), ("bwd", bs, be)]:
+                phases = [("fwd", fs, fe, mem.cp_buffer), ("bwd", bs, be, mem.cp_backward)]
+                for phase, start, stop, cp_size in phases:
                     for label, size in [
                         ("operator_temp", mem.temporary),
-                        ("cp_buffer", mem.cp_buffer),
+                        ("cp_buffer", cp_size),
                         ("ep_buffer", mem.ep_buffer),
                         ("tp_buffer", mem.tp_buffer),
                         ("quant_activation", mem.quant_buffer),
@@ -230,6 +244,8 @@ class MemoryEstimator:
         result.update(
             rank=rank, mesh=mesh.coords(rank), groups=group_info, **capacity_metrics(result["peak_allocated_bytes"], h)
         )
+        if uses_attention_model(c):
+            result["attention_layers"] = [{"layer": i, **asdict(attention_memory(c, i))} for i in range(m.layers)]
         return result
 
     def estimate(self, ranks=None, include_timeline=True):
@@ -257,14 +273,23 @@ class MemoryEstimator:
                 peak = s
         if include_timeline:
             peak = self.estimate_rank(peak["rank"], True)
+        config = asdict(self.c)
+        extended_attention = uses_attention_model(self.c)
+        if not extended_attention:
+            config["model"].pop("attention_layers")
+        attention_warning = (
+            "Per-layer attention and CP modeling are analytical; recurrent state and indexer buffers require runtime validation."
+            if extended_attention
+            else "Generic decoder/GQA/SwiGLU shapes; no model-specific MLA/GDN/vision/VP or KCP."
+        )
         return {
-            "config": asdict(self.c),
+            "config": config,
             "worst_rank": peak,
             "rank_summaries": summaries,
             "time_unit": "abstract ticks (not measured latency)",
             "warnings": [
                 "Analytical prototype, not an exact FSDPTurbo trace; verify against target commit and runtime.",
-                "Generic decoder/GQA/SwiGLU shapes; no model-specific MLA/GDN/vision/VP or KCP.",
+                attention_warning,
                 "Group scheduling, activation saves, dispatcher multipliers, LP AG padding/cache, and offload windows are candidate assumptions.",
                 "Reserved/device estimates use configurable overhead, not a real caching allocator simulation.",
                 "No initialization/checkpoint peaks, exact alias detection, kernel-specific workspace or actual routing trace.",

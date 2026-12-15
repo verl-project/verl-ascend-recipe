@@ -66,6 +66,25 @@ print(s["results"][:3])
 
 `profiler.npu_memory_profiler.measure_peak(backend, workload, device=...)` 接受已初始化的内存统计接口和训练步骤，在同步并重置峰值后运行步骤，返回步骤结果和采样值。`snapshot_parser.load_snapshot` 可以读取同一格式的JSON，字段为 `allocated_bytes`、可选的 `reserved_bytes` 和 `device_bytes`。采样值可传给 `compare_measurement(report, **snapshot)`。同一设备上的采样窗口应独占峰值重置，并与报告的rank和训练步骤对齐。运行时原生allocator快照格式需要单独适配。
 
+## 逐层Attention与CP
+
+`parallel.cp` 设置全局CP组大小，`parallel.cp_strategy` 提供默认策略。`model.attention_layers` 可以设置一项以供所有层复用，或按层分别填写。每项可覆盖默认策略、Attention头数和kernel。已有Ulysses和KV All-Gather配置可以沿用原来的字段。
+
+| Attention | 已接入的分析模型 |
+|---|---|
+| MHA、GQA、MQA | Ulysses、KV All-Gather、Ring和Hierarchical。Ulysses要求本地Q/KV头数可整除内层通信组 |
+| MLA、DSA | expanded KV可做头维A2A，latent KV可走KV All-Gather或Ring。DSA额外计入索引器和TopK候选空间 |
+| SWA | Halo按窗口估算相邻KV交换。其余策略使用对应的通用通信模型 |
+| GDN、KDA | Ulysses或状态前缀，计入chunk状态和状态摘要交换 |
+| KCP | 逐层将MLA分配给Ulysses、KDA分配给状态前缀。要求TP=1、batch=1，KDA的key head维度不超过256 |
+
+```bash
+python -m memory_estimator examples/hybrid_kcp.json --compare --output kcp_report.json
+python -m memory_estimator examples/multi_attention.json --output mixed_report.json
+```
+
+启用逐层模型时，`worst_rank.attention_layers` 提供Attention类型、实际策略、Q布局、前向及反向CP缓冲区和循环状态明细。报告中的Ring驻留、Halo、索引器和状态摘要仍是分析近似，实机验收需要对齐后端实现和采样边界。
+
 ## 结果解释
 
 - `peak_allocated_bytes`: 抽象时序中模拟的 HBM Storage 峰值（对齐计入）。
@@ -94,7 +113,7 @@ https://gitcode.com/BOCHENGZHANG/FSDPTurbo-official/tree/main/fsdp_turbo
 | distributed/expert_parallel/expert_parallel.py | parser.dtensor_parser、parallel.ep | EP Shard(0)、负载近似 |
 | distributed/expert_parallel/expert_fully_shard_parallel.py | parser.dtensor_parser、parallel.efsdp | 普通 EFSDP Shard(1)、LP AG Shard(0)、BF16 计算 FP32 归约 |
 | distributed/expert_parallel/dispatcher*.py | parallel.ep | 仅假设系数，未验证不同后端实际中间张量 |
-| distributed/context_parallel/ | parallel.cp | Ulysses / KV Gather 逻辑 Shape；KCP 显式拒绝 |
+| distributed/context_parallel/ | parallel.cp、memory.attention | 逐层CP布局、通信缓冲区和循环状态估算 |
 | memory/recompute, chunk_batch, chunk_loss | optimization.recompute、chunk_mbs、chunk_loss | 候选边界、保存激活、分块 Logits |
 | memory/swap*, quantization/ | optimization.swap_activation、swap_optimizer、quantization | 候选预取、Host HBM 区间、量化 Scale / 缓存 |
 
@@ -103,10 +122,9 @@ https://gitcode.com/BOCHENGZHANG/FSDPTurbo-official/tree/main/fsdp_turbo
 
 ### 当前功能边界
 
-- 模型是标准 decoder/GQA/SwiGLU，权重无 bias、无共享专家、无 MLA/GDN/视觉/VP；
-  tied embedding 只统计一次。
+- 权重清单采用通用decoder/SwiGLU和逐层Attention投影，覆盖常见结构的主要张量。模型专有短卷积、归一化、共享专家、视觉和VP未纳入。共享embedding只统计一次。
 - 分片使用 ceil-chunk；通信 padding 估算不等于 CANN/HCCL 实测。
-- 不支持 integer reshard_after_forward、KCP、任意 DTensor placement 或任意 Hook graph。
+- 支持文档中列出的KCP组合。整数Reshard和任意DTensor placement或Hook Graph留待扩展。
 - 有独立 Native/Custom 后端；同层共享 Hook 的 Custom 支持上下文索引复用。
   Prefetch=0 表示候选隐式 lookahead=1。时间使用固定抽象 slot，
   未模拟实际带宽、Stream 队列、资源争用、真实 DAG 或 CUDA/NPU allocator。

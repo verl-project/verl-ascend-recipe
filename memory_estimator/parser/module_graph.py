@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from ..config import Config
+from ..parallel.cp import spec_for
 
 
 @dataclass(frozen=True)
@@ -17,7 +18,7 @@ class Param:
 
 def inventory(c: Config):
     m, p = c.model, c.parallel
-    H, I, V, D = m.hidden, m.intermediate, m.vocab, m.hidden // m.heads
+    H, I, V = m.hidden, m.intermediate, m.vocab
     result = []
 
     def put(name, shape, group, kind="dense", axis=None, q=False):
@@ -32,10 +33,8 @@ def inventory(c: Config):
         a = prefix if p.group_granularity == "layer" else prefix + ".attention"
         f = prefix if p.group_granularity == "layer" else prefix + ".mlp"
         put(prefix + ".norm1", (H,), a)
-        put(prefix + ".q", (m.heads * D, H), a, axis=0, q=True)
-        for k in ("k", "v"):
-            put(prefix + "." + k, (m.kv_heads * D, H), a, axis=0, q=True)
-        put(prefix + ".o", (H, m.heads * D), a, axis=1, q=True)
+        for name, shape, axis, quantizable in parameter_specs(c, l):
+            put(prefix + "." + name, shape, a, axis=axis, q=quantizable)
         put(prefix + ".norm2", (H,), f)
         if m.experts and (l + 1) % m.moe_every == 0:
             put(prefix + ".router", (m.experts, H), f)
@@ -51,3 +50,49 @@ def inventory(c: Config):
             put(prefix + ".gate_up", (2 * I, H), f, axis=0, q=True)
             put(prefix + ".down", (H, I), f, axis=1, q=True)
     return result
+
+
+def parameter_specs(c, layer):
+    """Return (name,shape,tp_axis,quantizable) for analytical attention projections."""
+    m, p = c.model, c.parallel
+    s = spec_for(c, layer)
+    H = m.hidden
+    nh, nk, d = s.dimensions(m)
+    if s.kind in ("mla", "dsa"):
+        q = nh * (s.qk_nope_dim + s.qk_rope_dim)
+        a = (
+            [
+                ("q_a", (s.q_lora_rank, H), None, True),
+                ("q_b", (q, s.q_lora_rank), 0, True),
+                ("q_norm", (s.q_lora_rank,), None, False),
+            ]
+            if s.q_lora_rank
+            else [("q", (q, H), 0, True)]
+        )
+        a += [
+            ("kv_a", (s.kv_lora_rank + s.qk_rope_dim, H), None, True),
+            ("kv_norm", (s.kv_lora_rank,), None, False),
+            ("kv_b", (nh * (s.qk_nope_dim + s.v_head_dim), s.kv_lora_rank), 0, True),
+            ("o", (H, nh * s.v_head_dim), 1, True),
+        ]
+        if s.kind == "dsa":
+            a.extend(
+                [("index_q", (s.index_heads * s.index_dim, H), None, True), ("index_k", (s.index_dim, H), None, True)]
+            )
+        return a
+    if s.kind in ("gdn", "kda"):
+        return [
+            ("q", (nh * s.state_key_dim, H), 0, True),
+            ("k", (nh * s.state_key_dim, H), 0, True),
+            ("v", (nh * s.state_value_dim, H), 0, True),
+            ("gate", (nh * (s.state_key_dim if s.kind == "kda" else 1), H), 0, True),
+            ("beta", (nh, H), 0, True),
+            ("o", (H, nh * s.state_value_dim), 1, True),
+        ]
+    axis = None if nk == 1 and p.tp > 1 else 0
+    return [
+        ("q", (nh * d, H), 0, True),
+        ("k", (nk * d, H), axis, True),
+        ("v", (nk * d, H), axis, True),
+        ("o", (H, nh * d), 1, True),
+    ]
