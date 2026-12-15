@@ -5,11 +5,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .hardware_config import Hardware
-from .model_config import Model
+from .model_config import AttentionSpec, Model
 from .parallel_config import Parallel
 from .training_config import Memory, Training
 
-__all__ = ["DTYPE", "GIB", "Config", "Hardware", "Memory", "Model", "Parallel", "Training", "load_config"]
+__all__ = [
+    "DTYPE",
+    "GIB",
+    "AttentionSpec",
+    "Config",
+    "Hardware",
+    "Memory",
+    "Model",
+    "Parallel",
+    "Training",
+    "load_config",
+]
 
 DTYPE = {"fp32": 4, "bf16": 2, "fp16": 2, "fp8": 1, "int8": 1, "int32": 4, "int64": 8}
 GIB = 1024**3
@@ -60,10 +71,7 @@ class Config:
             "positive integer dimensions required",
         )
         need(m.hidden % m.heads == 0 and m.heads % m.kv_heads == 0, "invalid attention heads")
-        need(
-            m.heads % p.tp == 0 and m.kv_heads % p.tp == 0 and m.intermediate % p.tp == 0,
-            "TP must evenly divide heads, KV heads and intermediate",
-        )
+        need(m.intermediate % p.tp == 0, "TP must evenly divide the intermediate size")
         need(t.seq % p.cp == 0, "CP must divide sequence")
         need(
             p.world_size % (p.fsdp * p.tp) == 0
@@ -81,11 +89,6 @@ class Config:
         need(
             p.implementation in ("native", "custom") and p.group_granularity in ("layer", "submodule"),
             "invalid FSDP scheduler or granularity",
-        )
-        need(p.cp_strategy in ("ulysses", "kv_allgather"), "KCP and other CP paths not implemented")
-        need(
-            p.cp_strategy != "ulysses" or (m.heads // p.tp) % p.cp == 0 and (m.kv_heads // p.tp) % p.cp == 0,
-            "Ulysses CP must divide local Q/KV heads",
         )
         need(p.dispatcher in ("eager", "fused", "mc2", "domino", "mx"), "unknown dispatcher")
         need(1 <= p.expert_imbalance <= p.ep, "expert imbalance must be between 1 and EP")
@@ -129,6 +132,9 @@ class Config:
             "invalid hardware budget",
         )
         need(type(p.reshard_after_forward) is bool, "integer reshard_after_forward is not implemented")
+        from ..parallel.cp import validate_attention
+
+        validate_attention(self)
         return self
 
 

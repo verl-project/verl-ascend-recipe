@@ -1,0 +1,13 @@
+{
+  "model":{"layers":4,"hidden":1024,"heads":16,"kv_heads":4,"intermediate":4096,"vocab":32000,
+    "attention_layers":[
+      {"kind":"mla","heads":16,"qk_nope_dim":64,"qk_rope_dim":32,"v_head_dim":64,"kv_lora_rank":256},
+      {"kind":"kda","heads":16,"state_key_dim":64,"state_value_dim":64,"state_chunk":64},
+      {"kind":"mla","heads":16,"qk_nope_dim":64,"qk_rope_dim":32,"v_head_dim":64,"kv_lora_rank":256},
+      {"kind":"kda","heads":16,"state_key_dim":64,"state_value_dim":64,"state_chunk":64}
+    ]},
+  "parallel":{"world_size":8,"fsdp":8,"cp":4,"cp_strategy":"kcp","implementation":"custom","group_granularity":"submodule"},
+  "training":{"batch":1,"seq":8192},
+  "memory":{"chunk_loss":256},
+  "hardware":{"capacity_gib":64}
+}
