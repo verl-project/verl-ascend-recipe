@@ -1,5 +1,8 @@
 """Capture peak memory counters through a caller-supplied NPU backend."""
 
+import json
+from pathlib import Path
+
 from .snapshot_parser import parse_snapshot
 
 
@@ -18,3 +21,10 @@ def measure_peak(backend, workload, *, device=None):
     if read_reserved is not None:
         snapshot["reserved_bytes"] = read_reserved(device)
     return result, parse_snapshot(snapshot)
+
+
+def export_torchnpu_snapshot(memory, path):
+    """Export a live TorchNPU memory snapshot as JSON for offline analysis."""
+    snapshot = memory._snapshot()
+    Path(path).write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+    return snapshot

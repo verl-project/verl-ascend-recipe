@@ -1,0 +1,60 @@
+{
+  "cluster": {"devices": 16, "capacity_gib": 32},
+  "actor": {
+    "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+    "config": "dense.json",
+    "data_layout": "packing",
+    "dynamic_batch": true,
+    "max_tokens_per_rank": 192
+  },
+  "rollout": {
+    "devices": [8, 9, 10, 11, 12, 13, 14, 15],
+    "tp": 2,
+    "pp": 2,
+    "dynamic_scheduling": true,
+    "max_num_seqs": 2,
+    "max_num_batched_tokens": 64,
+    "prefill_chunk_tokens": 24,
+    "prefix_sharing": true,
+    "prefix_cache_blocks": 32,
+    "weight_residency": "active",
+    "memory_utilization": 0.85
+  },
+  "teachers": [
+    {
+      "name": "sampled",
+      "role": {"devices": [0, 1, 2, 3, 4, 5, 6, 7], "config": "dense.json", "residency": "active", "data_layout": "remove_padding"}
+    },
+    {
+      "name": "topk",
+      "loss": "topk_forward_kl",
+      "top_k": 8,
+      "role": {"devices": [0, 1, 2, 3, 4, 5, 6, 7], "config": "dense.json", "residency": "active"}
+    }
+  ],
+  "workload": {
+    "prompts": 4,
+    "responses_per_prompt": 2,
+    "prompt_tokens": 48,
+    "steps": 3,
+    "trajectory_profiles": [[[8, 12, 4], [16, 0, 0]], [[12, 8, 8], [8, 0, 0]]],
+    "prefix_paths": [["system", "prompt-0"], ["system", "prompt-1"], ["system", "prompt-2"], ["system", "prompt-3"]],
+    "teacher_routes": ["sampled", "topk"]
+  },
+  "workflow": {
+    "algorithm": "mopd",
+    "mode": "separate_async",
+    "use_reference": false,
+    "queue_batches": 3,
+    "queue_low_watermark": 0,
+    "partial_rollout": true,
+    "partial_replay_ticks": 4,
+    "parameter_sync_step": 1,
+    "wakeup_ticks": 3,
+    "sleep_ticks": 2,
+    "weight_restore_groups": 4,
+    "weight_restore_staging_mib": 4,
+    "sync_export_mode": "layered",
+    "sync_transport": "host"
+  }
+}
