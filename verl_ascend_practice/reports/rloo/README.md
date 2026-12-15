@@ -25,7 +25,7 @@
 
 本次实验使用的运行脚本：[run_qwen3_8b_rloo_fsdp_npu.sh](../../../rloo/run_qwen3_8b_rloo_fsdp_npu.sh)；实验环境中的[启动脚本](../../../rloo/launch.sh)也保留在配方目录。
 
-[实验补丁说明](patch/README.md)记录了代码快照与补丁文件的归档状态。
+[实验补丁说明](patch/README.md)提供两份适用于固定 verl 版本的补丁及其使用范围。
 
 - 硬件与模型：8 张 Ascend 910B，Qwen3-8B BF16。
 - 训练与推理：FSDP2 Actor/Reference，vLLM Ascend rollout。
