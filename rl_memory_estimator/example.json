@@ -1,0 +1,117 @@
+{
+  "meshes": {
+    "dense": {
+      "dp": 2,
+      "fsdp": 2
+    }
+  },
+  "parameters": [
+    {
+      "name": "embedding.weight",
+      "aliases": [
+        "lm_head.weight"
+      ],
+      "mesh": "dense",
+      "shape": [
+        5,
+        4
+      ],
+      "shards": {
+        "fsdp": 0
+      },
+      "dtype": "bfloat16",
+      "grad_dtype": "bfloat16",
+      "optimizer_states": {
+        "exp_avg": "float32",
+        "exp_avg_sq": "float32"
+      }
+    },
+    {
+      "name": "block.weight",
+      "mesh": "dense",
+      "shape": [
+        4,
+        4
+      ],
+      "shards": {
+        "fsdp": 0
+      },
+      "dtype": "bfloat16",
+      "grad_dtype": "bfloat16",
+      "optimizer_states": {
+        "exp_avg": "float32",
+        "exp_avg_sq": "float32"
+      }
+    }
+  ],
+  "native": {
+    "groups": [
+      {
+        "name": "embedding",
+        "parameters": [
+          "embedding.weight"
+        ],
+        "shard_axis": "fsdp",
+        "activation_bytes": 64
+      },
+      {
+        "name": "block",
+        "parameters": [
+          "block.weight"
+        ],
+        "shard_axis": "fsdp",
+        "activation_bytes": 96
+      }
+    ],
+    "schedule": {
+      "microbatches": 2,
+      "forward_prefetch": 1,
+      "backward_prefetch": 1,
+      "sync_each_microbatch": false
+    }
+  },
+  "events": [
+    {
+      "name": "ag",
+      "stream": "ag",
+      "allocate": {
+        "name": "ag-buffer",
+        "nbytes": 48,
+        "category": "all_gather"
+      }
+    },
+    {
+      "name": "copy-out",
+      "after": [
+        "ag"
+      ],
+      "allocate": {
+        "name": "full-weights",
+        "nbytes": 40,
+        "category": "unsharded_parameter"
+      }
+    },
+    {
+      "name": "dispatcher-done",
+      "stream": "ep",
+      "after": [
+        "copy-out"
+      ]
+    },
+    {
+      "name": "release-ag",
+      "stream": "ag",
+      "after": [
+        "dispatcher-done"
+      ],
+      "release": "ag-buffer"
+    },
+    {
+      "name": "reshard",
+      "after": [
+        "release-ag"
+      ],
+      "release": "full-weights"
+    }
+  ]
+}
