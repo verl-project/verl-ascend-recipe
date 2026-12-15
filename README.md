@@ -11,7 +11,7 @@ Python 3.10+，JSON 配置不需要第三方依赖。
 ```bash
 python -m memory_estimator examples/dense.json --output dense_report.json --timeline dense_timeline.csv
 python -m memory_estimator examples/moe.json --compare --output moe_report.json --timeline moe_timeline.csv
-python -m unittest discover -s tests -v
+python -m unittest discover -s memory_estimator/tests -v
 ```
 
 可用 `--rank 0 --rank 3` 仅选择指定 rank。默认扫描所有 rank 后取最大 allocated，
@@ -42,19 +42,29 @@ s = search_strategies(config, fsdp_values=[4,8], tp_values=[2],
 print(s["results"][:3])
 ```
 
-## 结构及扩展点
+## 目录与职责
 
-| 文件 | 职责 |
+目录均位于 `memory_estimator/`。
+
+| 模块 | 职责 |
 |---|---|
-| config.py | 数据类、合法性校验，独立 Mesh 配置 |
-| layout.py | Mesh rank 坐标、通用 GQA/SwiGLU 参数清单、TP/EP/FSDP/EFSDP 分片 |
-| events.py | Storage 元数据、半开生命周期、对齐字节数、HBM/Host sweep |
-| operators.py | Attention、MoE 路由、TP/CP、量化激活的分析模型 |
-| scheduler.py | Native / Custom 通信上下文、Hook、AG/RS 生命周期候选调度 |
-| estimator.py | 多 Micro Step、跨模块权重/梯度、事件生成、归因和报告 |
-| adapters.py | 标准 HF 配置字段适配、与实测峰值的误差比较 |
-| search.py | 有限策略空间搜索、容量判断 |
-| __main__.py | CLI、JSON / CSV 导出 |
+| `config/` | 模型、并行、训练、显存优化和硬件配置，跨配置校验与JSON/YAML加载 |
+| `parser/` | HF配置适配、逻辑模块及参数清单、从逻辑DTensor布局计算本地分片 |
+| `parallel/` | FSDP和EFSDP分片、EP路由与Dispatcher、TP/CP的局部布局和通信大小 |
+| `memory/` | 参数、梯度、优化器状态、激活、通信缓冲区和工作区 |
+| `optimization/` | 重计算、Loss与Microbatch分块、激活和优化器状态交换、量化 |
+| `simulator/` | 事件、Native/Custom调度、存储生命周期、通信流标识和内存对齐 |
+| `profiler/` | 接入NPU内存计数器、读取标准化JSON快照、对照预测与实测峰值 |
+| `search/` | 按估计设备容量扫描并行策略 |
+| `tests/` | CPU单元测试与示例回归 |
+| `estimator.py` | 组装逐rank训练时序、峰值归因和报告 |
+| `__main__.py` | CLI和JSON/CSV导出 |
+
+原有 `memory_estimator.config`、`layout`、`events`、`operators`、`scheduler`、`adapters` 和 `search` 导入路径继续可用。
+
+### 测量接口
+
+`profiler.npu_memory_profiler.measure_peak(backend, workload, device=...)` 接受已初始化的内存统计接口和训练步骤，在同步并重置峰值后运行步骤，返回步骤结果和采样值。`snapshot_parser.load_snapshot` 可以读取同一格式的JSON，字段为 `allocated_bytes`、可选的 `reserved_bytes` 和 `device_bytes`。采样值可传给 `compare_measurement(report, **snapshot)`。同一设备上的采样窗口应独占峰值重置，并与报告的rank和训练步骤对齐。运行时原生allocator快照格式需要单独适配。
 
 ## 结果解释
 
@@ -76,17 +86,17 @@ https://gitcode.com/BOCHENGZHANG/FSDPTurbo-official/tree/main/fsdp_turbo
 
 | FSDPTurbo 源码位置（相对 fsdp_turbo） | 本实现 | 证据/偏差 |
 |---|---|---|
-| distributed/parallel_state.py | layout.Mesh | 独立 Dense/Expert/CP Mesh；按规则 Rank 排列 |
-| distributed/fully_shard_parallel/fully_shard_parallel.py | layout.inventory, scheduler | 通信 Group、Prefetch 思路；不解析任意原生 apply_modules |
-| distributed/fine_grained_fully_shard/strategy.py | scheduler.py | Native/Custom 单独后端 |
-| distributed/fine_grained_fully_shard/state.py | scheduler.CustomFSDPScheduler | Hook 和通信上下文的保留条件；未精确实现设备 Stream |
-| distributed/fine_grained_fully_shard/param_group.py | estimator.weigh 与 RS 事件 | AG/RS 候选 Buffer；实际别名和事件栅栏待实测 |
-| distributed/expert_parallel/expert_parallel.py | layout.layout / operators | EP Shard(0)、负载近似 |
-| distributed/expert_parallel/expert_fully_shard_parallel.py | layout.layout / estimator | 普通 EFSDP Shard(1)、LP AG Shard(0)、BF16 计算 FP32 归约 |
-| distributed/expert_parallel/dispatcher*.py | operators.layer_memory | 仅假设系数，未验证不同后端实际中间张量 |
-| distributed/context_parallel/ | operators.layer_memory | Ulysses / KV Gather 逻辑 Shape；KCP 显式拒绝 |
-| memory/recompute, chunk_batch, chunk_loss | operators / estimator | 候选边界、保存激活、分块 Logits |
-| memory/swap*, quantization/ | estimator | 候选预取、Host HBM 区间、量化 Scale / 缓存 |
+| distributed/parallel_state.py | parallel.fsdp.Mesh | 独立 Dense/Expert/CP Mesh；按规则 Rank 排列 |
+| distributed/fully_shard_parallel/fully_shard_parallel.py | parser.module_graph、simulator.scheduler | 通信 Group、Prefetch 思路；不解析任意原生 apply_modules |
+| distributed/fine_grained_fully_shard/strategy.py | simulator.scheduler | Native/Custom 单独后端 |
+| distributed/fine_grained_fully_shard/state.py | simulator.scheduler.CustomFSDPScheduler | Hook 和通信上下文的保留条件；未精确实现设备 Stream |
+| distributed/fine_grained_fully_shard/param_group.py | memory.communication | AG/RS 候选 Buffer；实际别名和事件栅栏待实测 |
+| distributed/expert_parallel/expert_parallel.py | parser.dtensor_parser、parallel.ep | EP Shard(0)、负载近似 |
+| distributed/expert_parallel/expert_fully_shard_parallel.py | parser.dtensor_parser、parallel.efsdp | 普通 EFSDP Shard(1)、LP AG Shard(0)、BF16 计算 FP32 归约 |
+| distributed/expert_parallel/dispatcher*.py | parallel.ep | 仅假设系数，未验证不同后端实际中间张量 |
+| distributed/context_parallel/ | parallel.cp | Ulysses / KV Gather 逻辑 Shape；KCP 显式拒绝 |
+| memory/recompute, chunk_batch, chunk_loss | optimization.recompute、chunk_mbs、chunk_loss | 候选边界、保存激活、分块 Logits |
+| memory/swap*, quantization/ | optimization.swap_activation、swap_optimizer、quantization | 候选预取、Host HBM 区间、量化 Scale / 缓存 |
 
 原始 Ascend 仓库先前无法访问，本工程未重新验证官方 HEAD 或 torch_npu 源码。
 本代码不是对该 Fork 的复制；通过独立分析模型重建估算框架。
