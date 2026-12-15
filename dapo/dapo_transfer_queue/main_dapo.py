@@ -137,20 +137,14 @@ class TaskRunner:
             role_worker_mapping[Role.RefPolicy] = ray.remote(AsyncActorRolloutRefWorker)
             mapping[Role.RefPolicy] = global_pool_id
 
-        reward_fn = load_reward_manager(
-            config,
-            tokenizer,
-            0,
-            max_resp_len=config.data.max_response_length,
-            overlong_buffer_cfg=config.reward_model.overlong_buffer,
-        )
-        val_reward_fn = load_reward_manager(
-            config,
-            tokenizer,
-            1,
-            max_resp_len=config.data.max_response_length,
-            overlong_buffer_cfg=config.reward_model.overlong_buffer,
-        )
+        # Match the reward loop when the launcher supplies DAPO settings through reward_kwargs.
+        reward_kwargs = config.reward_model.get("reward_kwargs") or {}
+        reward_args = {
+            "max_resp_len": reward_kwargs.get("max_resp_len") or config.data.max_response_length,
+            "overlong_buffer_cfg": reward_kwargs.get("overlong_buffer_cfg") or config.reward_model.overlong_buffer,
+        }
+        reward_fn = load_reward_manager(config, tokenizer, 0, **reward_args)
+        val_reward_fn = load_reward_manager(config, tokenizer, 1, **reward_args)
 
         resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=mapping)
 
