@@ -50,7 +50,7 @@ The performance metrics for one training step are shown below (throughput varies
 ## Quick Start
 
 ### Environment Setup
-For setting up the Ascend NPU environment for verl, please refer to [ascend_quick_start.rst (in Chinese)](../../docs/ascend_tutorial/ascend_quick_start.rst).
+For setting up the Ascend NPU environment for verl, please refer to [ascend_quick_start.rst (in Chinese)](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/get_start/quick_start.rst).
 
 Alternatively, you can use the provided Dockerfile to build the project's runtime environment locally: `docker build -f Dockerfile.vllm_ascend.mindspeed.deepseekV3 -t REPOSITORY:TAG ./`
 
