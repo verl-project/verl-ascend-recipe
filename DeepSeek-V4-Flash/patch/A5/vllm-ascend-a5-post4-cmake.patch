@@ -1,0 +1,32 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -20,9 +20,9 @@
+ find_package(Torch REQUIRED)
+
+ run_python(TORCH_VERSION
+-  "import torch; print(torch.__version__)" "Failed to locate torch path")
++  "from importlib.metadata import version; print(version('torch').split('+', 1)[0])" "Failed to read PyTorch distribution version")
+ # check torch version is 2.10.0
+-if(NOT ${TORCH_VERSION} VERSION_EQUAL "2.10.0")
++if(NOT "${TORCH_VERSION}" VERSION_EQUAL "2.10.0")
+   message(FATAL_ERROR "Expected PyTorch version 2.10.0, but found ${TORCH_VERSION}")
+ endif()
+
+@@ -49,8 +49,6 @@
+     message(FATAL_ERROR "ascendc_kernel_cmake does not exist, please check whether the cann package is installed.")
+ endif()
+
+-include(${ASCENDC_CMAKE_DIR}/ascendc.cmake)
+-
+ file(GLOB KERNEL_FILES
+ ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/*.cpp)
+
+@@ -61,6 +59,7 @@
+ if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
+     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
+ else()
++    include(${ASCENDC_CMAKE_DIR}/ascendc.cmake)
+     ascendc_library(vllm_ascend_kernels SHARED
+         ${VLLM_ASCEND_CUSTOM_OP}
+     )

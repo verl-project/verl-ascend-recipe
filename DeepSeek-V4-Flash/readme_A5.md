@@ -3,6 +3,8 @@
 
 本用例基于 8 x Atlas A5 实现， 开发者可以参照调整。
 
+四节点 DeepSeek-V4 Flash Vision GRPO 请参阅 [A5 Vision 四机 recipe](vision_a5_4node_legacy/README.md)。
+
 ## 环境版本
 由于当前部分组件依赖尚未发布正式版本，我们将提供用于快速复现的基础镜像及部署方法，获取参照环境部署章节，主要依赖版本如下
 后续会更新正式版本
