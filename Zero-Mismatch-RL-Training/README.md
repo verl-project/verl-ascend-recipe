@@ -4,6 +4,30 @@ This recipe checks whether rollout and training produce bitwise-identical raw FP
 response-token log probabilities for the same tokens at the same policy version.
 The validation scope depends on the model, workload, and parallel topology below.
 
+## Qwen4-35B-A3B on Ascend A5
+
+The original `align6645` run completed 50 online training steps on DAPO math prompts.
+At each policy version, the trainer rescored the sampled response and then
+checked the actor forward pass before updating the weights.
+
+Each row counts valid response tokens across all 50 steps. The checks cover
+the same responses, so their token counts should not be added.
+
+| FP32 log probabilities compared | Valid tokens | Bitwise mismatches |
+| --- | ---: | ---: |
+| Rollout vs. old-policy recomputation | 6,357,616 | 0 |
+| Old-policy recomputation vs. actor forward with gradients | 6,357,616 | 0 |
+
+Qwen4 uses four upstream revisions independently of the submodule pins below.
+Follow the [Qwen4 setup and launch guide](https://github.com/wangx700/verl/blob/b5c15d4ea3dc1dae67effdcc984e48c4ff10b2f5/tools/qwen4_alignment/README.md) with these sources.
+
+- **Rollout** — [vLLM #74303](https://github.com/vllm-project/vllm/pull/74303) ([`4bd9008a`](https://github.com/vllm-project/vllm/commit/4bd9008afc758b21fca755590368da055a578e21)) and [vLLM Ascend #26143](https://github.com/vllm-project/vllm-ascend/pull/26143) ([`7f70843d`](https://github.com/vllm-project/vllm-ascend/commit/7f70843d389a2d86b295c8291a33157d09951396))
+- **Training and audit** — [verl #9247](https://github.com/verl-project/verl/pull/9247) ([`b5c15d4e`](https://github.com/verl-project/verl/commit/b5c15d4ea3dc1dae67effdcc984e48c4ff10b2f5)) and [FSDPTurbo !569](https://gitcode.com/Ascend/FSDPTurbo/merge_requests/569) (`49ad3d201a294be6232fae98506a09aa0cf34f9c`)
+
+The source comparison with runtime snapshot `1ae6be46` found 7,168 exact
+matches across 7,173 files. Four vLLM Ascend files and one verl launcher
+replace private paths with placeholders. The four review revisions have not been retrained together.
+
 ## Check out the recipe
 
 From the `verl-ascend-recipe` root on Linux. The vLLM Ascend branch has paths that differ only by case and needs a case-sensitive filesystem.
@@ -42,7 +66,7 @@ revalidated end to end on NPU as part of this recipe.
 
 ## Prepare the Ascend environment
 
-Follow the [official verl Ascend quick start](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/get_start/quick_start.rst) for all models on this page. Its environment preparation section points to the [Ascend installation guide](https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/install_guidance.html) for the base container and runtime setup. Use the Megatron + vLLM Ascend path for Qwen3.5 and Xing4, and the FSDP + vLLM Ascend path as the base for DeepSeek V4. Apply the dependency revisions and model-specific additions listed below, including FSDPTurbo for DeepSeek V4.
+Follow the [official verl Ascend quick start](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/get_start/quick_start.rst) for the submodule-based recipes below. Its environment preparation section points to the [Ascend installation guide](https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/install_guidance.html) for the base container and runtime setup. Use the Megatron + vLLM Ascend path for Qwen3.5 and Xing4, and the FSDP + vLLM Ascend path as the base for DeepSeek V4. Apply the dependency revisions and model-specific additions listed below, including FSDPTurbo for DeepSeek V4.
 
 Use the upstream quick-start example to check that the base environment can run a GRPO step. In the same Python environment, load CANN and ATB and install the two pinned recipe submodules. Adjust the CANN and ATB paths if the installation guide used custom locations.
 
