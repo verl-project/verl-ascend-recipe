@@ -29,9 +29,9 @@
       "files": 9,
       "purpose": "Vision processor/provider and packed Actor inputs, pageable offload and pre-update MAE gate",
       "patch": "verl_A3.patch",
-      "sha256": "db22cbe99bb2f0eec546eaeea793909f4cd1872e06bcf092cbf66ee175005dab",
+      "sha256": "5f3edc5f2d36c231f622fee9962b1f68f106782b0f9b0bbb708354c64c584d6e",
       "scope": "model-adaptation",
-      "additions": 158,
+      "additions": 146,
       "deletions": 23
     },
     {
