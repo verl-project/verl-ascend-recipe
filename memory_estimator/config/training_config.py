@@ -15,6 +15,7 @@ class Training:
     accumulation_steps: int = 1
     sync_each_microstep: bool = True
     steady_state: bool = True
+    sequence_segments: tuple[int, ...] = ()  # CP-aligned members of a flattened variable-length batch
 
 
 @dataclass(frozen=True)

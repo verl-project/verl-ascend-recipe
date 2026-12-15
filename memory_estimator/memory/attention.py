@@ -33,6 +33,8 @@ def attention_memory(config, layer):
     batch = training.batch
     sequence = training.seq
     local_sequence = sequence // cp_degree
+    segments = training.sequence_segments or (sequence,)
+    segment_queries = tuple(length // cp_degree * ulysses_degree(config, spec, strategy) for length in segments)
     chunk_batch = effective_batch(batch, memory.chunk_batch)
     width = DTYPE[training.compute_dtype]
     query_heads, kv_heads, head_dim = spec.dimensions(model)
@@ -94,11 +96,19 @@ def attention_memory(config, layer):
         # State [batch, head, key_dim, value_dim], chunk snapshots for training.
         state_heads = attention_heads if inner_degree > 1 else local_heads
         per_state = batch * state_heads * spec.state_key_dim * spec.state_value_dim * DTYPE[spec.state_dtype]
-        state_saved = ceil(attention_sequence / spec.state_chunk) * per_state
-        temporary += chunk_batch * state_heads * spec.state_key_dim * spec.state_value_dim * DTYPE[spec.state_dtype]
+        state_saved = sum(ceil(length / spec.state_chunk) for length in segment_queries) * per_state
+        temporary += (
+            len(segments)
+            * chunk_batch
+            * state_heads
+            * spec.state_key_dim
+            * spec.state_value_dim
+            * DTYPE[spec.state_dtype]
+        )
         if cp_degree > 1 and strategy == "state_prefix":
             state_exchange = (
-                chunk_batch
+                len(segments)
+                * chunk_batch
                 * local_heads
                 * spec.state_key_dim
                 * spec.state_value_dim
@@ -116,7 +126,7 @@ def attention_memory(config, layer):
             chunk_batch * attention_sequence * (kv_width // inner_degree if inner_degree > 1 else kv_width) * width
         )
         if cp_degree > 1 and strategy == "halo":
-            halo = min(sequence - local_sequence, max(0, spec.window - 1))
+            halo = sum(min(length - length // cp_degree, max(0, spec.window - 1)) for length in segments)
             forward_buffer += chunk_batch * halo * kv_width * width
             backward_buffer += chunk_batch * halo * kv_width * width
             detail["halo_kv_bytes"] = chunk_batch * halo * kv_width * width
@@ -137,7 +147,10 @@ def attention_memory(config, layer):
         if spec.kind == "dsa":
             key_len = min(key_len, spec.sparse_topk)
         if (spec.kernel or memory.attention) == "eager":
-            score_elements = chunk_batch * attention_heads * attention_sequence * key_len
+            lengths = segment_queries if strategy in ("ring", "hierarchical") and outer_degree > 1 else segments
+            score_elements = (
+                chunk_batch * attention_heads * sum(q * min(k, key_len) for q, k in zip(segment_queries, lengths))
+            )
             temporary += score_elements * width
             # Streaming ring accumulates block softmax; does not retain every score tile.
             if not (strategy in ("ring", "hierarchical") and outer_degree > 1):
@@ -146,9 +159,11 @@ def attention_memory(config, layer):
         if spec.kind == "dsa":
             idx_keys = chunk_batch * sequence * spec.index_dim * width
             idx_score = (
-                chunk_batch * local_sequence * sequence * spec.index_heads * 4 if spec.index_materializes_scores else 0
+                chunk_batch * sum(length // cp_degree * length for length in segments) * spec.index_heads * 4
+                if spec.index_materializes_scores
+                else 0
             )
-            idx_sel = batch * local_sequence * min(sequence, spec.sparse_topk) * 8
+            idx_sel = batch * sum(length // cp_degree * min(length, spec.sparse_topk) for length in segments) * 8
             saved += idx_sel + batch * local_sequence * spec.index_heads * spec.index_dim * width
             temporary += idx_score
             if cp_degree > 1:

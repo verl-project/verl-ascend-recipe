@@ -28,6 +28,53 @@ print(report["feasible_candidate"], report["stage_peaks"])
 
 `rl/config.py` 定义独立的估算清单。实际verl Hydra配置需要映射到上述字段。阶段时长为抽象tick，可用 `stage_durations` 覆盖。当前估算覆盖已配置的训练和推理驻留，实际动态packing、Ray数据复制、异步通信竞争和设备工作区需用运行时采样校准。
 
+## 动态 RL 工作负载
+
+```bash
+python -m memory_estimator.rl examples/rl_mopd_agent_async.json --output agent.json --timeline agent_timeline.csv
+```
+
+| 能力 | 配置与输出 |
+| --- | --- |
+| Rollout / Agent RL | 开启 `rollout.dynamic_scheduling`，用 `max_num_seqs` 和 `max_num_batched_tokens` 限制每 tick 的连续批处理，用 `prefill_chunk_tokens` 开启 Chunked Prefill。 `workload.prefix_paths` 为每个 prompt 提供已匹配的完整 token block 标识，只有祖先一致的块共享。每次 rollout 从冷缓存开始，`prefix_cache_blocks` 限制该次 rollout 内保留的空闲块。 |
+| 多轮轨迹 | `trajectory_profiles` 为每个样本依次提供 `[回复 token, 工具返回 token, 等待 tick]`。工具等待期间释放执行槽并保留 KV，工具返回后追加上下文。Demand 模式结合 `free_cache_engine` 输出逐调度区间的 KV 占用。 |
+| RL Data | 角色配置 `data_layout=padded/remove_padding/packing`。`dynamic_batch` 和 `max_tokens_per_rank` 以 CP 后的 token 数约束微批。Packing 允许在同一 minibatch 内按长度重排并保留序列边界。报告在 `stage_parameters.per_device` 给出实际建模的批形状。 |
+| Hybrid / Checkpoint | `wakeup_ticks`、`sleep_ticks`、`weight_restore_groups` 建模 HBM/Host 回迁；`sync_export_mode=streaming/layered` 建模 FSDP 物化、传输和转换暂存，`sync_transport=device/host` 配置缓冲位置。 |
+| Async RL | `queue_batches` 限制当前批及预取批总数，`queue_low_watermark` 是允许恢复预取的未消费批数。分池下可开启 `partial_rollout`，用 `partial_replay_ticks` 给恢复前的重算留时间；`rollout_fragments` 记录每段的策略版本。 |
+| OPD / MOPD | `workflow.algorithm=opd/mopd` 配置一个或多个教师。教师按样本轮转，或由 `workload.teacher_routes` 指定。支持 sampled-token KL 和 teacher top-k forward KL 的 LogProb、索引、队列及 KL 工作区估算。请使用相同 token ID 映射的教师和学生。 |
+
+### 在 verl Worker 中采集真实权重同步
+
+`memory_estimator.rl.runtime.VerlHybridRuntime` 使用调用方已初始化的 FSDP actor engine 和 verl rollout adapter。在所有参与 FSDP collective 的 rank 上调用 `await runtime.sleep()` 及 `await runtime.wake_and_sync(version, step=step)`。调用方负责暂停 rollout，并传入异步跨 rank barrier。权重由 verl 的 `get_per_tensor_param(layered_summon=True)` 导出并交由 vLLM/SGLang loader 转换和加载。分池使用 `sync_disaggregated(manager, version)` 调用已有 Checkpoint Engine 并等待 rollout commit。可传入 `NPUPhaseObserver` 采集每个阶段的实测峰值。
+
+### 用 verl Trace 和 TorchNPU 快照校准
+
+在对应 worker 内启用 TorchNPU allocator history，并用 `profiler.npu_memory_profiler.export_torchnpu_snapshot(torch.npu.memory, path)` 导出带时间戳的 JSON。保留覆盖采集阶段的完整 history。以下 manifest 示例将 Chrome Trace 标签映射为估算阶段，`device` 为报告卡号，`snapshot_device` 为 worker 内的本地卡号。`clock_offset_us` 应由实际 trace 时钟与 allocator 时钟校对得到。Trace 已记录训练 step 时可省略 `first_step`。
+
+```json
+[
+  {
+    "trace": "worker_trace.json.gz",
+    "snapshot": "npu_snapshot.json",
+    "device": 8,
+    "snapshot_device": 0,
+    "clock_offset_us": 0,
+    "first_step": 0,
+    "stage_names": {"gen": "rollout"}
+  }
+]
+```
+
+```bash
+python -m memory_estimator.rl examples/rl_mopd_agent_async.json --trace-manifest trace_manifest.json --output calibrated.json
+```
+
+CLI 也接受 `--measurements`，内容为含 `name`、`step`、`device`、`allocated_bytes` 及可选 `reserved_bytes` 的数组。报告保存按阶段拟合的 `calibration` 和应用后的 `calibrated`。将训练样本拟合得到的 `calibration` 对象保存为单独的 JSON，用 `--calibration` 应用于独立验证工作负载。同时提供独立实测数据时，报告在 `calibration_validation` 输出误差。快照校准覆盖 allocator allocated/reserved；设备侧 CANN/HCCL 等额外占用仍需独立采集。
+
+### 按显存与吞吐搜索卡数配比
+
+分池模式可用 `--search rates.json`。输入每张训练卡的 `train_tokens_per_second_per_device`、每个 rollout replica 的 `prefill_tokens_per_second_per_replica` 和 `decode_tokens_per_second_per_replica`，以及其他阶段的时间换算 `seconds_per_tick`。可用 `actor_counts` 限定候选卡数。报告给出有效配置、显存与吞吐的 Pareto 前沿，以及无法放置或容量不足的候选。速率应来自对应软硬件与模型实测。
+
 ## 独立训练估算
 
 Python 3.10+，JSON 配置不需要第三方依赖。

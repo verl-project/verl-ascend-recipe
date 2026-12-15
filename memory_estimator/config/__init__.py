@@ -75,6 +75,13 @@ class Config:
         need(m.intermediate % p.tp == 0, "TP must evenly divide the intermediate size")
         need(t.seq % p.cp == 0, "CP must divide sequence")
         need(
+            not t.sequence_segments
+            or t.batch == 1
+            and sum(t.sequence_segments) == t.seq
+            and all(type(n) is int and n > 0 and n % p.cp == 0 for n in t.sequence_segments),
+            "packed sequence segments must be positive, CP aligned and sum to seq with batch=1",
+        )
+        need(
             p.world_size % (p.fsdp * p.tp) == 0
             and p.world_size % (p.ep * p.efsdp) == 0
             and p.world_size % (p.cp * p.tp) == 0,
