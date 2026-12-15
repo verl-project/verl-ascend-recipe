@@ -1,0 +1,367 @@
+# verl-fsdp-turbo.patch —— FSDPTurbo 链路 verl 侧专属补丁（含可选的 MXFP8 HF 导出）
+# 适用基线：verl 官方仓 @ 07ba1a854（干净树）＋前置 low_precision/patch/verl.patch（上游 #169 原件，先应用）。
+# 补丁内容：
+#   1. fsdp-rollout-quant：FSDP 引擎 rollout 权重量化接线、HF 权重默认高精导出及可选的 ModelSlim MXFP8 导出
+#   2. vllm-translate-names：量化 refit 权重名映射 translate_weight_names_for_vllm
+#   3. gdn-repack：GDN conv 权重 refit 重打包（VERL_GDN_REPACK=0 可关）
+#   4. modelslim-export：ModelSlim 专家模板折叠
+# 用法：cd verl \
+#   && git apply --whitespace=nowarn ../verl-ascend-recipe/low_precision/patch/verl.patch \
+#   && git apply --whitespace=nowarn ../verl-ascend-recipe/low_precision/fsdp_turbo/patch/verl-fsdp-turbo.patch
+# 注意：说明注释集中在本头部（diff 段间无法插注释）；单项定位请按上方段序对文件名查找。
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -171,6 +171,9 @@
+         self._autocast_dtype = torch.bfloat16
+         self.scaler = None
+ 
++        # Trainer-side rollout weight quantizer, set via set_rollout_weight_quantizer.
++        self._rollout_weight_quantizer = None
++
+         if self.engine_config.entropy_from_logits_with_chunking:
+             entropy_from_logits = verl_F.entropy_from_logits_with_chunking
+         else:
+@@ -219,6 +222,9 @@
+             trust_remote_code=self.model_config.trust_remote_code,
+             per_tensor_param_fn=self._get_hf_export_per_tensor_param,
+             hf_export_dtype=self._autocast_dtype,
++            hf_mxfp8_model_path=(
++                self.model_config.local_path if getattr(self.engine_config, "hf_export_mxfp8", False) else None
++            ),
+         )
+
+         self.to(
+@@ -911,7 +917,7 @@
+         gen, _ = self.get_per_tensor_param_shard()
+         return hf_delta_export(gen, self._delta_shard_snap, self._hf_delta_entry), None
+
+-    def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
++    def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, *, quantize_for_rollout=True, **kwargs):
+         log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
+
+         # FSDP2 CPUOffloadPolicy owns CPU<->GPU placement; calling model.to(device) here
+@@ -972,8 +978,23 @@
+             )
+             per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
+ 
++        if (
++            quantize_for_rollout
++            and self._rollout_weight_quantizer is not None
++            and not (peft_config is not None and base_sync_done)
++        ):
++            # Skip the adapter-only LoRA stream: adapters stay in high precision.
++            refresh_scales = getattr(self._rollout_weight_quantizer, "refresh_input_global_scales", None)
++            if refresh_scales is not None:
++                refresh_scales(self.module)
++            per_tensor_param = self._rollout_weight_quantizer(per_tensor_param)
++
+         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
+         return per_tensor_param, peft_config_dict
++
++    def set_rollout_weight_quantizer(self, quantizer) -> None:
++        """See :meth:`BaseEngine.set_rollout_weight_quantizer`."""
++        self._rollout_weight_quantizer = quantizer
+
+     def _merged_lora_per_tensor_param(self):
+         """Stream merged (base + LoRA) weights for rollout weight sync.
+@@ -1010,7 +1031,7 @@
+         """Full HF-format weights for the checkpoint 'hf_model' export, with LoRA adapters merged."""
+         if self._is_lora:
+             return self._merged_lora_per_tensor_param(), None
+-        return self.get_per_tensor_param()
++        return self.get_per_tensor_param(quantize_for_rollout=False)
+ 
+     def disable_adapter(self) -> ContextManager:
+         return self.module.disable_adapter()
+diff --git a/verl/workers/config/engine.py b/verl/workers/config/engine.py
+--- a/verl/workers/config/engine.py
++++ b/verl/workers/config/engine.py
+@@ -296,6 +296,7 @@
+     pad_to_length: bool = False
+     pad_to_length_bucket: int = 1024
+     turbo_config: dict[str, Any] = field(default_factory=dict)
++    hf_export_mxfp8: bool = False
+
+     def __post_init__(self):
+         super().__post_init__()
+diff --git a/verl/trainer/config/engine/fsdp.yaml b/verl/trainer/config/engine/fsdp.yaml
+--- a/verl/trainer/config/engine/fsdp.yaml
++++ b/verl/trainer/config/engine/fsdp.yaml
+@@ -31,6 +31,9 @@
+
+ # model dtype of fsdp
+ model_dtype: fp32
++
++# Export the optional hf_model checkpoint using the input model's Ascend ModelSlim MXFP8 description.
++hf_export_mxfp8: false
+
+ # Whether to use original parameters in fsdp. Only avaiable in fsdp1
+ use_orig_params: false
+diff --git a/verl/utils/checkpoint/fsdp_checkpoint_manager.py b/verl/utils/checkpoint/fsdp_checkpoint_manager.py
+--- a/verl/utils/checkpoint/fsdp_checkpoint_manager.py
++++ b/verl/utils/checkpoint/fsdp_checkpoint_manager.py
+@@ -18,6 +18,7 @@
+ import os
+ import warnings
+ from dataclasses import asdict, dataclass
++from pathlib import Path
+ from typing import Callable, Generator, Optional
+
+ import torch
+@@ -80,6 +81,7 @@
+         hf_export_dtype: Optional dtype the forward computes parameters in (the mixed-precision param_dtype).
+             fp32 parameters are exported in this dtype; buffers and parameters of modules excluded from mixed
+             precision keep their dtype, as the forward uses them unconverted.
++        hf_mxfp8_model_path: Model directory supplying the ModelSlim description for an optional MXFP8 HF export.
+     """
+
+     def __init__(
+@@ -94,6 +96,7 @@
+             Callable[[], tuple[Generator[tuple[str, torch.Tensor], None, None], Optional[dict]]]
+         ] = None,
+         hf_export_dtype: Optional[torch.dtype] = None,
++        hf_mxfp8_model_path: Optional[str] = None,
+         **kwargs,
+     ):
+         if processing_class is None and "tokenizer" in kwargs:
+@@ -114,6 +117,11 @@
+             raise ValueError("Saving 'hf_model' requires `per_tensor_param_fn` to stream the full HF weights.")
+         self.per_tensor_param_fn = per_tensor_param_fn
+         self.hf_export_dtype = hf_export_dtype
++        self.hf_export_quantizer = None
++        if self.should_save_hf_model and hf_mxfp8_model_path is not None:
++            from verl.utils.qat.ascend_modelslim import ModelSlimMxfp8WeightExporter
++
++            self.hf_export_quantizer = ModelSlimMxfp8WeightExporter.from_model_path(hf_mxfp8_model_path)
+
+     def _to_export_names(self, unwrap_model: torch.nn.Module, names) -> set[str]:
+         """Map module FQNs to the HF names ``per_tensor_param_fn`` yields."""
+@@ -142,6 +150,8 @@
+         memory can be exported. fp32 parameters are narrowed to ``hf_export_dtype``.
+         """
+         per_tensor_param, _ = self.per_tensor_param_fn()
++        if self.rank == 0 and self.hf_export_quantizer is not None:
++            per_tensor_param = self.hf_export_quantizer(per_tensor_param)
+         unwrap_model = getattr(self.model, "_fsdp_wrapped_module", self.model)
+         tied_aliases = self._get_tied_alias_names(unwrap_model) if self.rank == 0 else set()
+         preserved_names = self._get_dtype_preserved_names(unwrap_model) if self.rank == 0 else set()
+@@ -181,6 +191,15 @@
+             file_name = f"model-{i:05d}-of-{len(tmp_shards):05d}.safetensors"
+             os.replace(tmp_path, os.path.join(hf_local_path, file_name))
+             weight_map.update(dict.fromkeys(names, file_name))
++        description_path = Path(hf_local_path) / "quant_model_description.json"
++        if self.hf_export_quantizer is None:
++            # vLLM-Ascend detects ModelSlim by filename when reopening this directory.
++            description_path.unlink(missing_ok=True)
++        else:
++            tmp_description = description_path.with_suffix(".json.tmp")
++            description = json.dumps(self.hf_export_quantizer.quant_description, indent=2)
++            tmp_description.write_text(description, encoding="utf-8")
++            tmp_description.replace(description_path)
+         with open(os.path.join(hf_local_path, "model.safetensors.index.json"), "w") as f:
+             json.dump({"metadata": {"total_size": total_size}, "weight_map": weight_map}, f, indent=2)
+         log_with_rank(
+diff --git a/verl/utils/vllm/vllm_quant_utils.py b/verl/utils/vllm/vllm_quant_utils.py
+--- a/verl/utils/vllm/vllm_quant_utils.py
++++ b/verl/utils/vllm/vllm_quant_utils.py
+@@ -356,6 +356,31 @@
+             set_default_quant_scales(module, register_buffer=False)
+ 
+ 
++def translate_weight_names_for_vllm(weights, model):
++    """Map HF-checkpoint weight names to the vLLM module tree before loading.
++
++    vLLM VLM wrappers (e.g. Qwen3.5, Qwen2.5-VL) register the language model
++    under a vLLM-side prefix (``language_model.*``) while the RL actor state
++    dict uses HF names (``model.language_model.*``). The models expose the
++    mapping via ``hf_to_vllm_mapper``; without applying it here, every weight
++    lookup in ``get_module_from_param_name``/``model.load_weights`` fails and
++    the engine silently keeps its initial (dummy) weights.
++
++    Weights mapped to ``None`` are ignored by vLLM and dropped.
++
++    Ported from an earlier validated stack.
++    """
++    mapper = getattr(model, "hf_to_vllm_mapper", None)
++    if mapper is None or not hasattr(mapper, "_map_name"):
++        for name, tensor in weights:
++            yield name, tensor
++        return
++    for name, tensor in weights:
++        mapped_name = mapper._map_name(name)
++        if mapped_name is not None:
++            yield mapped_name, tensor
++
++
+ def load_quanted_weights(weights, model_runner, is_drafter=False):
+     if is_drafter:
+         drafter = getattr(model_runner, "drafter", None)
+@@ -367,6 +392,7 @@
+     else:
+         model = model_runner.model
+     weights = list(weights)
++    weights = list(translate_weight_names_for_vllm(weights, model))
+ 
+     # Monkey patch the param class to their subclass, as certain models
+     # will check the param type to call the proper weightloader
+--- a/verl/utils/vllm/vllm_quant_utils.py
++++ b/verl/utils/vllm/vllm_quant_utils.py
+@@ -280,6 +280,51 @@
+     # Last: the rebuild reads ``wo_a``, which is only back in its inference
+     # layout once the staged FP8 params above have been reinstated.
+     refresh_rocm_attention_weight_caches(model)
++    refresh_ascend_gdn_conv_weights(model)
++
++
++def refresh_ascend_gdn_conv_weights(model):
++    """Repack the GDN conv kernel-layout buffers after every refit.
++
++    ``load_format="dummy"`` fills every persistent tensor -- including the
++    vllm-ascend GDN derived buffer ``ascend_conv1d_weight`` -- with random
++    values. A refit rewrites the source parameters and reprocesses the
++    quantized modules listed above, but the GDN conv is an unquantized
++    layer: no refit step fires its packing hook, so the packed buffer keeps
++    the dummy values and prefill/decode consume them (gdn.py reads the
++    packed weight in every conv call). A native load stays correct only
++    because the initial model-wide processing runs the wrapped hook.
++    Refresh the pack from the already-loaded source weights here so every
++    sync wave ends with real packed conv weights.
++
++    GDN-REPACK: opt-out with ``VERL_GDN_REPACK=0``.
++    """
++    import os as _os
++    if _os.environ.get("VERL_GDN_REPACK", "1") == "0":
++        return
++    refreshed = 0
++    for module in model.modules():
++        pack = getattr(module, "_pack_conv_weights", None)
++        if pack is None:
++            continue
++        try:
++            pack()
++            refreshed += 1
++        except Exception as e:
++            logger.warning("[GDN-REPACK] %s repack failed: %s: %s",
++                           type(module).__name__, type(e).__name__,
++                           str(e)[:160])
++    if refreshed:
++        logger.info("[GDN-REPACK] refreshed %d GDN conv packs", refreshed)
++        return
++    # Negative sentinel: packed buffers exist but no hook matched. Loud,
++    # not silent -- a vllm-ascend version mismatch must not pass quietly.
++    packed = sum(1 for _n, _p in model.named_parameters()
++                 if _n.endswith("ascend_conv1d_weight"))
++    if packed:
++        logger.warning("[GDN-REPACK] %d packed conv buffers present but no "
++                       "_pack_conv_weights hook matched -- version mismatch? "
++                       "packs NOT refreshed", packed)
+ 
+ 
+ def reset_uncalibrated_kv_cache_scales(model):
+diff --git a/verl/utils/qat/ascend_modelslim.py b/verl/utils/qat/ascend_modelslim.py
+--- a/verl/utils/qat/ascend_modelslim.py
++++ b/verl/utils/qat/ascend_modelslim.py
+@@ -13,6 +13,7 @@
+ # limitations under the License.
+ 
+ import json
++import re
+ from collections.abc import Iterable, Iterator, Mapping
+ from pathlib import Path
+ from typing import Any
+@@ -30,6 +31,26 @@
+     return detect_quantization_method(model_path) == "ascend"
+ 
+ 
++# Expert-index template fold, ported from the reference tree
++# (qat/ascend.py) for the rebuilt recipe tree.
++_EXPERT_INDEX_RE = re.compile(r"(\.experts\.)\d+(\.)")
++
++
++def _modelslim_template_key(name: str) -> str:
++    """Fold an expert index in a weight name to the description's template key.
++
++    ModelSlim descriptions store one template entry per layer (e.g.
++    ``...mlp.experts.0.gate_proj.weight``); vllm-ascend expands that entry to
++    every expert when it creates the engine parameters (modelslim_config
++    normalizes expert indices, vllm_ascend/quantization/configs/
++    modelslim_config.py:669-672). The export side must match that template
++    semantics, otherwise only expert 0 is quantized and the engine's scales
++    for the remaining experts stay at their ``torch.empty`` init. Literal
++    entries in the description still win over the template fallback.
++    """
++    return _EXPERT_INDEX_RE.sub(r"\g<1>0\g<2>", name, count=1)
++
++
+ class ModelSlimMxfp8WeightExporter:
+     """Export trainer weights using an existing ModelSlim MXFP8 recipe.
+ 
+@@ -75,8 +95,14 @@
+                 yield from self._export_selected_weight(name, tensor)
+ 
+     def _export_selected_weight(self, name: str, tensor: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
++        quant_type = self.quant_description.get(name)
++        if quant_type is None and ".experts." in name:
++            # Path A: literal miss -> fall back to the
++            # experts.0 template entry, matching the engine's parameter-creation
++            # semantics (see _modelslim_template_key).
++            quant_type = self.quant_description.get(_modelslim_template_key(name))
+         if (
+-            self.quant_description.get(name) != "W8A8_MXFP8"
++            quant_type != "W8A8_MXFP8"
+             or tensor.ndim != 2
+             or tensor.dtype not in _HIGH_PRECISION_DTYPES
+         ):
+diff --git a/tests/utils/test_ascend_mxfp8_on_cpu.py b/tests/utils/test_ascend_mxfp8_on_cpu.py
+--- a/tests/utils/test_ascend_mxfp8_on_cpu.py
++++ b/tests/utils/test_ascend_mxfp8_on_cpu.py
+@@ -255,3 +255,48 @@
+
+     assert layer._mxfp8_transformed
+     assert calls == ["restore", "process"]
++
++
++@pytest.mark.parametrize("mxfp8", [False, True])
++def test_fsdp_hf_checkpoint_round_trip(tmp_path, monkeypatch, mxfp8):
++    from safetensors.torch import load_file
++
++    from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
++
++    _patch_torch_npu(monkeypatch)
++    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
++    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
++    model = torch.nn.ModuleDict({"linear": torch.nn.Linear(64, 2)})
++    monkeypatch.setattr(model, "get_expanded_tied_weights_keys", lambda **kwargs: {}, raising=False)
++    desc_name = "quant_model_description.json"
++    description = {"quant_method": "ascend", "group_size": 32, "linear.weight": "W8A8_MXFP8"}
++    (tmp_path / desc_name).write_text(json.dumps(description))
++    output = tmp_path / "huggingface"
++    output.mkdir()
++    # Re-exporting BF16 into a previous MXFP8 checkpoint must clear the format marker.
++    (output / desc_name).write_text(json.dumps(description))
++    kwargs = {"hf_mxfp8_model_path": str(tmp_path)} if mxfp8 else {}
++    manager = FSDPCheckpointManager(
++        model=model,
++        optimizer=None,
++        checkpoint_config={"save_contents": ["hf_model"]},
++        per_tensor_param_fn=lambda: (model.state_dict().items(), None),
++        hf_export_dtype=torch.bfloat16,
++        **kwargs,
++    )
++    manager._save_hf_weights_from_per_tensor_param(str(output))
++    index = json.loads((output / "model.safetensors.index.json").read_text())
++    weights = {}
++    for shard in set(index["weight_map"].values()):
++        weights.update(load_file(output / shard))
++    assert weights.keys() == index["weight_map"].keys()
++    assert torch.equal(weights["linear.bias"], model["linear"].bias.to(torch.bfloat16))
++    if mxfp8:
++        assert weights["linear.weight"].dtype == torch.float8_e4m3fn
++        assert torch.equal(weights["linear.weight_scale"], torch.ones(2, 2, dtype=torch.uint8))
++        assert json.loads((output / desc_name).read_text()) == description
++    else:
++        assert weights["linear.weight"].dtype == torch.bfloat16
++        assert torch.equal(weights["linear.weight"], model["linear"].weight.to(torch.bfloat16))
++        assert "linear.weight_scale" not in weights
++        assert not (output / desc_name).exists()
