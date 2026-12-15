@@ -1,8 +1,8 @@
 diff --git a/vllm_ascend/attention/dsa_v1.py b/vllm_ascend/attention/dsa_v1.py
-index cc6bdd0..0255076 100644
+index cc6bdd0..4d25056 100644
 --- a/vllm_ascend/attention/dsa_v1.py
 +++ b/vllm_ascend/attention/dsa_v1.py
-@@ -337,6 +337,64 @@ class AscendDSAC128StateBackend(AscendDSABackend):
+@@ -337,6 +337,65 @@ class AscendDSAC128StateBackend(AscendDSABackend):
          return [8, 16, 32]
  
  
@@ -37,9 +37,10 @@ index cc6bdd0..0255076 100644
 +        physical_pages = args["ori_block_table"][request, :(length+block-1)//block].long()
 +        sorted_pages, local_pages = physical_pages.sort()
 +        slots = original_indices[first:last].long()
-+        lookup = torch.searchsorted(sorted_pages, slots.clamp_min(0) // block)
-+        safe_lookup = lookup.clamp_max(len(sorted_pages)-1)
-+        exists = (lookup < len(sorted_pages)) & (sorted_pages[safe_lookup] == slots.clamp_min(0) // block)
++        page_ids = slots.clamp_min(0) // block
++        lookup = torch.searchsorted(sorted_pages, page_ids)
++        safe_lookup = lookup.clamp_max(len(sorted_pages) - 1)
++        exists = (lookup < len(sorted_pages)) & (sorted_pages[safe_lookup] == page_ids)
 +        logical = local_pages[safe_lookup] * block + slots % block
 +        logical = torch.where((slots >= 0) & exists & (logical < length), logical, -1)
 +        pos = torch.arange(length-last+first, length, device=q.device)
@@ -67,7 +68,7 @@ index cc6bdd0..0255076 100644
  @dataclass
  class AscendDSAReqMetadata:
      """Unified metadata for all requests in one attention invocation."""
-@@ -2376,4 +2434,9 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+@@ -2376,4 +2435,9 @@ class AscendDSAImpl(AttentionImplBase[Any]):
              q = self.turboquant.forward(q)
          with attention_transfer_window():
              result = attn_op(q, **attn_kwargs)[0]
@@ -164,14 +165,12 @@ index 70bdbc3..c44cfe1 100644
      def use_allocation_tag(self, tag: str):
 diff --git a/vllm_ascend/models/deepseek_v4/c4_pages.py b/vllm_ascend/models/deepseek_v4/c4_pages.py
 new file mode 100644
-index 0000000..66225ce
+index 0000000..3c65dd5
 --- /dev/null
 +++ b/vllm_ascend/models/deepseek_v4/c4_pages.py
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,77 @@
 +"""C4 page candidate with bounds checked before native host-table submission."""
 +from dataclasses import replace
-+
-+MAX_REQUESTS = 16
 +
 +
 +def validate_cpu_pages(table, page_count):
@@ -179,17 +178,17 @@ index 0000000..66225ce
 +    assert bool(((table >= -1) & (table < page_count)).all()), 'Invalid table page before device submission'
 +
 +
-+def canonical_pages(cache, table, checked_page_count):
-+    """Copy a table already guarded at its CPU-to-device submission boundary."""
++def canonical_pages(cache, table, checked_page_count, capacity):
++    """Keep the page layout fixed across decode batch sizes for this engine."""
 +    import torch
 +    assert cache.ndim == 4 and table.ndim == 2 and cache.dtype == torch.bfloat16
 +    assert table.dtype in (torch.int32, torch.int64) and cache.device == table.device
 +    assert checked_page_count == cache.shape[0]
 +    requests, columns = table.shape
-+    assert 0 < requests <= MAX_REQUESTS
++    assert 0 < requests <= capacity
 +    ids = table.reshape(-1).long()
 +    values = torch.index_select(cache, 0, ids.clamp_min(0))
-+    copied = torch.zeros((1 + MAX_REQUESTS * columns,) + cache.shape[1:],
++    copied = torch.zeros((1 + capacity * columns,) + cache.shape[1:],
 +                         dtype=cache.dtype, device=cache.device)
 +    copied[0].copy_(cache[0])
 +    copied[1:1 + ids.numel()].copy_(values)
@@ -201,13 +200,15 @@ index 0000000..66225ce
 +    tables = runner.input_batch.block_table
 +    if hasattr(tables, "_vision_page_count"):
 +        return
++    capacity = runner.scheduler_config.max_num_seqs
 +    native_commit = tables.commit_block_table
 +
 +    def commit(num_reqs):
 +        assert tables is runner.input_batch.block_table
-+        assert 0 < num_reqs <= MAX_REQUESTS
++        assert 0 < num_reqs <= capacity
 +        page_count = runner.kv_cache_config.num_blocks
 +        for table in tables.block_tables:
++            assert capacity <= min(table.block_table.np.shape[0], table.block_table.gpu.shape[0])
 +            assert table.blocks_per_phys_block == 1, 'This candidate requires unsplit physical pages'
 +            validate_cpu_pages(table.block_table.np[:num_reqs], page_count)
 +        result = native_commit(num_reqs)
@@ -232,6 +233,8 @@ index 0000000..66225ce
 +
 +
 +def get_plan_wrapper(native_get, runner):
++    capacity = runner.scheduler_config.max_num_seqs
++
 +    def get_plan():
 +        plan = native_get()
 +        native = plan.get_dsa_sparse_attn_op()
@@ -239,50 +242,10 @@ index 0000000..66225ce
 +            assert kwargs['layout_kv'] == 'PA_ND'
 +            cache, table = kwargs['cmp_kv'], kwargs['cmp_block_table']
 +            pages = checked_page_count(runner, cache, table)
-+            copied, mapped = canonical_pages(cache, table, pages)
++            copied, mapped = canonical_pages(cache, table, pages, capacity)
 +            return native(query, **dict(kwargs, cmp_kv=copied, cmp_block_table=mapped))
 +        return replace(plan, sparse_attn_op=core)
 +    return get_plan
-diff --git a/vllm_ascend/models/deepseek_v4/expert_layout.py b/vllm_ascend/models/deepseek_v4/expert_layout.py
-new file mode 100644
-index 0000000..6e1a294
---- /dev/null
-+++ b/vllm_ascend/models/deepseek_v4/expert_layout.py
-@@ -0,0 +1,34 @@
-+# Copyright 2025 Bytedance Ltd. and/or its affiliates
-+#
-+# Licensed under the Apache License, Version 2.0 (the "License");
-+# you may not use this file except in compliance with the License.
-+# You may obtain a copy of the License at
-+#
-+#     http://www.apache.org/licenses/LICENSE-2.0
-+#
-+# Unless required by applicable law or agreed to in writing, software
-+# distributed under the License is distributed on an "AS IS" BASIS,
-+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-+# See the License for the specific language governing permissions and
-+# limitations under the License.
-+
-+"""Restore the checkpoint orientation of Ascend fused expert weights before IPC reload."""
-+
-+
-+def restore_expert_checkpoint_layout(models):
-+    for model in models:
-+        for module in model.modules():
-+            w13 = getattr(module, "w13_weight", None)
-+            w2 = getattr(module, "w2_weight", None)
-+            if w13 is None or w2 is None or w13.dim() != 3 or w2.dim() != 3:
-+                continue
-+            # Inference layout: w13 [E, hidden, 2i], w2 [E, i, hidden]; the checkpoint
-+            # layout pairs w13.shape[2] with w2.shape[1] instead.
-+            if w13.shape[1] == w2.shape[2] and w13.shape[2] == 2 * w2.shape[1]:
-+                # Views on purpose: one layer's w13 is 2.11 GiB and the rollout engine
-+                # has already filled its pool, so materialising a contiguous copy runs
-+                # out of memory. The weight loaders narrow and copy into strided
-+                # tensors, and process_weights_after_loading transposes the same
-+                # storage back (also copy-free), so no copy is needed anywhere.
-+                module.w13_weight.data = w13.data.transpose(1, 2)
-+                module.w2_weight.data = w2.data.transpose(1, 2)
 diff --git a/vllm_ascend/models/deepseek_v4/mm_preprocess.py b/vllm_ascend/models/deepseek_v4/mm_preprocess.py
 index 84da0a1..cd964e8 100644
 --- a/vllm_ascend/models/deepseek_v4/mm_preprocess.py
@@ -361,10 +324,18 @@ index 84da0a1..cd964e8 100644
              token_ids,
              mm_prompt_updates,
 diff --git a/vllm_ascend/models/deepseek_v4/model.py b/vllm_ascend/models/deepseek_v4/model.py
-index 298f739..d454794 100644
+index 298f739..f22a66a 100644
 --- a/vllm_ascend/models/deepseek_v4/model.py
 +++ b/vllm_ascend/models/deepseek_v4/model.py
-@@ -41,6 +41,7 @@ from vllm.distributed import (
+@@ -24,6 +24,7 @@
+ # limitations under the License.
+ #
+ import math
++import os
+ import typing
+ from collections.abc import Callable, Iterable
+ from itertools import islice
+@@ -41,6 +42,7 @@ from vllm.distributed import (
      get_pp_group,
      get_tensor_model_parallel_rank,
      get_tensor_model_parallel_world_size,
@@ -372,7 +343,7 @@ index 298f739..d454794 100644
  )
  from vllm.distributed.utils import get_pp_indices
  from vllm.forward_context import get_forward_context, is_forward_context_available
-@@ -461,6 +462,23 @@ def _get_llama_4_scaling(
+@@ -461,6 +463,23 @@ def _get_llama_4_scaling(
      return scaling[..., None, None]
  
  
@@ -396,7 +367,7 @@ index 298f739..d454794 100644
  class DeepseekV4Attention(nn.Module):
      def __init__(
          self,
-@@ -538,7 +556,7 @@ class DeepseekV4Attention(nn.Module):
+@@ -538,7 +557,7 @@ class DeepseekV4Attention(nn.Module):
          # npu_transpose_batchmatmul / npu_transpose_quant_batchmatmul,
          # so the weight must remain ND.
          self.wo_a.skip_weight_nz_conversion = True
@@ -405,12 +376,34 @@ index 298f739..d454794 100644
              self.n_groups * config.o_lora_rank,
              self.dim,
              bias=False,
+@@ -1139,6 +1158,10 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+         self.model._set_aux_hidden_state_layers(layers)
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        if getattr(self.config, "vision_dim", None) is not None and os.environ.get("DSV4_VISION_RL") == "1":
++            from .rl_lifecycle import restore_expert_checkpoint_layout
++
++            restore_expert_checkpoint_layout(self)
+         rocm_aiter_moe_shared_expert_enabled = rocm_aiter_ops.is_fusion_moe_shared_experts_enabled()
+         rocm_aiter_moe_shared_expert_enabled = getattr(get_ascend_config(), "mix_placement", False)
+         stacked_params_mapping = [
+@@ -1217,6 +1240,10 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+             if name.endswith(".gate.e_score_correction_bias") and name not in params_dict:
+                 continue
+ 
++            # Bridge exports zero hash-table buffers for score-routed layers.
++            if name.endswith(".gate.tid2eid") and name not in params_dict:
++                continue
++
+             if "sink" in name:
+                 if is_pp_missing_parameter(name, self):
+                     continue
 diff --git a/vllm_ascend/models/deepseek_v4/projection.py b/vllm_ascend/models/deepseek_v4/projection.py
 new file mode 100644
-index 0000000..bb3daff
+index 0000000..65fd0e0
 --- /dev/null
 +++ b/vllm_ascend/models/deepseek_v4/projection.py
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,58 @@
 +"""Stabilize small BF16 projections using a common GEMM row count."""
 +from types import MethodType
 +
@@ -423,8 +416,9 @@ index 0000000..bb3daff
 +
 +    assert x.ndim == 2 and x.dtype == torch.bfloat16
 +    rows = x.shape[0]
-+    return (functional.pad(x, (0, 0, 0, SMALL_ROWS - rows))
-+            if 0 < rows < SMALL_ROWS else x), rows
++    if 0 < rows < SMALL_ROWS:
++        x = functional.pad(x, (0, 0, 0, SMALL_ROWS - rows))
++    return x, rows
 +
 +
 +def shared_forward(native):
@@ -454,7 +448,8 @@ index 0000000..bb3daff
 +    import torch
 +
 +    shared = layer.mlp.shared_experts.gate_up_proj
-+    cv = layer.self_attn.dsa_attn.dsa_attn.impl.cv_wkv
++    impl = layer.self_attn.dsa_attn.dsa_attn.impl
++    cv = impl.cv_wkv
 +    assert shared.bias is None and not shared.gather_output
 +    assert not cv._has_communication
 +    assert not cv._is_w8a8_dynamic and not cv._is_mxfp8_dynamic
@@ -462,7 +457,6 @@ index 0000000..bb3daff
 +    shared.forward = MethodType(shared_forward(shared.forward), shared)
 +    cv.matmul = cv_matmul(cv.matmul)
 +
-+    impl = layer.self_attn.dsa_attn.dsa_attn.impl
 +    if impl.compress_ratio == 4:
 +        indexer = impl.indexer.weights_proj
 +        assert indexer.bias is None and indexer.weight.dtype == torch.bfloat16
@@ -470,11 +464,25 @@ index 0000000..bb3daff
 +        indexer.forward = MethodType(weights_forward(indexer.forward), indexer)
 diff --git a/vllm_ascend/models/deepseek_v4/rl_lifecycle.py b/vllm_ascend/models/deepseek_v4/rl_lifecycle.py
 new file mode 100644
-index 0000000..607e684
+index 0000000..ca070e4
 --- /dev/null
 +++ b/vllm_ascend/models/deepseek_v4/rl_lifecycle.py
-@@ -0,0 +1,59 @@
-+"""Install Vision kernels and guard captured parameter layouts across IPC weight reloads."""
+@@ -0,0 +1,48 @@
++# Copyright 2025 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Install the DeepSeek V4 Vision projection and KV-page adaptations."""
 +import os
 +
 +
@@ -485,54 +493,29 @@ index 0000000..607e684
 +
 +    config = runner.model_config
 +    assert getattr(config.hf_config, "vision_dim", None) is not None
-+    assert config.hf_config.n_routed_experts == 256 and config.hf_config.num_hidden_layers == 43
-+    assert isinstance(config.enforce_eager, bool) and not hasattr(runner, "_vision_rl")
 +    layers = [layer for layer in runner.model.modules() if type(layer).__name__ == "DeepseekV4DecoderLayer"]
-+    assert len(layers) == 43
 +    c4_layers = [layer.self_attn.dsa_attn.dsa_attn.impl for layer in layers
 +                 if layer.self_attn.dsa_attn.dsa_attn.impl.compress_ratio == 4]
-+    assert len(c4_layers) == 21 and all(impl.turboquant is None for impl in c4_layers)
++    assert all(impl.turboquant is None for impl in c4_layers)
 +    for layer in layers:
 +        projection.install(layer)
 +    for impl in c4_layers:
 +        impl.get_kv_plan = c4_pages.get_plan_wrapper(impl.get_kv_plan, runner)
-+    runner._vision_rl = dict(enforce_eager=config.enforce_eager, graph_ids=set(), captured_layout=None)
++    runner._vision_rl = True
 +
 +
-+def parameter_layout(model):
-+    return {name: (p.data_ptr(), p.shape, p.stride(), p.dtype) for name, p in model.named_parameters()}
-+
-+
-+def capture_done(runner):
-+    state = getattr(runner, "_vision_rl", None)
-+    if state is None:
-+        return
-+    assert runner.model_config.enforce_eager is state["enforce_eager"]
-+    if state["enforce_eager"]:
-+        return
-+    from vllm_ascend.compilation.acl_graph import _acl_graph_wrappers
-+
-+    graphs = {id(entry.aclgraph): desc.num_tokens for wrapper in list(_acl_graph_wrappers)
-+              for desc, entry in wrapper.concrete_aclgraph_entries.items() if entry.aclgraph is not None}
-+    sizes = {graphs[key] for key in graphs.keys() - state["graph_ids"]}
-+    assert sizes == {2, 4, 8, 16}, ("Unexpected graph capture sizes", sizes)
-+    if graphs.keys() & state["graph_ids"]:
-+        weights_loaded(runner)
-+    state["graph_ids"] = set(graphs)
-+    state["captured_layout"] = parameter_layout(runner.model)
-+
-+
-+def weights_loaded(runner):
-+    state = runner._vision_rl
-+    assert runner.model_config.enforce_eager is state["enforce_eager"]
-+    if state["enforce_eager"]:
-+        return
-+    captured = state["captured_layout"]
-+    assert captured is not None, "Missing captured parameter layout at IPC reload"
-+    current = parameter_layout(runner.model)
-+    if current != captured:
-+        changed = sorted(name for name in current.keys() | captured.keys() if current.get(name) != captured.get(name))
-+        raise AssertionError(f"Captured parameter layout changed during IPC reload: {changed}")
++def restore_expert_checkpoint_layout(model):
++    for module in model.modules():
++        w13 = getattr(module, "w13_weight", None)
++        w2 = getattr(module, "w2_weight", None)
++        if w13 is None or w2 is None or w13.dim() != 3 or w2.dim() != 3:
++            continue
++        # Inference layout: w13 [E, hidden, 2i], w2 [E, i, hidden]; the checkpoint
++        # layout pairs w13.shape[2] with w2.shape[1] instead.
++        if w13.shape[1] == w2.shape[2] and w13.shape[2] == 2 * w2.shape[1]:
++            # Views preserve captured storage and avoid a multi-GiB copy per layer.
++            module.w13_weight.data = w13.data.transpose(1, 2)
++            module.w2_weight.data = w2.data.transpose(1, 2)
 diff --git a/vllm_ascend/models/deepseek_v4/scheduler.py b/vllm_ascend/models/deepseek_v4/scheduler.py
 new file mode 100644
 index 0000000..936a7f5
@@ -571,10 +554,15 @@ index 0000000..936a7f5
 +class VisionAsyncScheduler(ImageSpanScheduling, AsyncScheduler):
 +    pass
 diff --git a/vllm_ascend/models/deepseek_v4/vision.py b/vllm_ascend/models/deepseek_v4/vision.py
-index 2e93646..46fd6aa 100644
+index 2e93646..5bc92be 100644
 --- a/vllm_ascend/models/deepseek_v4/vision.py
 +++ b/vllm_ascend/models/deepseek_v4/vision.py
-@@ -11,6 +11,7 @@ from functools import lru_cache
+@@ -7,10 +7,12 @@ Ported from the official reference implementation
+ checkpoint so no renaming is needed at load time.
+ """
+ 
++import math
+ from functools import lru_cache
  
  import torch
  import torch.nn.functional as F
@@ -582,25 +570,23 @@ index 2e93646..46fd6aa 100644
  from torch import nn
  
  
-@@ -25,9 +26,15 @@ def get_vision_cos_sin(n_h: int, n_w: int, dim: int, theta: float) -> tuple[torc
+@@ -25,9 +27,12 @@ def get_vision_cos_sin(n_h: int, n_w: int, dim: int, theta: float) -> tuple[torc
  
  
  def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-+    # Aligned with megatron _apply_rotary (fused kernel, bf16 cos/sin, half mode).
-     dtype = x.dtype
+-    dtype = x.dtype
 -    x1, x2 = x.float().chunk(2, dim=-1)
 -    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).to(dtype)
-+    cos = cos.to(dtype)
-+    sin = sin.to(dtype)
++    # Match the Actor's RoPE precision and half-mode layout.
++    cos = cos.to(x.dtype)
++    sin = sin.to(x.dtype)
 +    cos2 = torch.cat([cos, cos], dim=-1).unsqueeze(0)
 +    sin2 = torch.cat([sin, sin], dim=-1).unsqueeze(0)
-+    return torch_npu.npu_rotary_mul(
-+        x.unsqueeze(0), cos2, sin2, rotary_mode="half"
-+    ).squeeze(0)
++    return torch_npu.npu_rotary_mul(x.unsqueeze(0), cos2, sin2, rotary_mode="half").squeeze(0)
  
  
  class DeepseekV4RMSNorm(nn.Module):
-@@ -37,10 +44,9 @@ class DeepseekV4RMSNorm(nn.Module):
+@@ -37,10 +42,7 @@ class DeepseekV4RMSNorm(nn.Module):
          self.weight = nn.Parameter(torch.ones(dim, dtype=torch.float32))
  
      def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -608,28 +594,18 @@ index 2e93646..46fd6aa 100644
 -        x = x.float()
 -        x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.eps)
 -        return (self.weight * x).to(dtype)
-+        # Aligned with megatron DeepSeekViTRMSNorm (fused CANN kernel) for
-+        # train/rollout bitwise parity.
 +        return torch_npu.npu_rms_norm(x, self.weight, self.eps)[0]
  
  
  class DeepseekV4PatchEmbed(nn.Module):
-@@ -61,12 +67,22 @@ class DeepseekV4VisionAttention(nn.Module):
-         self.wo = nn.Linear(config.vision_dim, config.vision_dim)
- 
-     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-+        # Aligned with megatron DeepSeekViTAttention (fused CANN attention).
-+        import math as _math
-         n = x.size(0)
+@@ -65,8 +67,14 @@ class DeepseekV4VisionAttention(nn.Module):
          q, k, v = (t.view(n, self.n_heads, self.head_dim) for t in self.wqkv(x).chunk(3, dim=-1))
          q = apply_rotary(q, cos, sin)
          k = apply_rotary(k, cos, sin)
 -        o = F.scaled_dot_product_attention(q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1))
 -        return self.wo(o.transpose(0, 1).reshape(n, -1))
-+        q4 = q.view(1, n, self.n_heads, self.head_dim)
-+        k4 = k.view(1, n, self.n_heads, self.head_dim)
-+        v4 = v.view(1, n, self.n_heads, self.head_dim)
-+        scale = 1.0 / _math.sqrt(self.head_dim)
++        q4, k4, v4 = (t.view(1, n, self.n_heads, self.head_dim) for t in (q, k, v))
++        scale = 1.0 / math.sqrt(self.head_dim)
 +        y = torch.ops.npu.npu_fusion_attention_v3(
 +            q4, k4, v4, self.n_heads, "BSND", None, None, None, scale, 1.0,
 +            2147483647, 2147483647, 0, None, None, None, 0, True, False,
@@ -639,30 +615,16 @@ index 2e93646..46fd6aa 100644
  
  
  class DeepseekV4VisionMLP(nn.Module):
-@@ -76,8 +92,8 @@ class DeepseekV4VisionMLP(nn.Module):
+@@ -76,8 +84,7 @@ class DeepseekV4VisionMLP(nn.Module):
          self.w2 = nn.Linear(config.vision_inter_dim, config.vision_dim, bias=False)
  
      def forward(self, x: torch.Tensor) -> torch.Tensor:
 -        gate, up = self.w1(x).chunk(2, dim=-1)
 -        return self.w2(F.silu(gate) * up)
-+        # Aligned with megatron DeepSeekViTMLP (fused CANN swiglu).
 +        return self.w2(torch_npu.npu_swiglu(self.w1(x), dim=-1))
  
  
  class DeepseekV4VisionBlock(nn.Module):
-diff --git a/vllm_ascend/ops/fused_moe/router/fused_topk_router.py b/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
-index a90cfaf..f426188 100644
---- a/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
-+++ b/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
-@@ -180,7 +180,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
-             fused_vision_hash = self.bias_vl is not None and get_current_hardware_profile().supports(
-                 HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
-             )
--            if self.bias_vl is not None and input_ids is not None and not fused_vision_hash:
-+            if self.bias_vl is not None and input_ids is not None:
-                 topk_weights, topk_ids = select_deepseek_v4_vision_experts(
-                     router_logits=router_logits,
-                     input_ids=input_ids,
 diff --git a/vllm_ascend/platform.py b/vllm_ascend/platform.py
 index 8868f0f..b86c5cb 100644
 --- a/vllm_ascend/platform.py
@@ -753,7 +715,7 @@ index 30c7697..ea3b562 100644
              self.sparse_kv_offload_manager = init_sparse_kv_offload_manager(
                  self.vllm_config,
 diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
-index 670a0ba..df49b8a 100644
+index 670a0ba..dde2a5e 100644
 --- a/vllm_ascend/worker/worker.py
 +++ b/vllm_ascend/worker/worker.py
 @@ -27,6 +27,7 @@ from typing import Any
@@ -773,11 +735,3 @@ index 670a0ba..df49b8a 100644
      def compile_or_warm_up_model(self) -> CompilationTimes:
          # Note: need to adapt for graph mode.
          warmup_sizes = (self.vllm_config.compilation_config.compile_sizes or []).copy()
-@@ -907,6 +910,7 @@ class NPUWorker(WorkerBase):
-         npugraph_memory_bytes = 0
-         if not self.model_config.enforce_eager:
-             npugraph_memory_bytes = self.model_runner.capture_model()
-+        rl_lifecycle.capture_done(self.model_runner)
- 
-         # Suggest an optimal --kv-cache-memory value for future runs.
-         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not

@@ -1,0 +1,70 @@
+{
+  "components": [
+    {
+      "directory": "vllm-ascend",
+      "base_commit": "c09d3e20b9c45c80b34ae3781440d90904a44023",
+      "files": 12,
+      "purpose": "Vision prefill, projections, C4 pages, EP scheduling, CaMem and model-owned weight reload",
+      "patch": "vllm-ascend_A3.patch",
+      "sha256": "9f0ea5afe82b96f65aeb2400c7bfa1e386c1ecb53bd799e22f2f04cf8515f091",
+      "scope": "model-adaptation",
+      "additions": 466,
+      "deletions": 29
+    },
+    {
+      "directory": "mindspeed-bridge",
+      "base_commit": "626fd9220ad09e51babcd2f3b1306af394f3fed1",
+      "files": 8,
+      "purpose": "Vision attention windows, image inputs and microbatch-bound expert routing",
+      "patch": "mindspeed-bridge_A3.patch",
+      "sha256": "ebeb0a7508e3ce9f4549499ee0a20dc876b6045d5588c203267ecf316cf6a9fa",
+      "branch": "26.3.0_v0.5.0",
+      "scope": "model-adaptation",
+      "additions": 170,
+      "deletions": 33
+    },
+    {
+      "directory": "verl",
+      "base_commit": "b151d444f4a7ebd9ed54cdbf0242ff572b9d7424",
+      "files": 9,
+      "purpose": "Vision processor/provider and packed Actor inputs, pageable offload and pre-update MAE gate",
+      "patch": "verl_A3.patch",
+      "sha256": "db22cbe99bb2f0eec546eaeea793909f4cd1872e06bcf092cbf66ee175005dab",
+      "scope": "model-adaptation",
+      "additions": 158,
+      "deletions": 23
+    },
+    {
+      "directory": "transformer-engine-npu",
+      "base_commit": "3fa460a4065920e71ef482b6fe03de46003f36e6",
+      "files": 1,
+      "purpose": "Zero-token GEMM output and empty weight-gradient handling on Ascend",
+      "patch": "prerequisites/transformer-engine-npu_A3.patch",
+      "sha256": "4c713cd31ee009a091bb18c368b0a3d91d759434a98576b920d0052ea94de047",
+      "scope": "upstream-bugfix",
+      "additions": 12,
+      "deletions": 0
+    },
+    {
+      "directory": "megatron-lm",
+      "base_commit": "ba7b5ebce12af60627a80985792a1449ce45f46c",
+      "files": 1,
+      "purpose": "Honor the existing pin_cpu_params option in CPU optimizer parameter backups",
+      "patch": "prerequisites/megatron-lm_A3.patch",
+      "sha256": "a5a6d790a6519fe31bce4045dbeed99b3fcbf2a1e4e1da941b267efd1ece1ef8",
+      "scope": "upstream-bugfix",
+      "additions": 3,
+      "deletions": 1
+    }
+  ],
+  "unpatched_dependencies": {
+    "vllm": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
+    "megatron-bridge": "fcbb6031103d0ca845c1a54d4fee55ecfcca17b6",
+    "transfer-queue": "06ad9c9022d49bb4791289edb3b50951fe665e9f"
+  },
+  "processor_sha256": {
+    "encoding_dsv4.py": "b4bbb74bbb11a9c8ada04daa30cc7de7dba3abba08e9ade06d38b51a3d0d1701",
+    "image_processor.py": "cac2ff6af15207ce53d0319dc52c6ed1fa5f4fed21f75795fe0fc014632e9086",
+    "processing_deepseek_v4.py": "16d3b917082275f5f807f1dcf82431361b60c18ea13158c4725972398756bc2a"
+  }
+}

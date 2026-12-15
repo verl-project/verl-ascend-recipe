@@ -17,48 +17,19 @@ index ff9166f..f68994d 100644
          assert attention_bias is None, "Attention bias should not be passed into DSv4HybridAttention."
          assert rotary_pos_cos is None and rotary_pos_sin is None, "DSv4HybridAttention does not support Flash Decoding"
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
-index 9124060..7b36439 100644
+index 9124060..5211484 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
-@@ -1297,7 +1297,12 @@ class CompressedSparseAttention(MegatronModule):
-         Returns:
-             output: [sq, b, np * v_head_dim]
-         """
--        if attention_mask is not None:
-+        dense_vision_bounds = (
-+            attention_mask is not None and attention_mask.dtype == torch.int32
-+            and attention_mask.shape == (query.size(1), query.size(0), 2)
-+            and packed_seq_params is None and self.pg_collection.cp.size() == 1
-+        )
-+        if attention_mask is not None and not dense_vision_bounds:
-             raise ValueError(
-                 "CompressedSparseAttention supports only an implicit causal mask in the "
-                 "native SBHD slice; use PackedSeqParams for padding and document boundaries."
-@@ -1317,9 +1322,20 @@ class CompressedSparseAttention(MegatronModule):
-             return forward_csa_kvallgather(self, query, key, x, qr, packed_seq_params)
- 
+@@ -1319,7 +1319,7 @@ class CompressedSparseAttention(MegatronModule):
          x_prefix = not_none(x) if self.compress_ratio > 1 else None
--        return self._forward_sequence(query, key.squeeze(-2), x, qr, x_prefix)
--
+         return self._forward_sequence(query, key.squeeze(-2), x, qr, x_prefix)
+ 
 -    def _forward_sequence(self, query, kv, x, qr, x_prefix, loss_weight=1.0):
-+        vision_window = None
-+        if dense_vision_bounds:
-+            start, end = attention_mask.unbind(-1)
-+            rows = torch.arange(query.size(0), dtype=torch.int32, device=query.device)
-+            causal_left = (rows - self.window_size + 1).clamp_min(0)
-+            left = torch.where(start >= 0, torch.minimum(causal_left, start), causal_left)
-+            right = torch.maximum(rows, end)
-+            width = int((right - left + 1).max().item())
-+            offsets = torch.arange(width, dtype=torch.int32, device=query.device)
-+            keys = left.unsqueeze(-1) + offsets
-+            vision_window = keys.masked_fill(keys > right.unsqueeze(-1), -1).contiguous()
-+        return self._forward_sequence(query, key.squeeze(-2), x, qr, x_prefix, vision_window=vision_window)
-+
 +    def _forward_sequence(self, query, kv, x, qr, x_prefix, loss_weight=1.0, vision_window=None):
          """One document's local queries and complete causal prefix; no collectives.
  
          Global packed boundaries are consumed by forward_csa_kvallgather. These buffers
-@@ -1355,7 +1371,9 @@ class CompressedSparseAttention(MegatronModule):
+@@ -1355,7 +1355,9 @@ class CompressedSparseAttention(MegatronModule):
          # no query-offset input, so its compressed-causal mask would be wrong.
  
          # --- Step 3: Window indices ---
@@ -258,7 +229,7 @@ index 6744c31..661d2b6 100644
  
  __all__ = ["fused_attention", "fused_enabled", "set_fused_enabled"]
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
-index 1da460d..1bf15f0 100644
+index 1da460d..03e0dff 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
 @@ -35,6 +35,7 @@ from megatron.core import tensor_parallel
@@ -316,11 +287,10 @@ index 1da460d..1bf15f0 100644
          if self.pre_process:
              # Embedding zero-masks out-of-range ids (image blocks are
              # vocab_size + type); overwritten with the encoded blocks below.
-@@ -372,6 +380,28 @@ class DeepSeekV4FlashVisionModel(MegatronModule):
+@@ -372,6 +380,13 @@ class DeepSeekV4FlashVisionModel(MegatronModule):
                      decoder_input,
                      group=self.language_model.pg_collection.tp,
                  ).contiguous()
-+        import os
 +        if packed_seq_params is not None and self.language_model.pg_collection.cp.size() == 1:
 +            spans = []
 +            if images and any(images):
@@ -328,20 +298,6 @@ index 1da460d..1bf15f0 100644
 +                    raise ValueError("Packed Vision image records must index a single packed token buffer")
 +                spans = [image_span(image) for image in images[0]]
 +            packed_seq_params.dsv4_layer0_image_spans = tuple(spans)
-+        if (os.environ.get("DSV4_DENSE_IMAGE_WINDOW") == "1"
-+                and packed_seq_params is None and images and any(images)
-+                and self.language_model.pg_collection.cp.size() == 1):
-+            if attention_mask is not None or len(images) != input_ids.size(0):
-+                raise ValueError("Dense Vision probe requires unmasked, batch-aligned image records")
-+            bounds = torch.full((*input_ids.shape, 2), -1, dtype=torch.int32)
-+            for row, records in enumerate(images):
-+                for image in records:
-+                    start, end = image_span(image)
-+                    if not 0 <= start < end <= input_ids.size(1):
-+                        raise ValueError("Dense Vision image span is outside the token buffer")
-+                    bounds[row, start:end, 0] = start
-+                    bounds[row, start:end, 1] = end - 1
-+            attention_mask = bounds.to(input_ids.device)
          out = self.language_model(
              # decoder_input bypasses the embedding, but raw input_ids must
              # still flow through — the MTP stack expands next-token embeddings

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# GRPO | DeepSeek-V4-Flash-Vision | Megatron training | vLLM V1 Eager/Graph | Ascend NPU
+# GRPO | DeepSeek-V4-Flash-Vision | Megatron training | vLLM V1 Eager/Graph | Ascend A3 NPU
 # Four nodes, 16 NPUs per node; actor TP1/PP4/EP16, rollout TP8/DP8/EP64.
-# Apply dependency patches from patch/manifest.json and prepare CANN on all four nodes.
+# Apply dependency patches from patch/manifest_A3.json and prepare CANN on all four nodes.
 # Start Ray first; use the same absolute source/model/data paths on every node.
 
 set -euo pipefail
@@ -26,6 +26,25 @@ case "$ROLLOUT_ENFORCE_EAGER" in
     *) printf 'ROLLOUT_ENFORCE_EAGER must be True or False\n' >&2; exit 2 ;;
 esac
 
+# Follow the per-DP limit, including Hydra overrides passed at the end of the command.
+max_num_seqs="${ROLLOUT_MAX_NUM_SEQS:-16}"
+for arg in "$@"; do
+    if [[ ${arg#++} == actor_rollout_ref.rollout.max_num_seqs=* ]]; then
+        max_num_seqs="${arg#*=}"
+    fi
+done
+if [[ ! $max_num_seqs =~ ^[1-9][0-9]*$ ]]; then
+    printf 'max_num_seqs must be a positive integer\n' >&2
+    exit 2
+fi
+
+# Capture powers of two below the limit and the exact limit itself.
+capture_sizes=""
+for ((size = 2; size > 0 && size < max_num_seqs; size *= 2)); do
+    capture_sizes+="$size,"
+done
+capture_sizes+="${max_num_seqs}"
+
 # Replace /logs with your writable log mount. Use a fresh directory for each run.
 export DSV4_PERF_DIR="${DSV4_PERF_DIR:-/logs/deepseek-v4-vision/$(date +%Y%m%d-%H%M%S)-$$}"
 mkdir -p -- "$DSV4_PERF_DIR"
@@ -46,7 +65,7 @@ DATA=(
 MODEL=(
     actor_rollout_ref.model.path="$MODEL_PATH"
     actor_rollout_ref.model.trust_remote_code=True
-    actor_rollout_ref.model.use_remove_padding=False
+    actor_rollout_ref.model.use_remove_padding=True
     actor_rollout_ref.model.use_fused_kernels=False
 )
 
@@ -74,6 +93,7 @@ ACTOR=(
 
     +actor_rollout_ref.actor.optim.override_optimizer_config.optimizer_cpu_offload=True
     +actor_rollout_ref.actor.optim.override_optimizer_config.pin_cpu_grads=False
+    +actor_rollout_ref.actor.optim.override_optimizer_config.pin_cpu_params=False
     +actor_rollout_ref.actor.optim.override_optimizer_config.optimizer_offload_fraction=1.0
     +actor_rollout_ref.actor.optim.override_optimizer_config.store_param_remainders=True
     actor_rollout_ref.actor.ppo_mini_batch_size=64
@@ -117,7 +137,7 @@ ROLLOUT=(
     actor_rollout_ref.rollout.disable_log_stats=False
     actor_rollout_ref.rollout.gpu_memory_utilization=0.75
     actor_rollout_ref.rollout.max_model_len=4096
-    actor_rollout_ref.rollout.max_num_seqs=16
+    actor_rollout_ref.rollout.max_num_seqs="$max_num_seqs"
     actor_rollout_ref.rollout.max_num_batched_tokens=4096
     actor_rollout_ref.rollout.enable_chunked_prefill=True
     actor_rollout_ref.rollout.enable_prefix_caching=False
@@ -129,8 +149,8 @@ ROLLOUT=(
     +actor_rollout_ref.rollout.engine_kwargs.vllm.mm_encoder_tp_mode=data
     +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.mode=0
     +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_mode=FULL_DECODE_ONLY
-    '+actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes=[2,4,8,16]'
-    +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.max_cudagraph_capture_size=16
+    "+actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes=[$capture_sizes]"
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.max_cudagraph_capture_size="$max_num_seqs"
     +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.rl_config.enabled=True
     +actor_rollout_ref.rollout.engine_kwargs.vllm.tokenizer_mode=deepseek_v4
 )
@@ -152,40 +172,38 @@ TRAINER=(
     trainer.v1.sampler.sync_refill_failed_groups=True
 )
 
-TRANSFER_QUEUE=(
-    transfer_queue.backend.SimpleStorage.num_data_storage_units=2
+# Preserve string values when Hydra parses the Ray worker environment.
+RAY_ENV=(
+    "PYTHONPATH=\"${PYTHONPATH:-}\""
+    "DSV4_PERF_DIR=\"${DSV4_PERF_DIR}\""
+    'OMP_NUM_THREADS="1"'
+    VERL_USE_MEGATRON_ADAPTOR=enabled
+    'MINDSPEED_BRIDGE_AUTOREG_MODE="on"'
+    "DSV4_PROCESSOR_DIR=\"${DSV4_PROCESSOR_DIR}\""
+    'VLLM_USE_V2_MODEL_RUNNER="0"'
+    'DSV4_VISION_RL="1"'
+    'VLLM_USE_V1="1"'
+    'VLLM_RANDOMIZE_DP_DUMMY_INPUTS="1"'
+    'VERL_FAIL_ON_NONFINITE_GRAD="1"'
+    'VLLM_ASCEND_ENABLE_FLASHCOMM="1"'
+    'VLLM_ASCEND_ENABLE_NZ="0"'
+    'VLLM_DISABLE_COMPILE_CACHE="1"'
+    'PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"'
+    'TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT="600"'
+    'TQ_NUM_THREADS="8"'
+    'HCCL_CONNECT_TIMEOUT="7200"'
+    'HCCL_EXEC_TIMEOUT="17340"'
 )
-
-# Forward model-specific settings explicitly to the Ray workers.
-RAY=(
-    ++ray_kwargs.ray_init.address=auto
-    "++ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH=\"${PYTHONPATH:-}\""
-    "++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_PERF_DIR=\"${DSV4_PERF_DIR}\""
-    '++ray_kwargs.ray_init.runtime_env.env_vars.OMP_NUM_THREADS="1"'
-    ++ray_kwargs.ray_init.runtime_env.env_vars.VERL_USE_MEGATRON_ADAPTOR=enabled
-    '++ray_kwargs.ray_init.runtime_env.env_vars.MINDSPEED_BRIDGE_AUTOREG_MODE="on"'
-    "++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_PROCESSOR_DIR=\"${DSV4_PROCESSOR_DIR}\""
-    '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_USE_V2_MODEL_RUNNER="0"'
-    '++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_VISION_RL="1"'
-    '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_USE_V1="1"'
-    '++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_DENSE_IMAGE_WINDOW="1"'
-    '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_RANDOMIZE_DP_DUMMY_INPUTS="1"'
-    '++ray_kwargs.ray_init.runtime_env.env_vars.VERL_FAIL_ON_NONFINITE_GRAD="1"'
-    '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_ASCEND_ENABLE_FLASHCOMM="1"'
-    '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_ASCEND_ENABLE_NZ="0"'
-    '++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_DISABLE_COMPILE_CACHE="1"'
-    '++ray_kwargs.ray_init.runtime_env.env_vars.PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"'
-    '++ray_kwargs.ray_init.runtime_env.env_vars.TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT="600"'
-    '++ray_kwargs.ray_init.runtime_env.env_vars.TQ_NUM_THREADS="8"'
-    '++ray_kwargs.ray_init.runtime_env.env_vars.HCCL_CONNECT_TIMEOUT="7200"'
-    '++ray_kwargs.ray_init.runtime_env.env_vars.HCCL_EXEC_TIMEOUT="17340"'
-)
+RAY=(++ray_kwargs.ray_init.address=auto)
+for setting in "${RAY_ENV[@]}"; do
+    RAY+=("++ray_kwargs.ray_init.runtime_env.env_vars.$setting")
+done
 
 PYTHONUNBUFFERED=1 python3 -m verl.trainer.main_ppo \
     model_engine=megatron \
     algorithm.adv_estimator=grpo \
     algorithm.use_kl_in_reward=False \
-    reward.custom_reward_function.path="$RECIPE_DIR/countbenchqa_reward.py" \
+    reward.custom_reward_function.path="$RECIPE_DIR/countbenchqa_reward_A3.py" \
     reward.custom_reward_function.name=compute_score \
     "${DATA[@]}" \
     "${MODEL[@]}" \
@@ -193,6 +211,6 @@ PYTHONUNBUFFERED=1 python3 -m verl.trainer.main_ppo \
     "${REF[@]}" \
     "${ROLLOUT[@]}" \
     "${TRAINER[@]}" \
-    "${TRANSFER_QUEUE[@]}" \
+    transfer_queue.backend.SimpleStorage.num_data_storage_units=2 \
     "${RAY[@]}" \
     "$@" 2>&1 | tee "$DSV4_PERF_DIR/trainer.log"

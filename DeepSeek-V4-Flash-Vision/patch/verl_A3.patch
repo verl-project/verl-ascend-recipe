@@ -83,7 +83,7 @@ index 4bd00f7..6b37c84 100644
          mrope_nested = torch.nested.nested_tensor_from_jagged(
              position_ids.values()[1:].transpose(0, 1).contiguous(), offsets=input_ids.offsets()
 diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
-index b25b6be..e708db3 100644
+index b25b6be..c4cf14f 100644
 --- a/verl/trainer/ppo/v1/trainer_base.py
 +++ b/verl/trainer/ppo/v1/trainer_base.py
 @@ -1650,6 +1650,9 @@ class PPOTrainer(ABC):
@@ -96,56 +96,25 @@ index b25b6be..e708db3 100644
          if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
              data = tq.kv_batch_get(
                  keys=batch.keys, partition_id=batch.partition_id, select_fields=["rollout_log_probs"]
-@@ -1700,6 +1703,10 @@ class PPOTrainer(ABC):
+@@ -1700,6 +1703,18 @@ class PPOTrainer(ABC):
          # 4. calculate rollout vs actor logprobs diff
          if self.config.actor_rollout_ref.rollout.calculate_log_probs:
              metrics.update(calculate_debug_metrics(data))
 +            if check_vision:
-+                from verl.utils.debug.metrics import vision_consistency_metrics
-+
-+                metrics.update(vision_consistency_metrics(data.batch))
++                mask = data.batch["response_mask"].bool()
++                actor, rollout = (data.batch[key] for key in ("old_log_probs", "rollout_log_probs"))
++                if mask.ndim != 2 or actor.shape != mask.shape or rollout.shape != mask.shape or not mask.any():
++                    raise ValueError("Vision consistency requires aligned logprobs and a nonempty response mask")
++                actor, rollout = (value[mask].detach().to(device="cpu", dtype=torch.float64)
++                                  for value in (actor, rollout))
++                if not (actor.isfinite() & rollout.isfinite()).all():
++                    raise ValueError("Vision consistency contains nonfinite logprobs")
++                mae = (actor.exp() - rollout.exp()).abs().mean().item()
++                if not mae < 0.01:
++                    raise ValueError(f"Actor/Rollout probability MAE {mae} must be < 0.01 before update")
  
          return batch
  
-diff --git a/verl/utils/debug/metrics.py b/verl/utils/debug/metrics.py
-index f3d7e0a..060dc27 100644
---- a/verl/utils/debug/metrics.py
-+++ b/verl/utils/debug/metrics.py
-@@ -133,3 +133,34 @@ def calculate_debug_metrics(data: DataProto) -> dict:
-         "training/rollout_logprobs_diff_max": torch.max(rollout_logprobs_diff).detach().item(),
-         "training/rollout_logprobs_diff_mean": torch.mean(rollout_logprobs_diff).detach().item(),
-     }
-+
-+
-+def vision_consistency_metrics(batch):
-+    """Check valid pre-update Actor/Rollout pairs; empty or constant groups have no Pearson."""
-+    mask = batch["response_mask"].detach().to(device="cpu", dtype=torch.bool)
-+    actor, rollout = (batch[key].detach().to(device="cpu", dtype=torch.float64)
-+                      for key in ("old_log_probs", "rollout_log_probs"))
-+    if mask.ndim != 2 or actor.shape != mask.shape or rollout.shape != mask.shape or not mask.any():
-+        raise ValueError("Vision consistency requires aligned logprobs and a nonempty response mask")
-+
-+    first = mask & (mask.long().cumsum(-1) == 1)
-+    stats = {}
-+    for group, valid in (("all", mask), ("first", first), ("later", mask & ~first)):
-+        a, r = actor[valid], rollout[valid]
-+        stats[f"vision/{group}/tokens"] = a.numel()
-+        if a.numel() == 0:
-+            continue
-+        for kind, x, y in (("raw_logprob", a, r), ("probability", a.exp(), r.exp())):
-+            key = f"vision/{group}/{kind}"
-+            invalid = int((~(x.isfinite() & y.isfinite())).sum())
-+            if invalid:
-+                raise ValueError(f"{key} contains {invalid} nonfinite token pairs")
-+            error = (x - y).abs()
-+            mae = error.mean().item()
-+            if group == "all" and kind == "probability" and not mae < 0.01:
-+                raise ValueError(f"Actor/Rollout probability MAE {mae} must be < 0.01 before update")
-+            stats.update({f"{key}_mae": mae, f"{key}_p99": error.quantile(0.99).item(),
-+                          f"{key}_max": error.max().item()})
-+            if x.numel() > 1 and x.min() != x.max() and y.min() != y.max():
-+                stats[f"{key}_pearson"] = torch.corrcoef(torch.stack((x, y)))[0, 1].item()
-+    return stats
 diff --git a/verl/utils/megatron_utils.py b/verl/utils/megatron_utils.py
 index e47ec92..544fe6c 100644
 --- a/verl/utils/megatron_utils.py
@@ -370,10 +339,21 @@ index 65f528b..51a537a 100644
          # TODO(haibin.lin): try-catch should be removed after adding transformer version req to setup.py to avoid
          # silent failure
 diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/engine/megatron/transformer_impl.py
-index fe7a356..fde9eb1 100644
+index fe7a356..fd762fe 100644
 --- a/verl/workers/engine/megatron/transformer_impl.py
 +++ b/verl/workers/engine/megatron/transformer_impl.py
-@@ -337,11 +337,34 @@ class MegatronEngine(BaseEngine):
+@@ -86,6 +86,10 @@ logger = logging.getLogger(__file__)
+ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+ 
+ 
++def _is_dsv4_vision(config) -> bool:
++    return getattr(config, "model_type", None) == "deepseek_v4" and getattr(config, "vision_dim", None) is not None
++
++
+ def _resolve_fused_temperature(temperature: float | torch.Tensor) -> float:
+     """Return the scalar temperature required by fused linear cross entropy."""
+     values = torch.as_tensor(temperature).detach().flatten()
+@@ -337,11 +341,23 @@ class MegatronEngine(BaseEngine):
          from verl.models.mcore.bridge import AutoBridge
  
          # Use Megatron-Bridge to convert HF config to Megatron config
@@ -381,7 +361,7 @@ index fe7a356..fde9eb1 100644
 -            self.model_config.local_path, trust_remote_code=self.model_config.trust_remote_code
 -        )
 +        hf_cfg = self.model_config.hf_config
-+        is_dsv4_vision = getattr(hf_cfg, "model_type", None) == "deepseek_v4" and getattr(hf_cfg, "vision_dim", None) is not None
++        is_dsv4_vision = _is_dsv4_vision(hf_cfg)
 +        if is_dsv4_vision:
 +            from mindspeed_bridge.models.deepseek_v4_flash_vision.deepseek_v4_flash_vision_bridge import (
 +                register as register_dsv4_vision_bridge,
@@ -395,80 +375,37 @@ index fe7a356..fde9eb1 100644
 +            )
          # Get Megatron provider and configure it
          provider = bridge.to_megatron_provider(load_weights=False)
-+        if is_dsv4_vision:
-+            bridge_name = type(getattr(bridge, "_model_bridge", None)).__name__
-+            provider_name = type(provider).__name__
-+            if (
-+                bridge_name != "DeepSeekV4FlashVisionBridge"
-+                or provider_name != "DeepSeekV4FlashVisionModelProvider"
-+                or not hasattr(provider, "vision_config")
-+            ):
-+                raise RuntimeError(
-+                    "DSv4 vision checkpoint did not produce the vision bridge/provider: "
-+                    f"bridge={bridge_name}, provider={provider_name}, "
-+                    f"has_vision_config={hasattr(provider, 'vision_config')}"
-+                )
++        if is_dsv4_vision and not hasattr(provider, "vision_config"):
++            raise RuntimeError("DSv4 Vision requires a Vision model provider")
  
          # Match verl implementation (need variable_seq_lengths)
          from megatron.core.transformer.enums import AttnBackend
-@@ -1017,6 +1040,18 @@ class MegatronEngine(BaseEngine):
+@@ -1017,6 +1033,12 @@ class MegatronEngine(BaseEngine):
          """Cache static export tasks while preserving Bridge's specialized FP8 task planning."""
          if getattr(self.bridge, "export_weight_dtype", None) == "fp8":
              return None
-+        # DSv4-Vision uses a config-only AutoBridge.
-+        # Let export_hf_weights build tasks from the HF config.
++        # Config-only bridges build export tasks from the HF config.
 +        from transformers import PretrainedConfig
 +
-+        hf_pretrained = getattr(self.bridge, "hf_pretrained", None)
-+        if (
-+            isinstance(hf_pretrained, PretrainedConfig)
-+            and getattr(self.model_config.hf_config, "model_type", None) == "deepseek_v4"
-+            and getattr(self.model_config.hf_config, "vision_dim", None) is not None
-+        ):
++        if isinstance(self.bridge.hf_pretrained, PretrainedConfig) and _is_dsv4_vision(self.model_config.hf_config):
 +            return None
 +
          if self._hf_export_tasks is None:
              self._hf_export_tasks = self.bridge.get_conversion_tasks(self.module)
          return self._hf_export_tasks
-@@ -1406,7 +1441,11 @@ class MegatronEngineWithLMHead(MegatronEngine):
+@@ -1400,13 +1422,14 @@ class MegatronEngineWithLMHead(MegatronEngine):
+                 if batch_num_tokens > 0:
+                     mtp_loss_normalization_factor = routed_num_tokens / batch_num_tokens
+ 
++            hf_config = self.model_config.hf_config
+             output = forward_fn(
+                 model,
+                 input_ids,
                  multi_modal_inputs,
                  logits_processor=logits_processor,
                  logits_processor_args=logits_processor_args,
 -                vision_model=hasattr(self.model_config.hf_config, "vision_config"),
-+                vision_model=(
-+                    hasattr(self.model_config.hf_config, "vision_config")
-+                    or (getattr(self.model_config.hf_config, "model_type", None) == "deepseek_v4"
-+                        and getattr(self.model_config.hf_config, "vision_dim", None) is not None)
-+                ),
++                vision_model=hasattr(hf_config, "vision_config") or _is_dsv4_vision(hf_config),
                  pad_token_id=self.model_config.tokenizer.pad_token_id,
                  data_format=data_format,
                  mtp_enable_train=self.model_config.mtp.enable and self.model_config.mtp.enable_train,
-diff --git a/verl/workers/rollout/vllm_rollout/utils.py b/verl/workers/rollout/vllm_rollout/utils.py
-index 9677c13..06c415e 100644
---- a/verl/workers/rollout/vllm_rollout/utils.py
-+++ b/verl/workers/rollout/vllm_rollout/utils.py
-@@ -278,6 +278,12 @@ class vLLMColocateWorkerExtension:
-             for model in self._iter_all_models():
-                 restore_moe_expert_maps(model)
- 
-+        # Ascend inference transposes expert weights; loaders need checkpoint layout.
-+        if hasattr(self.model_runner, "_vision_rl") and not (peft_config and base_sync_done):
-+            from vllm_ascend.models.deepseek_v4.expert_layout import restore_expert_checkpoint_layout
-+
-+            restore_expert_checkpoint_layout(self._iter_all_models())
-+
-         if peft_config and base_sync_done:
-             # Remove the old LoRA before the new one arrives (applied after is_last below).
-             self.remove_lora(VLLM_LORA_INT_ID)
-@@ -359,6 +365,11 @@ class vLLMColocateWorkerExtension:
-             with fold_unquantized_moe_params(staged_moe_layers):
-                 for model, model_config in self._iter_all_models_with_config():
-                     process_weights_after_loading(model, model_config, self.device)
-+        if hasattr(self.model_runner, "_vision_rl"):
-+            from vllm_ascend.models.deepseek_v4.rl_lifecycle import weights_loaded
-+
-+            weights_loaded(self.model_runner)
-+
- 
-     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
-         """Apply buffer updates to the main model and any synced MTP drafter.

@@ -12,8 +12,9 @@ def compute_score(data_source, solution_str, ground_truth, extra_info=None, **kw
         matches = re.findall(r"\\boxed\{\s*(\d+)\s*\}", answer)
     if matches:
         prediction = matches[-1]
-    elif re.fullmatch(r"\d+[.!]?", answer):
-        prediction = answer.rstrip(".!")
     else:
-        return 0.0
+        matches = re.findall(r"(?<!\w)-?\d+(?!\w)", answer)
+        if len(matches) != 1:
+            return 0.0
+        prediction = matches[0]
     return float(int(prediction) == int(ground_truth))
