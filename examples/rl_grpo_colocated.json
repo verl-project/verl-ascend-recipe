@@ -1,0 +1,8 @@
+{
+  "cluster":{"devices":8,"capacity_gib":32,"runtime_gib":0.5,"reserve_overhead":0.05},
+  "actor":{"devices":[0,1,2,3,4,5,6,7],"config":"dense.json","residency":"active","forward_micro_batch":2},
+  "reference":{"devices":[0,1,2,3,4,5,6,7],"config":"dense.json","residency":"active","forward_micro_batch":2},
+  "rollout":{"devices":[0,1,2,3,4,5,6,7],"tp":2,"pp":1,"cache_mode":"budget","memory_utilization":0.65,"weight_residency":"active","free_cache_engine":true,"max_num_seqs":8},
+  "workload":{"prompts":8,"responses_per_prompt":4,"prompt_tokens":1024,"response_tokens":1024,"steps":2,"actor_minibatch":16},
+  "workflow":{"algorithm":"grpo","mode":"sync","use_reference":true,"reward_type":"rule","parameter_sync_step":1,"checkpoint_every":2,"validation_every":2}
+}

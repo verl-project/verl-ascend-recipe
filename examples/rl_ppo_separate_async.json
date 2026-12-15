@@ -1,0 +1,10 @@
+{
+  "cluster":{"devices":16,"capacity_gib":32},
+  "actor":{"devices":[0,1,2,3,4,5,6,7],"config":"dense.json","residency":"always","forward_micro_batch":2},
+  "reference":{"devices":[0,1,2,3,4,5,6,7],"config":"dense.json","residency":"active","forward_micro_batch":2},
+  "critic":{"devices":[0,1,2,3,4,5,6,7],"config":"dense.json","residency":"active","value_head":true},
+  "reward":{"devices":[0,1,2,3,4,5,6,7],"config":"dense.json","residency":"active","value_head":true},
+  "rollout":{"devices":[8,9,10,11,12,13,14,15],"tp":2,"pp":2,"cache_mode":"demand","memory_utilization":0.85,"weight_residency":"always","free_cache_engine":false,"max_num_seqs":8},
+  "workload":{"prompts":8,"responses_per_prompt":2,"prompt_tokens":1024,"response_tokens":1024,"response_lengths":[128,256,512,1024],"steps":3,"actor_minibatch":8,"critic_minibatch":8},
+  "workflow":{"algorithm":"ppo","mode":"separate_async","use_reference":true,"reward_type":"model","parameter_sync_step":2,"queue_batches":2}
+}

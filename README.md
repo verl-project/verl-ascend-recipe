@@ -1,10 +1,34 @@
-# FSDPTurbo Memory Estimator (Python prototype)
+# verl RL显存估算框架
 
-独立、可运行、无 PyTorch/NPU 依赖的显存分析原型。以参数布局、Storage
-生命周期和抽象时序为基础，对 Native / Custom FSDP 进行不同的调度近似。
-**不是官方实现、实测 profiler 或经过校准的容量承诺。** 目前没有修改原始 GitCode 仓库。
+按物理卡估算verl的GRPO和PPO工作流显存，覆盖rollout、参考与奖励模型打分、actor/critic更新、权重同步和checkpoint。训练阶段复用FSDPTurbo显存模型，可单独运行。估算器使用抽象时序，核心只依赖Python标准库。
 
-## 快速开始
+## verl工作流估算
+
+在仓库根目录运行以下两个配置。安装本项目后，也可使用 `verl-memory` 命令。
+
+```bash
+python -m memory_estimator.rl examples/rl_grpo_colocated.json --output grpo.json --timeline grpo_timeline.csv --stages grpo_stages.csv
+python -m memory_estimator.rl examples/rl_ppo_separate_async.json --output ppo.json --timeline ppo_timeline.csv --stages ppo_stages.csv
+```
+
+GRPO示例使用共卡同步调度，PPO示例使用分卡异步rollout。两个示例的资源规模和KV容量策略各自独立，适合验证配置和输出格式。
+
+- `cluster` 配置设备数量、单卡容量、分配对齐和运行时预留。`actor`、`reference`、`critic`、`reward` 的 `devices` 映射到同一套物理卡编号，`config` 可以内嵌训练配置或引用同目录下的配置文件。同卡角色按存储生命周期叠加。
+- `rollout` 配置TP/PP/EP、权重与KV精度、并发、Paged KV、缓存释放和图/工作区。`cache_mode` 支持需求、预算和固定容量三种模式。模型标签可选vLLM或SGLang，两者共用分析公式。
+- `workflow` 控制阶段、规则/远端/本地奖励、优化器驻留、权重同步频率和桶大小、checkpoint与验证。`separate_async` 在独立设备池上模拟有界队列和权重版本滞后。`colocate_async` 使用阶段切换近似。`workload` 提供样本数、响应长度分布及minibatch参数。
+- `device_results` 和 `stage_device_peaks` 展示逐卡、逐阶段归因。`stage_peaks` 汇总阶段内的最重卡。`controller_host_peak_bytes` 单独统计控制器轨迹队列。`feasible_candidate` 同时检查单卡容量和rollout缓存预算。
+
+```python
+from memory_estimator.rl import RLMemoryEstimator, load_rl_config
+
+report = RLMemoryEstimator(load_rl_config("examples/rl_grpo_colocated.json")).estimate()
+print(report["worst_device"], report["peak_device_estimate_bytes"] / 2**30)
+print(report["feasible_candidate"], report["stage_peaks"])
+```
+
+`rl/config.py` 定义独立的估算清单。实际verl Hydra配置需要映射到上述字段。阶段时长为抽象tick，可用 `stage_durations` 覆盖。当前估算覆盖已配置的训练和推理驻留，实际动态packing、Ray数据复制、异步通信竞争和设备工作区需用运行时采样校准。
+
+## 独立训练估算
 
 Python 3.10+，JSON 配置不需要第三方依赖。
 
@@ -57,6 +81,7 @@ print(s["results"][:3])
 | `profiler/` | 接入NPU内存计数器、读取标准化JSON快照、对照预测与实测峰值 |
 | `search/` | 按估计设备容量扫描并行策略 |
 | `tests/` | CPU单元测试与示例回归 |
+| `rl/` | verl角色和设备配置、rollout缓存、工作流调度及逐卡峰值 |
 | `estimator.py` | 组装逐rank训练时序、峰值归因和报告 |
 | `__main__.py` | CLI和JSON/CSV导出 |
 

@@ -37,7 +37,8 @@ class MemoryEstimator:
     def __init__(self, config: Config):
         self.c = config.validate()
 
-    def estimate_rank(self, rank, include_timeline=True):
+    def estimate_rank(self, rank, include_timeline=True, *, return_events=False):
+        """Estimate one rank, or return its storage events for workflow composition."""
         c = self.c
         m, p, t, o, h = c.model, c.parallel, c.training, c.memory, c.hardware
         groups = group_layouts(c, rank)
@@ -240,6 +241,8 @@ class MemoryEstimator:
         parameter_grad_size = total_param + sum(group.local * grad for group in stat.values())
         schedule_staging(put, o, total_optim, parameter_grad_size, opt_at)
         workspace.schedule_optimizer(put, h.workspace_bytes, opt_at)
+        if return_events:
+            return tl
         result = tl.sweep(include_timeline)
         result.update(
             rank=rank, mesh=mesh.coords(rank), groups=group_info, **capacity_metrics(result["peak_allocated_bytes"], h)
@@ -274,6 +277,8 @@ class MemoryEstimator:
         if include_timeline:
             peak = self.estimate_rank(peak["rank"], True)
         config = asdict(self.c)
+        if self.c.model.output_head == "lm":
+            config["model"].pop("output_head")
         extended_attention = uses_attention_model(self.c)
         if not extended_attention:
             config["model"].pop("attention_layers")
