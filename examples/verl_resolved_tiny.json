@@ -1,0 +1,17 @@
+{
+  "trainer": {"nnodes": 1, "n_gpus_per_node": 2, "use_v1": true, "v1": {"trainer_mode": "sync"}},
+  "algorithm": {"adv_estimator": "grpo"},
+  "data": {"train_batch_size": 4, "max_prompt_length": 64, "max_response_length": 32},
+  "actor_rollout_ref": {
+    "hybrid_engine": true,
+    "model": {"path": "tiny-local-example", "use_remove_padding": true},
+    "actor": {
+      "strategy": "fsdp2", "ppo_mini_batch_size": 4, "ppo_micro_batch_size_per_gpu": 2,
+      "fsdp_config": {"fsdp_size": 2, "model_dtype": "bf16"}
+    },
+    "rollout": {
+      "name": "vllm", "n": 2, "tensor_model_parallel_size": 2,
+      "max_num_seqs": 2, "max_num_batched_tokens": 64, "enable_chunked_prefill": true
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "cluster": {"capacity_gib": 16},
+  "model_paths": {"tiny-local-example": "hf_tiny_config.json"},
+  "response_lengths": [8, 24],
+  "steps": 2
+}

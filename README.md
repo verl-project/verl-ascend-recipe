@@ -75,6 +75,10 @@ CLI 也接受 `--measurements`，内容为含 `name`、`step`、`device`、`allo
 
 分池模式可用 `--search rates.json`。输入每张训练卡的 `train_tokens_per_second_per_device`、每个 rollout replica 的 `prefill_tokens_per_second_per_replica` 和 `decode_tokens_per_second_per_replica`，以及其他阶段的时间换算 `seconds_per_tick`。可用 `actor_counts` 限定候选卡数。报告给出有效配置、显存与吞吐的 Pareto 前沿，以及无法放置或容量不足的候选。速率应来自对应软硬件与模型实测。
 
+## 用实际 verl 配置估算
+
+`python -m memory_estimator.verl_adapter` 读取已解析的 verl v1 Hydra 配置，可同时检查 verl/FSDPTurbo 源码锚点、消费 worker 观测、计算事件关键路径并搜索候选配置。详见 [集成与部署](INTEGRATION_DESIGN.md)、[源码映射](VERL_SOURCE_MAPPING.md) 和 [验证报告](VALIDATION_REPORT.md)。
+
 ## 独立训练估算
 
 Python 3.10+，JSON 配置不需要第三方依赖。
