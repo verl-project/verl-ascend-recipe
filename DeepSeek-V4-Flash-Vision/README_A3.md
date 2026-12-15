@@ -1,13 +1,19 @@
 # DeepSeek V4 Flash Vision on Ascend A3
 
-在四台 Atlas A3（共 64 个逻辑 NPU）上，用 Megatron Actor 和 vLLM V1 Rollout 对完整 BF16 模型（43 层、256 个 routed experts）做 GRPO 训练。[run_A3.sh](run_A3.sh) 默认运行 CountBenchQA 3 步。两套训练配置共用 Actor TP1 / PP4 / DP16 / EP16 / CP1，采用原生 Attention 和 THD 输入。
+在四台 Atlas A3（共 64 个逻辑 NPU）上，用 Megatron Actor 和 vLLM Rollout 对完整 BF16 模型（43 层、256 个 routed experts）做 GRPO 训练。[run_A3.sh](run_A3.sh) 默认运行 CountBenchQA 3 步。两套训练配置共用 Actor TP1 / PP4 / DP16 / EP16 / CP1，采用原生 Attention 和 THD 输入。
 
 | 配置 | Rollout | 显存利用率参数 | 训练步数 |
 | --- | --- | --- | --- |
 | 脚本默认值 | TP8 / DP8 / EP64 | 0.75 | CountBenchQA 3 步 |
 | [两阶段示例](#tp4-dp16) | TP4 / DP16 / EP64 | 0.60 | CountBenchQA 50 步，Geometry3K 从初始权重另跑 300 步 |
 
-四机实验结果见 [Geometry3K 100 步训练曲线](#geometry3k-100-步)。
+默认使用 Model Runner V1。要复现 [V2 四机配置](#model-runner-v2)，在头节点执行下列命令后运行 [TP4 DP16](#tp4-dp16) 的 Geometry3K 示例。脚本会将开关同步给 Ray Worker。切回 V1 时设置 `VLLM_USE_V2_MODEL_RUNNER=0` 并重新启动训练进程。
+
+```bash
+export VLLM_USE_V2_MODEL_RUNNER=1 ROLLOUT_MAX_NUM_SEQS=32
+```
+
+V1 四机实验结果见 [Geometry3K 100 步训练曲线](#geometry3k-100-步)。
 
 每步 64 个 prompt，每个采样 8 次。prompt 和 response 各限 1024 个 token，遇到 EOS 正常结束。默认使用 Graph（`FULL_DECODE_ONLY`），各 rank 协商实际执行尺寸。要使用 Eager，在启动前设置 `export ROLLOUT_ENFORCE_EAGER=True`。
 
@@ -47,7 +53,7 @@ export RECIPE=/path/to/verl-ascend-recipe/DeepSeek-V4-Flash-Vision
 export MODEL_PATH=/models/DeepSeek-V4-Flash-Vision-Exp-bf16
 ```
 
-每份独立源码执行一次。共享目录只需执行一次。以下命令先检查全部五份补丁，再依次应用。
+每份独立源码执行一次。共享目录只需执行一次。以下命令先检查全部六份补丁，再依次应用。
 
 ```bash
 python3 - <<'PY'
@@ -139,17 +145,20 @@ DATA_DIR=/datasets/geometry3k DSV4_PERF_DIR=/logs/dsv4/geometry3k \
 
 ## 补丁范围
 
-固定版本需要五份补丁。前三份分别处理训练流程、Actor 和 Rollout，后两份是[独立的运行时修复](patch/prerequisites/README_A3.md)。vLLM、Megatron Bridge 和 TransferQueue 沿用固定版本。各补丁的基线和 SHA-256 见 [manifest](patch/manifest_A3.json)。
+两种 Runner 共用六份补丁，其中 vLLM 补丁只作用于 V2。Megatron Core 和 TransformerEngine NPU 的补丁是[独立的运行时修复](patch/prerequisites/README_A3.md)。Megatron Bridge 和 TransferQueue 沿用固定版本。各补丁的基线和 SHA-256 见 [manifest](patch/manifest_A3.json)。
 
 | 补丁 | 解决的问题 | 具体处理 |
 | --- | --- | --- |
-| [verl_A3.patch](patch/verl_A3.patch) · 9 个文件 | 多图输入可能丢失占位符，Actor 可能选到文本模型或使用错位的图片索引 | 使用配套 processor 和 Vision provider，保留 V4 的 EOS 规则。按实际送入 Actor 的 token 排列构造图像记录。 |
+| [verl_A3.patch](patch/verl_A3.patch) · 10 个文件 | 多图输入可能丢失占位符，Actor 可能选到文本模型或使用错位的图片索引 | 使用配套 processor 和 Vision provider，保留 V4 的 EOS 规则。按实际送入 Actor 的 token 排列构造图像记录。 |
 | verl · 参数卸载与更新前检查 | 大块锁页备份可能失败。跳过独立重算会让一致性检查失效 | NPU Vision 训练使用可分页的 Actor 参数备份。要求 Rollout 提供采样 logprob、Actor 独立重算，更新前检查掩码、形状、有限值和概率误差。 |
+| verl · 权重同步 | 按桶加载时才恢复专家权重布局会晚于 IPC 准备阶段，且每桶都会重复遍历模型 | 每次同步在分桶前用转置视图恢复一次布局。缓存 BF16 参数映射，后续更新仍读取当前权重。 |
 | [mindspeed-bridge_A3.patch](patch/mindspeed-bridge_A3.patch) · 8 个文件 | 纯文本因果窗口会遮住图像内后续 token，打包后的图像位置也可能错位 | 校验图像块、网格与 patch 的对应关系，在文档边界内生成图像双向注意力窗口。视觉塔采用与 Rollout 一致的 BSND v3 Attention。 |
 | MindSpeed-Bridge · MoE 路由 | 图像 token 需要视觉偏置。PP4 交错反向重算可能取到另一批 token 的 ID | 从 checkpoint 加载 FP32 `bias_vl`，区分文本和图像路由。把 ID 与各 micro-batch 的 THD 元数据绑定，反向重算时恢复。 |
-| [vllm-ascend_A3.patch](patch/vllm-ascend_A3.patch) · 12 个文件 | 重复展开图片或让分块预填充切入图像，会改变可见上下文 | 识别已展开的图像块，同步和异步调度时保持双向区间完整。ratio-4 prefill 只重算可见范围超出原滑窗的行，复用压缩 key。 |
+| [vllm-ascend_A3.patch](patch/vllm-ascend_A3.patch) · 15 个文件 | 重复展开图片或让分块预填充切入图像，会改变可见上下文 | 识别已展开的图像块，同步和异步调度时保持双向区间完整。ratio-4 prefill 只重算可见范围超出原滑窗的行，复用压缩 key。 |
 | vLLM-Ascend · 数值与 Graph | 两端视觉算子、TP 求和、矩阵形状及物理页顺序都会影响结果。EP 内各 rank 还需要一致的执行模式 | 对齐 RoPE、RMSNorm、Attention 和 SwiGLU。`wo_b` 仅 TP 求和用 FP32，小投影补至 16 行后切回。按逻辑顺序映射 C4 页，并汇总 TP/DP 工作量与 Graph 模式。 |
-| vLLM-Ascend · 卸载与同步 | Rollout 休眠时整份锁页备份占用过大，更新后推理态专家权重轴序与 checkpoint 不同 | 使用可分页备份和可复用的 16 MiB 锁页缓冲。沿用上游 verl IPC，加载器用转置视图恢复布局，仅跳过目标不存在的 `tid2eid` 缓冲。 |
+| vLLM-Ascend · 卸载与同步 | Rollout 休眠时整份锁页备份占用过大，更新后推理态专家权重轴序与 checkpoint 不同 | 使用可分页备份和可复用的 16 MiB 锁页缓冲。重载时仅跳过目标不存在的 `tid2eid` 缓冲。 |
+| vLLM-Ascend · V2 | V2 的请求和页表接口与 V1 不同 | 从编码器缓存恢复去除前导填充后的图像区间，传入注意力元数据。在写入 V2 页表前检查物理页号。 |
+| [vllm_A3.patch](patch/vllm_A3.patch) · 1 个文件 | V2 下同一 EP 组可能选择不同的 Graph 模式 | 先在 TP 组内取共同支持的模式，再由代表 rank 在 DP 组内交换批次信息并广播。仅在 `DSV4_VISION_RL=1` 时启用。 |
 | [megatron-lm_A3.patch](patch/prerequisites/megatron-lm_A3.patch) · 1 个文件 | 优化器卸载时，即使传入 `pin_cpu_params=False` 仍会锁页 | 复制参数后按已有开关决定是否锁页。默认开启行为和优化器算法保持不变。 |
 | [transformer-engine-npu_A3.patch](patch/prerequisites/transformer-engine-npu_A3.patch) · 1 个文件 | EP 分发后某个专家可能分到零个 token，空输入可能触发分组矩阵乘故障 | 按分组类型返回正确形状和 dtype 的空张量或零张量，跳过空的权重梯度累加。非空输入走原路径。 |
 
@@ -188,9 +197,15 @@ DATA_DIR=/datasets/geometry3k DSV4_PERF_DIR=/logs/dsv4/geometry3k \
 
 要按相同步数和并发启动，请在[两阶段示例](#tp4-dp16)的 Geometry3K 命令中设置 `ROLLOUT_MAX_NUM_SEQS=32`，将 `trainer.total_training_steps=300` 改为 `trainer.total_training_steps=100`。
 
+上述 V1 训练使用的实验代码含额外的 Ray 元数据传输、MoE D2H 和路由改动，权重重载实现也与当前补丁有差异。
+
+### Model Runner V2
+
+四台 A3 上使用 Geometry3K、Actor CP1、Rollout TP4 / DP16 / EP64、每个 DP 并发 32、显存利用率参数 0.60 和 `FULL_DECODE_ONLY`。前 7 步均完成了权重同步，最大单步概率 MAE 为 0.007202，最低 Pearson 相关系数为 0.996516，平均训练 reward 为 0.55823。这段记录用于验证连续更新，尚不足以判断收敛或性能提升。
+
 ### 当前补丁的验证范围
 
-上述训练使用的实验代码含额外的 Ray 元数据传输、MoE D2H 和路由改动，权重重载实现也与当前补丁有差异。当前五份补丁已通过应用、回退及 CPU 测试，仍需在四机上复核固定轨迹的训推误差、更新后权重同步、实际 Graph replay 和吞吐。
+六份补丁已通过应用、回退及 CPU 测试。固定轨迹复核、实际 Graph replay 和吞吐对比仍待验证。
 
 CPU 用例覆盖相邻图片、同步和异步调度、PP 重算、C4 页表容量（16、24、32）与越界、分块拷贝、空专家、两桶权重同步及更新前异常检查。启动模拟覆盖 Graph、Eager、命令行覆盖和错误返回。此前在 A3 头节点用并发 16 预览了 verl 配置，检查了两套数据、评分函数、processor、256 专家的 Vision provider 和 Ascend 扩展导入。
 

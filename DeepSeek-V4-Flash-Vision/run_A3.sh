@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GRPO | DeepSeek-V4-Flash-Vision | Megatron training | vLLM V1 Eager/Graph | Ascend A3 NPU
+# GRPO | DeepSeek-V4-Flash-Vision | Megatron training | vLLM Model Runner V1/V2 Eager/Graph | Ascend A3 NPU
 # Four nodes, 16 NPUs per node; actor TP1/PP4/EP16, rollout TP8/DP8/EP64.
 # Apply dependency patches from patch/manifest_A3.json and prepare CANN on all four nodes.
 # Start Ray first; use the same absolute source/model/data paths on every node.
@@ -16,7 +16,11 @@ export DSV4_VISION_RL=1
 
 export OMP_NUM_THREADS=1 PYTHONHASHSEED=0
 export VERL_USE_MEGATRON_ADAPTOR=enabled MINDSPEED_BRIDGE_AUTOREG_MODE=on
-export VLLM_USE_V2_MODEL_RUNNER=0
+export VLLM_USE_V2_MODEL_RUNNER="${VLLM_USE_V2_MODEL_RUNNER:-0}"
+case "$VLLM_USE_V2_MODEL_RUNNER" in
+    0|1) ;;
+    *) printf 'VLLM_USE_V2_MODEL_RUNNER must be 0 or 1\n' >&2; exit 2 ;;
+esac
 export TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT=600 TQ_NUM_THREADS=8
 
 # Select the execution mode before engine creation; do not toggle a live engine.
@@ -180,7 +184,7 @@ RAY_ENV=(
     VERL_USE_MEGATRON_ADAPTOR=enabled
     'MINDSPEED_BRIDGE_AUTOREG_MODE="on"'
     "DSV4_PROCESSOR_DIR=\"${DSV4_PROCESSOR_DIR}\""
-    'VLLM_USE_V2_MODEL_RUNNER="0"'
+    "VLLM_USE_V2_MODEL_RUNNER=\"${VLLM_USE_V2_MODEL_RUNNER}\""
     'DSV4_VISION_RL="1"'
     'VLLM_USE_V1="1"'
     'VLLM_RANDOMIZE_DP_DUMMY_INPUTS="1"'

@@ -165,10 +165,10 @@ index 70bdbc3..c44cfe1 100644
      def use_allocation_tag(self, tag: str):
 diff --git a/vllm_ascend/models/deepseek_v4/c4_pages.py b/vllm_ascend/models/deepseek_v4/c4_pages.py
 new file mode 100644
-index 0000000..3c65dd5
+index 0000000..0b789d9
 --- /dev/null
 +++ b/vllm_ascend/models/deepseek_v4/c4_pages.py
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,96 @@
 +"""C4 page candidate with bounds checked before native host-table submission."""
 +from dataclasses import replace
 +
@@ -218,7 +218,26 @@ index 0000000..3c65dd5
 +    tables._vision_page_count = None
 +
 +
++def install_v2_table_guard(runner):
++    tables = runner.block_tables
++    page_count = runner.kv_cache_config.num_blocks
++    assert page_count > 0 and all(n == 1 for n in tables.blocks_per_kv_block)
++    append = tables.append_block_ids
++
++    def checked_append(req_index, new_block_ids, overwrite):
++        assert all(-1 <= page < page_count for group in new_block_ids for page in group)
++        append(req_index, new_block_ids, overwrite)
++
++    tables.append_block_ids = checked_append
++    tables._vision_page_count = page_count
++
++
 +def checked_page_count(runner, cache, table):
++    if runner.vllm_config.use_v2_model_runner:
++        tables = runner.block_tables
++        assert any(table.data_ptr() == t.data_ptr() and table.stride() == t.stride()
++                   for t in tables.input_block_tables)
++        return tables._vision_page_count
 +    tables = runner.input_batch.block_table
 +    assert tables._vision_page_count is not None
 +    pointer = table.untyped_storage().data_ptr()
@@ -324,18 +343,10 @@ index 84da0a1..cd964e8 100644
              token_ids,
              mm_prompt_updates,
 diff --git a/vllm_ascend/models/deepseek_v4/model.py b/vllm_ascend/models/deepseek_v4/model.py
-index 298f739..f22a66a 100644
+index 298f739..d54b7a7 100644
 --- a/vllm_ascend/models/deepseek_v4/model.py
 +++ b/vllm_ascend/models/deepseek_v4/model.py
-@@ -24,6 +24,7 @@
- # limitations under the License.
- #
- import math
-+import os
- import typing
- from collections.abc import Callable, Iterable
- from itertools import islice
-@@ -41,6 +42,7 @@ from vllm.distributed import (
+@@ -41,6 +41,7 @@ from vllm.distributed import (
      get_pp_group,
      get_tensor_model_parallel_rank,
      get_tensor_model_parallel_world_size,
@@ -343,7 +354,7 @@ index 298f739..f22a66a 100644
  )
  from vllm.distributed.utils import get_pp_indices
  from vllm.forward_context import get_forward_context, is_forward_context_available
-@@ -461,6 +463,23 @@ def _get_llama_4_scaling(
+@@ -461,6 +462,23 @@ def _get_llama_4_scaling(
      return scaling[..., None, None]
  
  
@@ -367,7 +378,7 @@ index 298f739..f22a66a 100644
  class DeepseekV4Attention(nn.Module):
      def __init__(
          self,
-@@ -538,7 +557,7 @@ class DeepseekV4Attention(nn.Module):
+@@ -538,7 +556,7 @@ class DeepseekV4Attention(nn.Module):
          # npu_transpose_batchmatmul / npu_transpose_quant_batchmatmul,
          # so the weight must remain ND.
          self.wo_a.skip_weight_nz_conversion = True
@@ -376,18 +387,7 @@ index 298f739..f22a66a 100644
              self.n_groups * config.o_lora_rank,
              self.dim,
              bias=False,
-@@ -1139,6 +1158,10 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
-         self.model._set_aux_hidden_state_layers(layers)
- 
-     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-+        if getattr(self.config, "vision_dim", None) is not None and os.environ.get("DSV4_VISION_RL") == "1":
-+            from .rl_lifecycle import restore_expert_checkpoint_layout
-+
-+            restore_expert_checkpoint_layout(self)
-         rocm_aiter_moe_shared_expert_enabled = rocm_aiter_ops.is_fusion_moe_shared_experts_enabled()
-         rocm_aiter_moe_shared_expert_enabled = getattr(get_ascend_config(), "mix_placement", False)
-         stacked_params_mapping = [
-@@ -1217,6 +1240,10 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+@@ -1217,6 +1235,10 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
              if name.endswith(".gate.e_score_correction_bias") and name not in params_dict:
                  continue
  
@@ -714,6 +714,65 @@ index 30c7697..ea3b562 100644
          if self.sparse_kv_offload_enabled:
              self.sparse_kv_offload_manager = init_sparse_kv_offload_manager(
                  self.vllm_config,
+diff --git a/vllm_ascend/worker/v2/attn_utils.py b/vllm_ascend/worker/v2/attn_utils.py
+index 4f71e53..9891d9f 100644
+--- a/vllm_ascend/worker/v2/attn_utils.py
++++ b/vllm_ascend/worker/v2/attn_utils.py
+@@ -407,6 +407,7 @@ def build_attn_metadata(
+     copy_sfa_draft_index: int | None = None,
+     copy_sfa_restore_tails: bool = False,
+     draft_layer_names: set[str] | None = None,
++    mm_req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None,
+ ) -> dict[str, Any]:
+     """Build attention metadata for Ascend NPUs."""
+     if skip_ring_state_update is None:
+@@ -510,6 +511,7 @@ def build_attn_metadata(
+             is_prefilling,
+         )
+         common_attn_metadata = AscendCommonAttentionMetadata(
++            mm_req_doc_ranges=mm_req_doc_ranges,
+             query_start_loc=query_start_loc_gpu,
+             query_start_loc_cpu=query_start_loc_cpu,
+             seq_lens_cpu=seq_lens_cpu,
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+index dad8f81..7b7085f 100644
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -458,6 +458,10 @@ class NPUModelRunner(GPUModelRunner):
+                 kv_cache_config,
+                 kv_cache_allocation_context=kv_cache_allocation_context,
+             )
++            if getattr(self, "_vision_rl", False):
++                from vllm_ascend.models.deepseek_v4.c4_pages import install_v2_table_guard
++
++                install_v2_table_guard(self)
+             self._uses_flashmla = any(
+                 getattr(group.get_metadata_builder(0), "flashmla_state", None) is not None
+                 for groups in self.attn_groups
+diff --git a/vllm_ascend/worker/v2/model_states/default.py b/vllm_ascend/worker/v2/model_states/default.py
+index 0784c40..f763924 100644
+--- a/vllm_ascend/worker/v2/model_states/default.py
++++ b/vllm_ascend/worker/v2/model_states/default.py
+@@ -284,7 +284,19 @@ class AscendModelState(DefaultModelState):
+         build_metadata: Callable[..., Any] = build_attn_metadata
+         if self.device_metadata is not None:
+             build_metadata = partial(self.device_metadata.run_build, build_attn_metadata)
++        mm_ranges = None
++        if self.encoder_cache is not None and self.model_config.is_mm_prefix_lm and not input_batch.is_dummy:
++            modulus = getattr(self.model_config.hf_text_config, "mm_prefix_span_leading_pad_modulus", 0)
++            if modulus:
++                mm_ranges = {}
++                for i, req_id in enumerate(input_batch.req_ids[:num_actual_reqs]):
++                    for feature in self.encoder_cache.mm_features.get(req_id, ()):
++                        if feature.modality == "image":
++                            pos = feature.mm_position
++                            start = pos.offset + modulus - 1 - pos.offset % modulus
++                            mm_ranges.setdefault(i, []).append((start, pos.offset + pos.length - 1))
+         self.attn_metadata = build_metadata(
++            mm_req_doc_ranges=mm_ranges,
+             attn_groups=attn_groups,
+             num_reqs=num_reqs,
+             num_actual_reqs=num_actual_reqs,
 diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
 index 670a0ba..dde2a5e 100644
 --- a/vllm_ascend/worker/worker.py

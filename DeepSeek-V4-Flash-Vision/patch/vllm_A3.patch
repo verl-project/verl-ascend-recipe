@@ -1,0 +1,44 @@
+diff --git a/vllm/v1/worker/gpu/dp_utils.py b/vllm/v1/worker/gpu/dp_utils.py
+index 80309bc..d515acf 100644
+--- a/vllm/v1/worker/gpu/dp_utils.py
++++ b/vllm/v1/worker/gpu/dp_utils.py
+@@ -1,16 +1,17 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from __future__ import annotations
+
++import os
+ from dataclasses import dataclass, replace
+
+ import torch
+ import torch.distributed as dist
+
+ from vllm.config import ParallelConfig
+ from vllm.config.compilation import CUDAGraphMode
+-from vllm.distributed.parallel_state import get_dp_group
++from vllm.distributed.parallel_state import get_dp_group, get_tp_group
+ from vllm.v1.worker.dp_utils import should_skip_dp_coordination
+ from vllm.v1.worker.gpu.cudagraph_utils import (
+     BatchExecutionDescriptor,
+     CudaGraphManager,
+@@ -73,8 +74,20 @@ def sync_cudagraph_and_dp_padding(
+     tensor[4][dp_rank] = int(allow_ubatching)
+     tensor[5][dp_rank] = num_reqs
+     if should_skip_dp_coordination():
+         tensor[:] = tensor[:, dp_rank, None].clone()
++    elif os.environ.get("DSV4_VISION_RL") == "1":
++        # TP ranks share a scheduler batch. Agree on the least permissive
++        # graph mode locally and exchange just one descriptor per DP rank.
++        tp, dp = get_tp_group(), get_dp_group()
++        dist.reduce(tensor[1], dst=tp.ranks[0], op=dist.ReduceOp.MIN, group=tp.cpu_group)
++        if tp.rank_in_group == 0:
++            gathered = [torch.empty_like(tensor) for _ in range(dp_size)] if dp_rank == 0 else None
++            dist.gather(tensor, gathered, dst=dp.ranks[0], group=group)
++            if gathered is not None:
++                torch.sum(torch.stack(gathered), dim=0, dtype=tensor.dtype, out=tensor)
++            dist.broadcast(tensor, src=dp.ranks[0], group=group)
++        dist.broadcast(tensor, src=tp.ranks[0], group=tp.cpu_group)
+     else:
+         dist.all_reduce(tensor, group=group)
+
+     num_tokens_across_dp = tensor[0]

@@ -334,7 +334,7 @@ index 65f528b..51a537a 100644
          # TODO(haibin.lin): try-catch should be removed after adding transformer version req to setup.py to avoid
          # silent failure
 diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/engine/megatron/transformer_impl.py
-index fe7a356..fd762fe 100644
+index fe7a356..c97c849 100644
 --- a/verl/workers/engine/megatron/transformer_impl.py
 +++ b/verl/workers/engine/megatron/transformer_impl.py
 @@ -86,6 +86,10 @@ logger = logging.getLogger(__file__)
@@ -375,20 +375,24 @@ index fe7a356..fd762fe 100644
  
          # Match verl implementation (need variable_seq_lengths)
          from megatron.core.transformer.enums import AttnBackend
-@@ -1017,6 +1033,12 @@ class MegatronEngine(BaseEngine):
-         """Cache static export tasks while preserving Bridge's specialized FP8 task planning."""
+@@ -1018,7 +1034,15 @@ class MegatronEngine(BaseEngine):
          if getattr(self.bridge, "export_weight_dtype", None) == "fp8":
              return None
-+        # Config-only bridges build export tasks from the HF config.
-+        from transformers import PretrainedConfig
-+
-+        if isinstance(self.bridge.hf_pretrained, PretrainedConfig) and _is_dsv4_vision(self.model_config.hf_config):
-+            return None
-+
          if self._hf_export_tasks is None:
-             self._hf_export_tasks = self.bridge.get_conversion_tasks(self.module)
+-            self._hf_export_tasks = self.bridge.get_conversion_tasks(self.module)
++            from transformers import PretrainedConfig
++
++            hf = self.bridge.hf_pretrained
++            if isinstance(hf, PretrainedConfig) and _is_dsv4_vision(self.model_config.hf_config):
++                # Config-only bridges cannot use get_conversion_tasks. Cache the
++                # same parameter mappings that export_hf_weights builds on demand.
++                self._hf_export_tasks = self.bridge._model_bridge.build_conversion_tasks(hf, self.module)
++            else:
++                self._hf_export_tasks = self.bridge.get_conversion_tasks(self.module)
          return self._hf_export_tasks
-@@ -1400,13 +1422,14 @@ class MegatronEngineWithLMHead(MegatronEngine):
+
+     def get_per_tensor_param(self, base_sync_done=False, **kwargs):
+@@ -1400,13 +1424,14 @@ class MegatronEngineWithLMHead(MegatronEngine):
                  if batch_num_tokens > 0:
                      mtp_loss_normalization_factor = routed_num_tokens / batch_num_tokens
  
@@ -404,3 +408,18 @@ index fe7a356..fd762fe 100644
                  pad_token_id=self.model_config.tokenizer.pad_token_id,
                  data_format=data_format,
                  mtp_enable_train=self.model_config.mtp.enable and self.model_config.mtp.enable_train,
+diff --git a/verl/workers/rollout/vllm_rollout/utils.py b/verl/workers/rollout/vllm_rollout/utils.py
+index 9677c13..f5f076f 100644
+--- a/verl/workers/rollout/vllm_rollout/utils.py
++++ b/verl/workers/rollout/vllm_rollout/utils.py
+@@ -289,6 +289,10 @@ class vLLMColocateWorkerExtension:
+         else:
+             # TODO(wuxibin): not need anymore for newer vllm version.
+             for model in self._iter_all_models():
++                if getattr(self.model_runner, "_vision_rl", False):
++                    from vllm_ascend.models.deepseek_v4.rl_lifecycle import restore_expert_checkpoint_layout
++
++                    restore_expert_checkpoint_layout(model)
+                 patch_vllm_moe_model_weight_loader(model)
+             # A kernel prep that reshapes the expert weights (FlashInfer TRT-LLM, vLLM's default bf16 MoE
+             # backend on SM100) leaves nothing the checkpoint-layout loads fit (#7978): hand them a

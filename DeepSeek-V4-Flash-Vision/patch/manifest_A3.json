@@ -3,13 +3,24 @@
     {
       "directory": "vllm-ascend",
       "base_commit": "c09d3e20b9c45c80b34ae3781440d90904a44023",
-      "files": 12,
-      "purpose": "Vision prefill, projections, C4 pages, EP scheduling, CaMem and model-owned weight reload",
+      "files": 15,
+      "purpose": "Vision prefill, projections, C4 pages, V1 EP scheduling, V2 image ranges and CaMem",
       "patch": "vllm-ascend_A3.patch",
-      "sha256": "9f0ea5afe82b96f65aeb2400c7bfa1e386c1ecb53bd799e22f2f04cf8515f091",
+      "sha256": "621d26896c1c17ea77cc60da515f0ac1443665c801539ba833ed38dab3d1c1e3",
       "scope": "model-adaptation",
-      "additions": 466,
+      "additions": 498,
       "deletions": 29
+    },
+    {
+      "directory": "vllm",
+      "base_commit": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
+      "files": 1,
+      "purpose": "Model Runner V2 Graph mode agreement across TP and DP ranks for Vision rollouts",
+      "patch": "vllm_A3.patch",
+      "sha256": "9c2a62a71baedb0ac9418823146cd8ea19d52a791ac54e14f569d82347afe1e4",
+      "scope": "model-adaptation",
+      "additions": 14,
+      "deletions": 1
     },
     {
       "directory": "mindspeed-bridge",
@@ -26,13 +37,13 @@
     {
       "directory": "verl",
       "base_commit": "b151d444f4a7ebd9ed54cdbf0242ff572b9d7424",
-      "files": 9,
-      "purpose": "Vision processor/provider and packed Actor inputs, pageable offload and pre-update MAE gate",
+      "files": 10,
+      "purpose": "Vision inputs, pageable offload, pre-update MAE, cached export tasks and pre-IPC expert layout",
       "patch": "verl_A3.patch",
-      "sha256": "5f3edc5f2d36c231f622fee9962b1f68f106782b0f9b0bbb708354c64c584d6e",
+      "sha256": "5642eaac6b2e554f8cbb8ff3fdc3d53550f38836849df0ab9c697d99f9aa9e15",
       "scope": "model-adaptation",
-      "additions": 146,
-      "deletions": 23
+      "additions": 153,
+      "deletions": 24
     },
     {
       "directory": "transformer-engine-npu",
@@ -58,7 +69,6 @@
     }
   ],
   "unpatched_dependencies": {
-    "vllm": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
     "megatron-bridge": "fcbb6031103d0ca845c1a54d4fee55ecfcca17b6",
     "transfer-queue": "06ad9c9022d49bb4791289edb3b50951fe665e9f"
   },
