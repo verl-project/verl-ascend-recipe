@@ -451,6 +451,7 @@ class RayDAPOTrainer(RayPPOTrainer):
                                 "responses",
                                 "response_mask",
                                 "old_log_probs",
+                                "rollout_is_weights",
                                 "ref_log_prob",
                                 "advantages",
                                 "returns",
