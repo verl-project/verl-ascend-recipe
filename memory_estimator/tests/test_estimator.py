@@ -42,9 +42,9 @@ class Tests(unittest.TestCase):
 
     def test_layout(self):
         c = self.config()
-        l = layout(c, Param("w", (256, 128), "x", tp_axis=0), 0)
-        self.assertEqual(l.local_shape, (64, 128))
-        self.assertEqual(l.full, 128 * 128)
+        weight_layout = layout(c, Param("w", (256, 128), "x", tp_axis=0), 0)
+        self.assertEqual(weight_layout.local_shape, (64, 128))
+        self.assertEqual(weight_layout.full, 128 * 128)
 
     def test_uneven(self):
         self.assertEqual([shard_size(5, 4, r) for r in range(4)], [2, 2, 1, 0])

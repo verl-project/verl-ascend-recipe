@@ -175,17 +175,17 @@ class MemoryEstimator:
                 elif micro == 0:
                     final_time = (t.accumulation_steps - 1) * period + r.end - origin + 0.25
                     gradient.schedule_accumulated(put, r, group.full, group.reduce_width, final_time)
-            for l in range(m.layers):
-                layer = f"layers.{l}"
+            for layer_index in range(m.layers):
+                layer = f"layers.{layer_index}"
                 fr = [r for r in fwd if r.name == layer or r.name.startswith(layer + ".")]
                 br = [r for r in bwd if r.name == layer or r.name.startswith(layer + ".")]
                 fs = min(r.start for r in fr)
                 fe = max(r.end for r in fr)
                 bs = min(r.start for r in br)
                 be = max(r.end for r in br)
-                mem = layer_memory(c, l, rank)
+                mem = layer_memory(c, layer_index, rank)
                 save, regenerate = activation_sizes(mem, o.recompute)
-                prefix = f"{micro}:layer:{l}"
+                prefix = f"{micro}:layer:{layer_index}"
                 state = 0 if o.recompute or o.swap_activation else mem.attention_state
                 schedule_activation(put, prefix, layer, save - state, fs, fe, bs, be, o)
                 if state:

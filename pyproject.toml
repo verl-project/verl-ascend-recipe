@@ -15,3 +15,6 @@ verl-memory = "memory_estimator.rl.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["memory_estimator*"]
+
+[tool.ruff]
+line-length = 120

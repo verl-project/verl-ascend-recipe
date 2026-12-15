@@ -23,8 +23,8 @@ def role_shapes(r, rank):
     params = 0
     for p in inventory(c):
         if p.name.startswith("layers."):
-            l = int(p.name.split(".")[1])
-            if not layer_start <= l < layer_end:
+            layer_index = int(p.name.split(".")[1])
+            if not layer_start <= layer_index < layer_end:
                 continue
         elif p.name == "embed.weight":
             if pp_rank != 0 and not (r.model.tied_embeddings and pp_rank == r.pp - 1):
@@ -69,8 +69,8 @@ def estimate_rollout_rank(cfg, rank):
         blocks = sum(ceil((L + r.speculative_extra_tokens) / r.block_size) for L in active)
     kv = state = index = 0
     entries = []
-    for l in layers:
-        s = spec_for(model, l)
+    for layer_index in layers:
+        s = spec_for(model, layer_index)
         nh, nk, d = s.dimensions(r.model)
         b = DTYPE[r.kv_dtype]
         if nh % r.tp:
@@ -79,7 +79,7 @@ def estimate_rollout_rank(cfg, rank):
         if s.kind in RECURRENT_ATTENTION:
             size = len(active) * local_h * s.state_key_dim * s.state_value_dim * DTYPE[s.state_dtype]
             state += size
-            entries.append({"layer": l, "kind": s.kind, "state_bytes": size})
+            entries.append({"layer": layer_index, "kind": s.kind, "state_bytes": size})
             continue
         if s.kind in LATENT_ATTENTION:
             # Inference latent vs expanded representation explicitly selected.
@@ -101,7 +101,9 @@ def estimate_rollout_rank(cfg, rank):
         kv += size
         ix = layer_blocks * r.block_size * s.index_dim * b if s.kind == "dsa" else 0
         index += ix
-        entries.append({"layer": l, "kind": s.kind, "kv_bytes": size, "index_cache_bytes": ix, "blocks": layer_blocks})
+        entries.append(
+            {"layer": layer_index, "kind": s.kind, "kv_bytes": size, "index_cache_bytes": ix, "blocks": layer_blocks}
+        )
     n_prefill = min(r.max_num_batched_tokens, sum(min(L, w.prompt_tokens) for L in active))
     n_decode = len(active)
     # candidate live work tensors; independent configurable runtime/graph/workspace terms.

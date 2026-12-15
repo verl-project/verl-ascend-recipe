@@ -18,7 +18,7 @@ class Param:
 
 def inventory(c: Config):
     m, p = c.model, c.parallel
-    H, I, V = m.hidden, m.intermediate, m.vocab
+    H, intermediate, V = m.hidden, m.intermediate, m.vocab
     result = []
 
     def put(name, shape, group, kind="dense", axis=None, q=False):
@@ -30,15 +30,15 @@ def inventory(c: Config):
     elif not m.tied_embeddings:
         put("lm_head.weight", (V, H), "root", q=True)
     put("final_norm.weight", (H,), "root")
-    for l in range(m.layers):
-        prefix = f"layers.{l}"
+    for layer_index in range(m.layers):
+        prefix = f"layers.{layer_index}"
         a = prefix if p.group_granularity == "layer" else prefix + ".attention"
         f = prefix if p.group_granularity == "layer" else prefix + ".mlp"
         put(prefix + ".norm1", (H,), a)
-        for name, shape, axis, quantizable in parameter_specs(c, l):
+        for name, shape, axis, quantizable in parameter_specs(c, layer_index):
             put(prefix + "." + name, shape, a, axis=axis, q=quantizable)
         put(prefix + ".norm2", (H,), f)
-        if m.experts and (l + 1) % m.moe_every == 0:
+        if m.experts and (layer_index + 1) % m.moe_every == 0:
             put(prefix + ".router", (m.experts, H), f)
             put(
                 prefix + ".expert.gate_up",
@@ -49,8 +49,8 @@ def inventory(c: Config):
             )
             put(prefix + ".expert.down", (m.experts, H, m.expert_intermediate), prefix + ".experts", "expert", q=True)
         else:
-            put(prefix + ".gate_up", (2 * I, H), f, axis=0, q=True)
-            put(prefix + ".down", (H, I), f, axis=1, q=True)
+            put(prefix + ".gate_up", (2 * intermediate, H), f, axis=0, q=True)
+            put(prefix + ".down", (H, intermediate), f, axis=1, q=True)
     return result
 
 

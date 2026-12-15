@@ -117,12 +117,12 @@ def forward_intervals(c, rank, stage):
             )
         if degree > 1 or o.cpu_offload or cb != stored:
             tl.interval(g + ":weight", full * cb, "unsharded_weight", g, a, z)
-    for l in range(c.model.layers):
-        name = f"layers.{l}"
+    for layer_index in range(c.model.layers):
+        name = f"layers.{layer_index}"
         indices = [i + 1 for i, g in enumerate(nonroot) if g == name or g.startswith(name + ".")]
         a = min(indices) * 10
         z = max(indices) * 10 + 8
-        m = layer_memory(c, l, rank)
+        m = layer_memory(c, layer_index, rank)
         for label, size in [
             ("forward_activation", m.temporary + m.boundary),
             ("cp_buffer", m.cp_buffer),
