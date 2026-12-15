@@ -1,0 +1,5 @@
+# Qwen4-35B-A3B on Ascend A5. See README.md for the four-source setup.
+UPSTREAM=https://github.com/verl-project/verl.git
+MODE=pinned_commit
+COMMIT=b5c15d4ea3dc1dae67effdcc984e48c4ff10b2f5
+PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@b5c15d4ea3dc1dae67effdcc984e48c4ff10b2f5

@@ -26,8 +26,9 @@ commits recorded in the parent tree.
 
 ## Required verl version
 
-See [REQUIRED_VERL.txt](REQUIRED_VERL.txt) for the training revision. For this
-recipe, use the submodule checkout and the model-specific setup below.
+For Qwen4, use the [Qwen4 training revision](Qwen4-35B-A3B/REQUIRED_VERL.txt)
+and [four-repository setup](Qwen4-35B-A3B/README.md).
+The other models use the submodule checkout pinned in [REQUIRED_VERL.txt](REQUIRED_VERL.txt).
 
 ## Model coverage
 
@@ -163,7 +164,7 @@ python examples/zero_mismatch/xing4/verify_saved_evidence.py
 
 ### Qwen4-35B-A3B
 
-Follow the [Qwen4 setup and launch guide](https://github.com/wangx700/verl/blob/b5c15d4ea3dc1dae67effdcc984e48c4ff10b2f5/tools/qwen4_alignment/README.md)
+Follow the [Qwen4 setup and launch guide](Qwen4-35B-A3B/README.md)
 to prepare the four source trees for eight Ascend A5 NPUs. vLLM Ascend
 generates responses, and FSDPTurbo runs the actor. Before each weight update,
 verl compares the rollout log probabilities with the old-policy recomputation,
