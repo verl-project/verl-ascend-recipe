@@ -324,11 +324,11 @@ class RayDAPOTrainer(RayPPOTrainer):
                                 )
 
                     traj_bsz = self.config.data.train_batch_size * self.config.actor_rollout_ref.rollout.n
-                    # Strip all per-batch meta_info before concat so no key can conflict (each gen batch
-                    # has different global_token_num, global_steps, etc.). Merged batch gets meta_info set below.
+                    # Drop per-generation metadata that can differ across batches. When KL is part of the
+                    # reward, log probabilities are computed before filtering and the actor still needs temperature.
                     if len(batch_list) > 1:
                         for dp in batch_list:
-                            dp.meta_info.clear()
+                            dp.meta_info = {k: v for k, v in dp.meta_info.items() if k == "temperature"}
                     batch = batch_list[0] if len(batch_list) == 1 else DataProto.concat(batch_list)
                     batch = batch[:traj_bsz]
 
