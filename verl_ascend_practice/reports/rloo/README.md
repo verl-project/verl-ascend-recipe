@@ -15,6 +15,8 @@
 | 前后窗口 reward 增量 | +0.162228 |
 | 固定 128 道 GSM8K 验证题的准确率 | 51.5625% → 69.53125% |
 
+![100 步训练的平均 reward 曲线](reward_curve.png)
+
 训练吞吐按所有训练步的 perf/total_num_tokens 之和除以 perf/time_per_step 之和计算，包含 prompt 与 response token，不是仅计算输出 token 的生成速度，也不包含环境初始化时间。平均每卡数值为合计吞吐除以 8。
 
 验证使用 GSM8K 测试集中固定的 128 道题，而非完整的 1,319 道题；采用 greedy 解码、关闭 thinking，最多生成 512 个 token。第 0/20/40/60/80/100 步的准确率依次为 51.5625% / 64.0625% / 65.625% / 67.1875% / 68.75% / 69.53125%。由于没有匹配的 GPU 基线，本报告不推断 GPU 精度误差或 A100 性能比。
@@ -22,6 +24,8 @@
 ## 环境与配置
 
 本次实验使用的运行脚本：[run_qwen3_8b_rloo_fsdp_npu.sh](../../../rloo/run_qwen3_8b_rloo_fsdp_npu.sh)；实验环境中的[启动脚本](../../../rloo/launch.sh)也保留在配方目录。
+
+[实验补丁说明](patch/README.md)记录了代码快照与补丁文件的归档状态。
 
 - 硬件与模型：8 张 Ascend 910B，Qwen3-8B BF16。
 - 训练与推理：FSDP2 Actor/Reference，vLLM Ascend rollout。

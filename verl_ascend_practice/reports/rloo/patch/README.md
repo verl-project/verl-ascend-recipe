@@ -1,19 +1,7 @@
-# Qwen3 RLOO patches
-Status: this documentation-only PR update does not publish the new patch files. The following commands apply to the prepared files on the experiment server; code review and a separate code submission are still pending.
+# 实验补丁说明
 
-Base: verl 1a8a0f5ffd9d3f169ae4432b68526233ba028102.
+本实验使用的 verl 基准提交为 `1a8a0f5ffd9d3f169ae4432b68526233ba028102`。
 
-From the verl checkout:
-```bash
-git apply --check /workspace/rloo/rloo/patch/verl_qwen3_8b_rloo_model.patch
-git apply /workspace/rloo/rloo/patch/verl_qwen3_8b_rloo_model.patch
-git apply --check /workspace/rloo/rloo/patch/verl_rloo_vectorized.patch
-git apply /workspace/rloo/rloo/patch/verl_rloo_vectorized.patch
-```
-The model patch aligns the Qwen3 chat template with strict GSM8K scoring by disabling thinking. The NPU recipe already contains these model settings.
+实验服务器上的启动脚本和 verl 代码在训练期间经过修改，但对应的可发布补丁文件尚未归档到本仓库。本目录目前不提供可执行的 `git apply` 补丁；此前指向 `/workspace/rloo/rloo/patch/` 的命令引用了不存在的文件，已删除。复现实验前应先取得当时的代码快照，并单独审查改动。
 
-The algorithm patch computes group sums and counts with scatter_add instead of launching per-sample tensor arithmetic. It preserves arbitrary hashable prompt IDs, unequal group sizes, singleton zero baselines and response masks. It changes reduction order; comparisons use floating-point tolerances. No end-to-end speedup is claimed without paired benchmarks.
-
-CPU and Ascend NPU equation/regression tests passed. Evidence: `/workspace/rloo/validation/issue79/test_rloo.log`. Test source: `/workspace/rloo/validation/issue79/test_rloo.py`.
-
-Rollback (only these changes): `git apply -R <patch>` in reverse application order. Do not apply twice.
+配方中的 Qwen3 非 thinking 设置已写在 [`rloo/run_qwen3_8b_rloo_fsdp_npu.sh`](../../../../rloo/run_qwen3_8b_rloo_fsdp_npu.sh) 中。训练结果不能归因于尚未提交的算法改动。
