@@ -1,0 +1,14 @@
+{
+  "model":{"layers":6,"hidden":1024,"heads":16,"kv_heads":4,"intermediate":4096,"vocab":32000,
+    "attention_layers":[
+      {"kind":"gqa","cp_strategy":"ulysses"},
+      {"kind":"mqa","cp_strategy":"kv_allgather"},
+      {"kind":"mla","cp_strategy":"ring","kv_representation":"latent","kv_lora_rank":256},
+      {"kind":"swa","cp_strategy":"halo","window":512},
+      {"kind":"gdn","cp_strategy":"state_prefix","state_key_dim":64,"state_value_dim":64},
+      {"kind":"dsa","cp_strategy":"kv_allgather","kv_representation":"latent","sparse_topk":512,"index_materializes_scores":true}
+    ]},
+  "parallel":{"world_size":8,"fsdp":8,"cp":4,"implementation":"custom","group_granularity":"submodule"},
+  "training":{"batch":1,"seq":8192},
+  "memory":{"chunk_loss":256}
+}
