@@ -5,10 +5,10 @@
 #
 # Examples:
 #   # plain full-parameter SFT on 8 NPUs
-#   USE_PEFT=0 SP_SIZE=1 bash run_qwen3_8b_fsdp_sft_npu.sh
+#   USE_PEFT=0 SP_SIZE=1 bash verl_ascend_practice/run_qwen3_8b_fsdp_sft_npu.sh
 #
 #   # Ulysses sequence parallel = 2 + LoRA (default)
-#   bash run_qwen3_8b_fsdp_sft_npu.sh
+#   bash verl_ascend_practice/run_qwen3_8b_fsdp_sft_npu.sh
 
 set -xeuo pipefail
 

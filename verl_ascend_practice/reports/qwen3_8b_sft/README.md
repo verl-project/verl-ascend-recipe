@@ -16,7 +16,7 @@
 | 学习率 | 1e-4 | 1e-4 |
 | 最终验证样本数 | 128 | 128 |
 
-启动脚本通过 `USE_PEFT` 和 `SP_SIZE` 分别控制两个开关，允许在命令末尾追加 Hydra 参数。适配 verl 0.9.1 时移除了模型配置中未声明的 `model.lora_dropout` 覆盖项。[训练入口](../../../sft/run_qwen3_8b_fsdp_sft_npu.sh)
+启动脚本通过 `USE_PEFT` 和 `SP_SIZE` 分别控制两个开关，允许在命令末尾追加 Hydra 参数。适配 verl 0.9.1 时移除了模型配置中未声明的 `model.lora_dropout` 覆盖项。[训练入口](../../run_qwen3_8b_fsdp_sft_npu.sh)
 
 ## 脚本快速使用
 
@@ -24,10 +24,10 @@
 
 ```bash
 # 全参数训练，关闭序列并行
-USE_PEFT=0 SP_SIZE=1 bash sft/run_qwen3_8b_fsdp_sft_npu.sh
+USE_PEFT=0 SP_SIZE=1 bash verl_ascend_practice/run_qwen3_8b_fsdp_sft_npu.sh
 
 # LoRA + 两路 Ulysses 序列并行（脚本默认配置）
-bash sft/run_qwen3_8b_fsdp_sft_npu.sh
+bash verl_ascend_practice/run_qwen3_8b_fsdp_sft_npu.sh
 ```
 
 脚本默认使用 8 张 NPU、全局 batch 32、每卡 micro batch 2、最大序列长度 4,096；LoRA 默认 rank 32、alpha 16。可通过 `NPROC_PER_NODE`、`MICRO_BATCH_SIZE_PER_GPU`、`MAX_LENGTH`、`LORA_RANK` 和 `LORA_ALPHA` 等环境变量调整。下文的实测命令将每卡 micro batch 设为 1，最大序列长度设为 1,024，并使用独立输出目录。训练器默认检查点位于 `SAVE_PATH/global_step_<step>`；可核对各 rank 的模型、优化器和额外状态分片。
@@ -99,7 +99,7 @@ export TRAIN_DATA="$DATA_DIR/train.parquet" TEST_DATA="$DATA_DIR/test.parquet"
 ```bash
 export NPROC_PER_NODE=8 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export MICRO_BATCH_SIZE_PER_GPU=1 MAX_LENGTH=1024 LR=1e-4
-entry="$RECIPE_DIR/sft/run_qwen3_8b_fsdp_sft_npu.sh"
+entry="$RECIPE_DIR/verl_ascend_practice/run_qwen3_8b_fsdp_sft_npu.sh"
 common=('trainer.logger=[console]' trainer.resume_mode=disable trainer.n_gpus_per_node=8 data.num_workers=2)
 
 # LoRA，连续 100 步
@@ -124,6 +124,8 @@ USE_PEFT=0 SP_SIZE=2 TRAIN_BATCH_SIZE=32 SAVE_PATH="$PWD/checkpoints_full_100" \
 | 最终验证 loss | 0.3928（128 条） | 0.4737（128 条） |
 | 峰值已分配 / 保留显存，GiB | 13.13 / 18.81 | 22.22 / 27.53 |
 
-![LoRA 100 步逐步训练 loss 及最近 10 步移动平均](lora_training_loss.png)
+两次作业均使用 SP=2、全局 batch 32 和相同的训练数据；下图按相同步数对比训练 loss。浅色线为逐步记录，深色线为最近 10 步的移动平均。
+
+![LoRA 与全参数 100 步训练 loss 对比](lora_full_training_loss_comparison.png)
 
 
