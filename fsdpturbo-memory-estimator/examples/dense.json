@@ -1,0 +1,7 @@
+{
+  "model":{"layers":8,"hidden":1024,"heads":16,"kv_heads":4,"intermediate":4096,"vocab":32000},
+  "parallel":{"world_size":8,"fsdp":8,"group_granularity":"submodule"},
+  "training":{"batch":2,"seq":1024},
+  "memory":{"chunk_loss":256},
+  "hardware":{"capacity_gib":32}
+}

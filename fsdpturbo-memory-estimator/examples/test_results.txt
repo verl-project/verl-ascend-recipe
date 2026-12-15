@@ -1,0 +1,26 @@
+test_accumulation (test_estimator.Tests.test_accumulation) ... ok
+test_chunk (test_estimator.Tests.test_chunk) ... ok
+test_custom (test_estimator.Tests.test_custom) ... ok
+test_duplicate_storage (test_estimator.Tests.test_duplicate_storage) ... ok
+test_efsdp_axis (test_estimator.Tests.test_efsdp_axis) ... ok
+test_end_exclusive (test_estimator.Tests.test_end_exclusive) ... ok
+test_event_sweep (test_estimator.Tests.test_event_sweep) ... ok
+test_examples (test_estimator.Tests.test_examples) ... ok
+test_hf_adapter (test_estimator.Tests.test_hf_adapter) ... ok
+test_independent_mesh (test_estimator.Tests.test_independent_mesh) ... ok
+test_invalid (test_estimator.Tests.test_invalid) ... ok
+test_layout (test_estimator.Tests.test_layout) ... ok
+test_measurement (test_estimator.Tests.test_measurement) ... ok
+test_offload (test_estimator.Tests.test_offload) ... ok
+test_quant (test_estimator.Tests.test_quant) ... ok
+test_rank_search (test_estimator.Tests.test_rank_search) ... ok
+test_recompute (test_estimator.Tests.test_recompute) ... ok
+test_scheduler (test_estimator.Tests.test_scheduler) ... ok
+test_search (test_estimator.Tests.test_search) ... ok
+test_tied (test_estimator.Tests.test_tied) ... ok
+test_uneven (test_estimator.Tests.test_uneven) ... ok
+
+----------------------------------------------------------------------
+Ran 21 tests in 0.042s
+
+OK
