@@ -7,6 +7,8 @@
 | 脚本默认值 | TP8 / DP8 / EP64 | 0.75 | CountBenchQA 3 步 |
 | [两阶段示例](#tp4-dp16) | TP4 / DP16 / EP64 | 0.60 | CountBenchQA 50 步，Geometry3K 从初始权重另跑 300 步 |
 
+四机实验结果见 [Geometry3K 100 步训练曲线](#geometry3k-100-步)。
+
 每步 64 个 prompt，每个采样 8 次。prompt 和 response 各限 1024 个 token，遇到 EOS 正常结束。默认使用 Graph（`FULL_DECODE_ONLY`），各 rank 协商实际执行尺寸。要使用 Eager，在启动前设置 `export ROLLOUT_ENFORCE_EAGER=True`。
 
 每个 DP 的并发上限 `max_num_seqs` 默认为 16。启动前可设置 `export ROLLOUT_MAX_NUM_SEQS=32`，或在命令末尾追加 `actor_rollout_ref.rollout.max_num_seqs=32`，命令行优先。脚本从 2 开始按 2 的幂生成捕获尺寸，最后一档取并发上限。例如 16 对应 `[2,4,8,16]`，32 对应 `[2,4,8,16,32]`。C4 页表按调度器的同一上限分配容量。调整并发后需重新启动引擎。
@@ -155,17 +157,41 @@ DATA_DIR=/datasets/geometry3k DSV4_PERF_DIR=/logs/dsv4/geometry3k \
 
 ## 验证范围
 
-**动态并发配置**已在本地用固定版本的 verl 配置验证 Hydra 参数解析。CPU 用例覆盖 16、24、32 三种 C4 页表容量及越界拒绝。各档位的实际图捕获和显存占用仍需在目标设备上验证。
+### 四机训练记录
 
-**此前的 A3 环境检查**使用并发上限 16，在头节点运行了 `verl.trainer.main_ppo` 配置预览。默认三步和 TP4/DP16 两组配置均通过了另行调用的 verl 配置校验。另行检查了两套数据的字段和标签、评分函数、processor、256 专家的 Vision provider 及 Ascend 扩展导入。未加载完整模型权重或启动四机训练。
+下表来自四台 Atlas A3 上的两次独立运行，Rollout 使用 TP4 / DP16 / EP64。训练 reward 按步取平均，最大 MAE 取每步有效响应 token 的整体概率 MAE 的最大值。
 
-CPU 用例覆盖补丁应用与回退、相邻图片、调度边界、PP 重算、C4 页映射、分块拷贝、空专家和更新前异常检查。两桶权重同步模拟还核对了写入值、存储地址、形状和步长。四机仍需用固定轨迹复核训推误差、更新后权重同步、真实 Graph replay 及吞吐。
-
-**历史四机记录**使用较早的源码和实验环境，含 Ray 元数据传输与 MoE D2H 临时改动。下表按各自单次运行统计，未合并重启前后的步数。最大 MAE 取各步有效响应 token 的整体 Probability MAE 的最大值，不代表首 token 的误差。
-
-| TP4 / DP16 历史运行 | 已记录步数 / 目标 | 各步平均训练 reward | 最大 MAE |
+| 数据集 | 连续训练步数 | 平均训练 reward | 最大 MAE |
 | --- | ---: | ---: | ---: |
-| CountBenchQA | 50 / 50 | 0.95672 | 0.007884 |
-| Geometry3K（中断） | 25 / 300 | 0.59443 | 0.007313 |
+| CountBenchQA | 50 | 0.95672 | 0.007884 |
+| Geometry3K | 100 | 0.72700 | 0.007948 |
+
+### Geometry3K 100 步
+
+本次运行每个 DP 的并发上限为 32，原目标为 300 步，在第 100 步后手动停止。前 10 步平均训练 reward 为 0.5862，末 10 步为 0.7903。100 步的整体概率 MAE 均小于 0.01。
+
+第 73、78 步出现 Ray RPC 错误，各记录到 511 条有效回答，全程共 51,198 / 51,200 条。
+
+![Geometry3K 四机 A3 训练 100 步的训推一致性、回答长度、整步耗时、奖励和 Actor 指标](assets/geometry3k_100_steps_A3.png)
+
+<details>
+<summary>图中九项指标的日志字段</summary>
+
+| 指标 | 日志字段 |
+| --- | --- |
+| 训推概率差与相关性 | `training/rollout_probs_diff_mean`、`training/rollout_actor_probs_pearson_corr` |
+| 回答长度与截断比例 | `response_length/mean`、`response_length/clip_ratio` |
+| 整步耗时与训练奖励 | `timing_s/step`、`critic/rewards/mean` |
+| 梯度范数、熵与 KL 散度 | `actor/grad_norm`、`actor/entropy`、`rollout_corr/kl` |
+
+</details>
+
+要按相同步数和并发启动，请在[两阶段示例](#tp4-dp16)的 Geometry3K 命令中设置 `ROLLOUT_MAX_NUM_SEQS=32`，将 `trainer.total_training_steps=300` 改为 `trainer.total_training_steps=100`。
+
+### 当前补丁的验证范围
+
+上述训练使用的实验代码含额外的 Ray 元数据传输、MoE D2H 和路由改动，权重重载实现也与当前补丁有差异。当前五份补丁已通过应用、回退及 CPU 测试，仍需在四机上复核固定轨迹的训推误差、更新后权重同步、实际 Graph replay 和吞吐。
+
+CPU 用例覆盖相邻图片、同步和异步调度、PP 重算、C4 页表容量（16、24、32）与越界、分块拷贝、空专家、两桶权重同步及更新前异常检查。启动模拟覆盖 Graph、Eager、命令行覆盖和错误返回。此前在 A3 头节点用并发 16 预览了 verl 配置，检查了两套数据、评分函数、processor、256 专家的 Vision provider 和 Ascend 扩展导入。
 
 历史 TP8 局部对照中，`wo_b` 最大差异从 0.0625 降至 0。混合负载下曾观察到 64 个 rank 共同执行 Graph8。更早的四步 Graph 运行记录到三次 Actor 更新后的 replay。融合路由另做过 NPU 构造输入对照，在该 checkpoint 的 `norm_topk_prob=True` 和 FP32 logits 下，文本与五类图像标记的专家 ID 一致，权重最大误差为 1.49e-8。BF16 logits 曾选出不同专家，仍需端到端验证。
