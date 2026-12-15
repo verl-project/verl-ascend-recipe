@@ -1,0 +1,4 @@
+{
+  "model_type": "llama", "num_hidden_layers": 2, "hidden_size": 128,
+  "num_attention_heads": 4, "num_key_value_heads": 2, "intermediate_size": 256, "vocab_size": 512
+}

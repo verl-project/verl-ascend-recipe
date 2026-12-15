@@ -66,6 +66,7 @@ def role_config(cfg, role, stage):
         not train
         and role.max_tokens_per_rank
         and not role.dynamic_batch
+        and not role.forward_dynamic_batch
         and role.data_layout == "padded"
         and not stage.startswith("teacher_log_prob:")
     ):
@@ -374,7 +375,9 @@ class RLMemoryEstimator:
                 continue
             template, default = role_config(cfg, role, s.name)
             stage_key = f"{s.step}:{s.name}"
-            detailed = role.dynamic_batch or role.data_layout != "padded" or s.role in teachers
+            detailed = (
+                role.dynamic_batch or role.forward_dynamic_batch or role.data_layout != "padded" or s.role in teachers
+            )
             stage_params[stage_key] = {"per_device": {}} if detailed else default
             for rank, d in enumerate(role.devices):
                 batches = list(batch_profiles(cfg, role, s.name, template, rank)) if detailed else [(template, default)]

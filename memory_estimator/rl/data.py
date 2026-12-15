@@ -33,10 +33,16 @@ def batch_profiles(cfg, role, stage, template, rank):
     if not mini:
         return
     limit = role.config.training.batch if train else role.forward_micro_batch
-    cap = role.max_tokens_per_rank * p.cp
+    cap = role.max_tokens_per_rank
+    dynamic = role.dynamic_batch
+    if train and role.train_max_tokens_per_rank is not None:
+        cap = role.train_max_tokens_per_rank
+    if not train and role.forward_dynamic_batch is not None:
+        dynamic = role.forward_dynamic_batch
+    cap *= p.cp
     for start in range(0, len(samples), mini):
         lengths = [ceil(item.length / p.cp) * p.cp for item in samples[start : start + mini][dp_rank::dp]]
-        groups = microbatches(lengths, limit, cap, role.data_layout, role.dynamic_batch)
+        groups = microbatches(lengths, limit, cap, role.data_layout, dynamic)
         for group in groups:
             packed = role.data_layout != "padded"
             training = replace(

@@ -17,6 +17,8 @@ class Role:
     value_head: bool = False
     data_layout: str = "padded"  # padded | remove_padding | packing
     dynamic_batch: bool = False
+    train_max_tokens_per_rank: int | None = None
+    forward_dynamic_batch: bool | None = None
     optimizer_residency: str = "follow_role"  # always | update_only | follow_role
 
 
@@ -318,7 +320,17 @@ class RLConfig:
                 and role.forward_micro_batch > 0
                 and role.max_tokens_per_rank >= 0
                 and role.data_layout in ("padded", "remove_padding", "packing")
-                and (not role.dynamic_batch or role.max_tokens_per_rank > 0),
+                and (role.train_max_tokens_per_rank is None or role.train_max_tokens_per_rank >= 0)
+                and (
+                    not role.dynamic_batch
+                    or (
+                        role.max_tokens_per_rank
+                        if role.train_max_tokens_per_rank is None
+                        else role.train_max_tokens_per_rank
+                    )
+                    > 0
+                )
+                and (not role.forward_dynamic_batch or role.max_tokens_per_rank > 0),
                 "invalid role residency/batch",
             )
             # config-derived workload sequence is rounded to CP size later
