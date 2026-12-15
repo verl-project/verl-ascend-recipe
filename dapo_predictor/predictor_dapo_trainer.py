@@ -742,6 +742,7 @@ class PredictorRayDAPOTrainer(RolloutJSONMixin, RayDAPOTrainer):
 
         # load checkpoint before doing anything
         self._load_checkpoint()
+        start_step = self.global_steps
         self.checkpoint_manager.update_weights()
 
         # perform validation before training
@@ -1156,10 +1157,13 @@ class PredictorRayDAPOTrainer(RolloutJSONMixin, RayDAPOTrainer):
                 progress_bar.update(1)
                 self.global_steps += 1
                 self.gen_steps += 1
-        # check if last step checkpint exists
+        # The loop advanced the counter for the next update, but the dataloader is exhausted.
+        self.global_steps -= 1
+        if self.global_steps == start_step:
+            return
+
         checkpoint_dir = os.path.join(self.config.trainer.default_local_dir, f"global_step_{self.global_steps}")
         if not os.path.exists(checkpoint_dir):
-            # save last step checkpoint
             timing_raw = defaultdict(float)
             with marked_timer("save_checkpoint", timing_raw, "green"):
                 self._save_checkpoint()
