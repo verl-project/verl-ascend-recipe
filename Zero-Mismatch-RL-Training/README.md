@@ -161,6 +161,18 @@ evidence on CPU with PyTorch and NumPy:
 python examples/zero_mismatch/xing4/verify_saved_evidence.py
 ```
 
+### Qwen4-35B-A3B
+
+Follow the [Qwen4 setup and launch guide](https://github.com/wangx700/verl/blob/b5c15d4ea3dc1dae67effdcc984e48c4ff10b2f5/tools/qwen4_alignment/README.md)
+to prepare the four source trees for eight Ascend A5 NPUs. vLLM Ascend
+generates responses, and FSDPTurbo runs the actor. Before each weight update,
+verl compares the rollout log probabilities with the old-policy recomputation,
+then compares those recomputed values with the gradient-enabled actor forward pass.
+
+Set `Q4_EXACT_EVIDENCE` to a fresh directory shared by all workers. Create
+`FAIL_ON_NONZERO` inside it to stop on the first mismatch. Check that both
+`old` and `update` recorded valid response tokens with zero bitwise mismatches.
+
 ### DeepSeek V4 four-layer NLL proxy
 
 Use the same DeepSeek environment. Set the paths for the original BF16 weight
