@@ -25,7 +25,9 @@ def inventory(c: Config):
         result.append(Param(name, tuple(shape), group, kind, axis, q))
 
     put("embed.weight", (V, H), "root")
-    if not m.tied_embeddings:
+    if m.output_head == "scalar":
+        put("value_head.weight", (1, H), "root")
+    elif not m.tied_embeddings:
         put("lm_head.weight", (V, H), "root", q=True)
     put("final_norm.weight", (H,), "root")
     for l in range(m.layers):

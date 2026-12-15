@@ -4,13 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fsdpturbo-memory-estimator"
-version = "0.1.0"
-description = "Analytical FSDPTurbo memory estimator prototype"
+version = "0.3.0"
+description = "Analytical verl RL workflow and FSDPTurbo memory estimator"
 requires-python = ">=3.10"
 dependencies = []
 
 [project.scripts]
 fsdpturbo-memory = "memory_estimator.__main__:main"
+verl-memory = "memory_estimator.rl.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["memory_estimator*"]

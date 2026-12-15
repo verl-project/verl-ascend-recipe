@@ -51,4 +51,5 @@ class Model:
     top_k: int = 2
     moe_every: int = 1
     tied_embeddings: bool = True
+    output_head: str = "lm"
     attention_layers: tuple[AttentionSpec | dict, ...] = ()

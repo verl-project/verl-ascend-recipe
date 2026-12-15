@@ -71,6 +71,7 @@ class Config:
             "positive integer dimensions required",
         )
         need(m.hidden % m.heads == 0 and m.heads % m.kv_heads == 0, "invalid attention heads")
+        need(m.output_head in ("lm", "scalar"), "unknown output head")
         need(m.intermediate % p.tp == 0, "TP must evenly divide the intermediate size")
         need(t.seq % p.cp == 0, "CP must divide sequence")
         need(
@@ -138,17 +139,30 @@ class Config:
         return self
 
 
-def load_config(path):
+def read_config_mapping(path):
+    """Load an estimator JSON or optional YAML mapping."""
     path = Path(path)
     if path.suffix in (".yaml", ".yml"):
         try:
             import yaml
         except ImportError as e:
             raise ValueError("YAML requires pip install PyYAML; JSON works without dependencies") from e
-        obj = yaml.safe_load(path.read_text())
+        obj = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
     else:
-        obj = json.loads(path.read_text())
+        obj = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(obj, dict):
+        raise TypeError(f"{path}: expected a configuration object")
+    return obj
+
+
+def config_from_mapping(obj):
+    """Build estimator configuration types from a nested mapping."""
     classes = {"model": Model, "parallel": Parallel, "training": Training, "memory": Memory, "hardware": Hardware}
     if not isinstance(obj, dict) or set(obj) - classes.keys():
         raise ValueError("unknown config section")
-    return Config(**{k: cls(**obj.get(k, {})) for k, cls in classes.items()}).validate()
+    return Config(**{k: cls(**obj.get(k, {})) for k, cls in classes.items()})
+
+
+def load_config(path):
+    """Load and validate a training configuration."""
+    return config_from_mapping(read_config_mapping(path)).validate()
