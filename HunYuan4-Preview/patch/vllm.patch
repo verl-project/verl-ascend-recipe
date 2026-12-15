@@ -1,0 +1,130 @@
+--- a/vllm/model_executor/model_loader/reload/layerwise.py
++++ b/vllm/model_executor/model_loader/reload/layerwise.py
+@@ -4,6 +4,8 @@
+ from collections.abc import Callable
+ from functools import wraps
+ from weakref import WeakKeyDictionary, WeakSet
++
++import os
+ 
+ import torch
+ 
+@@ -411,7 +413,16 @@
+             # Ascend processing replaces w13/w2 with transposed runtime
+             # parameters. Keep the processed parameter instead of copying it
+             # back into the incompatible dummy storage.
+-            parameters[name] = loaded_param
++            if (is_ascend_layer and name in ("w13_weight", "w2_weight")
++                    and os.getenv("HY4_MOE_PRESERVE_GRAPH_STORAGE") == "1"):
++                from vllm_ascend.ascend_config import get_ascend_config
++
++                if get_ascend_config().weight_nz_mode or param.dtype != loaded_param.dtype or param.device != loaded_param.device:
++                    raise RuntimeError("HY4 MoE graph reload requires matching ND parameters")
++                param.data = param.data.transpose(-1, -2)
++                param.data.copy_(loaded_param)
++            else:
++                parameters[name] = loaded_param
+             continue
+ 
+         raise RuntimeError(
+--- a/vllm/models/hy_v4/nvidia/hc.py
++++ b/vllm/models/hy_v4/nvidia/hc.py
+@@ -13,6 +13,8 @@
+ available here, so this port keeps only the eager implementation.
+ TODO: restore the fused paths once the HPC iHC kernels land.
+ """
++
++import os
+ 
+ import torch
+ from torch import nn
+@@ -150,7 +152,7 @@
+ 
+         post_gated = post.unsqueeze(-1) * x.unsqueeze(-2)  # [num_tokens, hc, d]
+         y = post_gated + residual
+-        return y.to(dtype)
++        return y if os.getenv("HY4_IHC_FP32_RESIDUAL") == "1" else y.to(dtype)
+ 
+ 
+ class HYV4HCHeadLayer(nn.Module):
+@@ -225,7 +227,7 @@
+             + self.hc_eps
+         )
+         y = torch.sum(pre.unsqueeze(-1) * x.reshape(shape), dim=1)  # [num_tokens, d]
+-        return y.to(x_dtype)
++        return y.to(torch.bfloat16 if os.getenv("HY4_IHC_FP32_RESIDUAL") == "1" else x_dtype)
+ 
+ 
+ class HYV4HCLayer(nn.Module):
+@@ -304,6 +306,8 @@
+         if not self.enable_ihc:
+             return hidden_states, None, hidden_states
+         reduced, post_gates = self.hc_pre(hidden_states)
++        if os.getenv("HY4_IHC_FP32_RESIDUAL") == "1":
++            reduced = reduced.to(torch.bfloat16)
+         return reduced, post_gates, hidden_states
+ 
+     def post(
+--- a/vllm/models/hy_v4/nvidia/model.py
++++ b/vllm/models/hy_v4/nvidia/model.py
+@@ -26,6 +26,8 @@
+ 
+ import os
+ import typing
++import sys
++from functools import wraps
+ from collections.abc import Callable, Iterable, MutableSequence, Sequence
+ from itertools import islice
+ 
+@@ -213,6 +215,36 @@
+         return hidden_states, None
+ 
+ 
++def _enable_hy4_piecewise_compile(cls):
++    if os.getenv("HY4_PIECEWISE_COMPILE") != "1":
++        return cls
++    from vllm.compilation.decorators import support_torch_compile
++
++    cls = support_torch_compile(dynamic_arg_dims={
++        "input_ids": 0, "positions": 0, "intermediate_tensors": 0, "inputs_embeds": 0,
++    })(cls)
++    constructor = cls.__init__
++
++    @wraps(constructor)
++    def initialize(self, *args, **kwargs):
++        manager = sys.modules.get("megatron_adaptor.patches.patch_manager")
++        patch = manager.PatchesManager.get_patch("torch.compile") if manager else None
++        if patch is None or not patch.is_applied:
++            return constructor(self, *args, **kwargs)
++        if torch.compile is not patch.final_patch_func:
++            raise RuntimeError("Adaptor compile binding changed before model construction")
++        previous = torch.compile
++        try:
++            torch.compile = patch.orig_func
++            return constructor(self, *args, **kwargs)
++        finally:
++            torch.compile = previous
++
++    cls.__init__ = initialize
++    return cls
++
++
++@_enable_hy4_piecewise_compile
+ class HYV4Model(nn.Module):
+     """HY V4 backbone."""
+ 
+@@ -625,9 +657,12 @@
+                     if is_pp_missing_parameter(name, self):
+                         continue
+                     narrow_weight = loaded_weight[head_rank_start:head_rank_end]
+-                    n = narrow_weight.shape[0]
++                    param = params_dict[name]
++                    if param.shape != narrow_weight.shape:
++                        raise ValueError(f"{name}: expected {param.shape}, got {narrow_weight.shape}")
+                     with torch.no_grad():
+-                        params_dict[name][:n].copy_(narrow_weight)
++                        loader = getattr(param, "weight_loader", default_weight_loader)
++                        loader(param, narrow_weight)
+                 else:
+                     if is_expert_weight:
+                         # An expert weight that is not mapped to this rank.

@@ -1,0 +1,450 @@
+--- a/mindspeed_bridge/models/hy_v4/modelling_hy_v4/dsa.py
++++ b/mindspeed_bridge/models/hy_v4/modelling_hy_v4/dsa.py
+@@ -33,6 +33,7 @@
+ 
+ import logging
+ import math
++import os
+ from typing import Optional
+ 
+ import torch
+@@ -1001,7 +1002,19 @@
+         m = smax[:, 0].permute(1, 0, 2)  # [sq,b,np]
+         l = ssum[:, 0].permute(1, 0, 2)  # [sq,b,np]
+         f = l / (l + torch.exp(sink.float().view(1, 1, -1) - m))
+-        out = (out.float() * f.unsqueeze(-1)).to(dtype)
++        raw = out
++        out = (raw.float() * f.unsqueeze(-1)).to(dtype)
++        if torch.is_grad_enabled() and os.getenv("HY4_SPARSE_SINK_BACKWARD") == "1":
++            from .sparse_sink_gradient import attach_sparse_sink_score_gradient, validate_original_indices
++
++            if getattr(config, "context_parallel_size", 1) != 1 or key.size(0) != sq or kv_latent.size(0) != sq:
++                raise ValueError("HY4 sparse sink backward requires CP1 and equal sequence lengths")
++            leading = validate_original_indices(
++                topk_indices, sq, getattr(config, "dsa_leading_rows_exact", True), batch=b
++            )
++            out = attach_sparse_sink_score_gradient(
++                out, raw, q_abs, kv_latent, q_rope, k_rope, m, l, f, topk_i.squeeze(2), softmax_scale, leading
++            )
+ 
+     if dense_rows > 0 and getattr(config, "dsa_leading_rows_exact", True):
+         dense = _hy4_dense_latent_attention(
+@@ -1022,13 +1035,44 @@
+     return out
+ 
+ 
++def _hy4_normalize_fused_kv_latent(kv_latent, kv_up_proj, kv_layernorm):
++    """Recreate only the fused KV-up input norm, outside its checkpoint closure.
++
++    Plain KV-up backends already receive the separately normalized latent.
++    The TE NPU fused backend casts input/gamma to activation_dtype *before*
++    applying zero-centered gamma and RMSNorm. Keep that order and autograd.
++    """
++    weight = getattr(kv_up_proj, "layer_norm_weight", None)
++    if weight is None:
++        return kv_latent
++    if not isinstance(kv_layernorm, IdentityOp):
++        raise RuntimeError("HY4 fused KV-up norm requires an outer IdentityOp")
++    if getattr(kv_up_proj, "normalization", None) != "RMSNorm":
++        raise RuntimeError("HY4 fused KV norm repair supports TE RMSNorm only")
++    if bool(getattr(kv_up_proj, "fp8", False)):
++        raise RuntimeError("HY4 fused KV norm repair has not been validated for FP8")
++    if not HAVE_TORCH_NPU or kv_latent.device.type != "npu":
++        raise RuntimeError("HY4 fused KV norm repair requires the TE NPU backend")
++    dtype = kv_up_proj.activation_dtype
++    shape = kv_latent.shape
++    # Match TE's flattened [tokens, channels] RMSNorm invocation.
++    inputmat = kv_latent.reshape(-1, shape[-1]).to(dtype=dtype)
++    gamma = weight.to(dtype=dtype)
++    if kv_up_proj.zero_centered_gamma:
++        gamma = 1 + gamma
++    normalized, _ = torch_npu.npu_rms_norm(inputmat, gamma, epsilon=kv_up_proj.eps)
++    return normalized.reshape(shape)
++
++
+ class Hy4MLASelfAttention(MLASelfAttention):
+     """Hy4 MLA wrapper that forwards the kv latent and fused kv-up weight.
+ 
+     When ``fused_sparse_flash_attention`` is enabled, the DSA core needs the
+-    (normalized) kv latent - it is already computed by MCore's MLA and returned
+-    by ``get_query_key_value_tensors`` - plus the fused ``linear_kv_up_proj``
+-    weight to build the absorbed q' and the deferred v-up slices. Everything
++    normalized kv latent plus the fused ``linear_kv_up_proj``
++    weight to build the absorbed q' and deferred v-up slices.
++    A fused KV-up backend returns a raw latent from MCore; the
++    opt-in repair recreates that backend's norm outside recomputation.
++    Everything
+     else (parameters, checkpoint keys, eager path) is identical to the base
+     MultiLatentAttention; no weight split or bridge change is involved.
+     """
+@@ -1037,6 +1081,13 @@
+         out = super().get_query_key_value_tensors(*args, **kwargs)
+         if bool(getattr(self.config, "fused_sparse_flash_attention", False)):
+             kv_latent = out[4]
++            if kv_latent is not None and os.environ.get("HY4_RL_FUSED_KV_NORM_FIX") == "1":
++                if (not self.config.sequence_parallel
++                        and parallel_state.get_tensor_model_parallel_world_size() > 1):
++                    raise RuntimeError("HY4 fused KV norm repair requires SP for TP > 1")
++                kv_latent = _hy4_normalize_fused_kv_latent(
++                    kv_latent, self.linear_kv_up_proj, self.kv_layernorm
++                )
+             if kv_latent is not None and self.config.sequence_parallel:
+                 # Under sequence parallel the returned kv latent is still
+                 # sharded over the sequence dim (the qkv closure gathers it
+@@ -1051,6 +1102,9 @@
+                         kv_latent,
+                         group=parallel_state.get_tensor_model_parallel_group(),
+                     )
++            if (os.environ.get("HY4_RL_FUSED_KV_NORM_FIX") == "1"
++                    and kv_latent is not None and kv_latent.size(0) != out[0].size(0)):
++                raise RuntimeError("HY4 fused KV latent sequence does not match query")
+             self._fused_kv_latent = kv_latent
+         return out
+ 
+--- a/mindspeed_bridge/models/hy_v4/modelling_hy_v4/hc.py
++++ b/mindspeed_bridge/models/hy_v4/modelling_hy_v4/hc.py
+@@ -30,6 +30,8 @@
+ """
+ 
+ from __future__ import annotations
++
++import os
+ 
+ import torch
+ from torch import nn
+@@ -225,12 +227,12 @@
+         dtype = x.dtype
+         if self._fused and x.device.type == "npu" and x.is_contiguous():
+             y = _Hy4HCPostScatterAdd.apply(x.float(), post.float(), residual.float())
+-            return y.to(dtype)
++            return y if os.getenv("HY4_IHC_FP32_RESIDUAL") == "1" else y.to(dtype)
+         x = x.float()
+         residual = residual.float()
+         post = post.float()
+         y = post.unsqueeze(-1) * x.unsqueeze(-2) + residual  # [T, hc, d]
+-        return y.to(dtype)
++        return y if os.getenv("HY4_IHC_FP32_RESIDUAL") == "1" else y.to(dtype)
+ 
+ 
+ class Hy4HCHeadLayer(nn.Module):
+@@ -266,7 +268,7 @@
+         mixes = self.hc_head_fn(x_flat).float() * rsqrt  # [T, hc]
+         pre = torch.sigmoid(mixes * self.hc_head_scale.float() + self.hc_head_base.float()) + self.hc_eps
+         y = torch.sum(pre.unsqueeze(-1) * x.reshape(shape), dim=1)  # [T, d]
+-        return y.to(x_dtype)
++        return y.to(torch.bfloat16 if os.getenv("HY4_IHC_FP32_RESIDUAL") == "1" else x_dtype)
+ 
+ 
+ __all__ = ["Hy4HCPreLayer", "Hy4HCPostLayer", "Hy4HCHeadLayer", "get_accelerator_device"]
+--- a/mindspeed_bridge/models/hy_v4/modelling_hy_v4/layer.py
++++ b/mindspeed_bridge/models/hy_v4/modelling_hy_v4/layer.py
+@@ -7,6 +7,8 @@
+ """Hy4-preview transformer layer: iHC boundaries around native MCore attention/MLP."""
+ 
+ from __future__ import annotations
++
++import os
+ 
+ import torch
+ 
+@@ -54,6 +56,8 @@
+         h = self.config.hidden_size
+         x4 = hidden_states.reshape(s * b, self.hc_mult, h)
+         reduced, post_gates = pre(x4)
++        if os.getenv("HY4_IHC_FP32_RESIDUAL") == "1":
++            reduced = reduced.to(torch.bfloat16)
+         return reduced.reshape(s, b, h), x4, post_gates
+ 
+     def forward(self, hidden_states, attention_mask=None, context=None, context_mask=None,
+--- a/mindspeed_bridge/models/hy_v4/modelling_hy_v4/model.py
++++ b/mindspeed_bridge/models/hy_v4/modelling_hy_v4/model.py
+@@ -7,6 +7,8 @@
+ """Hy4-preview GPT model: iHC broadcast at the input and hc_head merge at the output."""
+ 
+ from __future__ import annotations
++
++import os
+ 
+ import torch
+ from torch import nn
+@@ -54,6 +56,9 @@
+     """GPTModel with iHC: broadcast embedding to 4 channels before the decoder."""
+ 
+     def __init__(self, *args, **kwargs):
++        if os.getenv("HY4_IHC_FP32_RESIDUAL") == "1":
++            config = args[0] if args else kwargs["config"]
++            config.pipeline_dtype = torch.float32
+         super().__init__(*args, **kwargs)
+         self.enable_ihc = bool(getattr(self.config, "enable_ihc", False))
+         self.hc_mult = int(getattr(self.config, "hc_mult", 4))
+@@ -88,6 +93,15 @@
+                      extra_block_kwargs=None, runtime_gather_output=None, *,
+                      inference_params=None, loss_mask=None, padding_mask=None,
+                      output_processor=None, output_processor_context=None):
++        # The pipeline must negotiate the wider activation shape at each boundary.
++        preserve_ihc_pp = os.environ.get("HY4_RL_IHC_PP_PRESERVE") == "1"
++        if preserve_ihc_pp:
++            if not bool(getattr(self.config, "variable_seq_lengths", False)):
++                raise RuntimeError("HY4 iHC PP preservation requires dynamic P2P shapes")
++            if int(getattr(self.config, "context_parallel_size", 1)) != 1:
++                raise RuntimeError("HY4 iHC PP preservation candidate is restricted to CP1")
++            if getattr(self.config, "virtual_pipeline_model_parallel_size", None) not in (None, 1):
++                raise RuntimeError("HY4 iHC PP preservation candidate excludes interleaved VPP")
+         from megatron.core.models.gpt.gpt_model import deprecate_inference_params
+ 
+         inference_context = deprecate_inference_params(inference_context, inference_params)
+@@ -113,10 +127,16 @@
+         if ihc_src is None and not self.pre_process:
+             ihc_src = self.decoder.input_tensor
+ 
+-        # Broadcast the single stream to the iHC channels: [s, b, h] -> [s, b, hc*h].
++        # Preserve each residual stream across pipeline stages.
+         ihc_input = ihc_src
+         if ihc_src is not None:
+-            ihc_input = self._broadcast_ihc_channels(ihc_src)
++            if not preserve_ihc_pp or self.pre_process:
++                if preserve_ihc_pp and ihc_src.size(-1) != self.config.hidden_size:
++                    raise RuntimeError("HY4 first stage expected an unexpanded embedding stream")
++                ihc_input = self._broadcast_ihc_channels(ihc_src)
++            elif ihc_src.size(-1) != self.hc_mult * self.config.hidden_size:
++                raise RuntimeError("HY4 PP stage did not receive all iHC channels: "
++                                   f"shape={tuple(ihc_src.shape)}")
+             if not self.pre_process:
+                 self.decoder.input_tensor = ihc_input
+ 
+@@ -136,7 +156,7 @@
+ 
+         # On non-post_process stages, reduce the hc_mult channels back to a single
+         # stream so the inter-stage pipeline tensor keeps config.hidden_size width.
+-        if not self.post_process and hidden_states is not None:
++        if not self.post_process and hidden_states is not None and not preserve_ihc_pp:
+             hidden_states = self._reduce_ihc_channels(hidden_states)
+ 
+         return self._postprocess(
+--- /dev/null
++++ b/mindspeed_bridge/models/hy_v4/modelling_hy_v4/sparse_sink_gradient.py
+@@ -0,0 +1,185 @@
++"""First-order sink score correction for the current same-length HY4 sparse path.
++
++The actual source clamps negative indices to zero before SFA. Its leading K-1
++rows are replaced by differentiable dense attention when K<S. This correction
++uses exactly the clamped op slots, preserves multiplicities, and skips those
++replaced rows. No model installation; numerical validation is still required.
++"""
++from __future__ import annotations
++
++import torch
++from torch.autograd.function import once_differentiable
++
++
++def validate_original_indices(indices, sequence, leading_rows_exact=True, batch=None):
++    """Fail before native SFA for unsupported shapes or potentially unsafe ids.
++
++    Negative values follow the pinned source's clamp_min(0), including duplicate
++    zero slots. This is a multiset forward contract, not scatter-mask deduplication.
++    """
++    if indices.ndim != 3 or indices.shape[1] != sequence:
++        raise ValueError("Expected [B,S,K] same-length indices")
++    if batch is not None and indices.shape[0] != batch:
++        raise ValueError("Indices batch differs from query batch")
++    if indices.dtype not in (torch.int32, torch.int64):
++        raise ValueError("Indices must be int32/int64")
++    width = indices.shape[-1]
++    if not 1 <= width <= sequence:
++        raise ValueError("Require 1 <= K <= S")
++    if not leading_rows_exact:
++        raise ValueError("Only the current leading dense replacement contract is covered")
++    if bool((indices >= sequence).any().item()):
++        raise ValueError("Positive out-of-range indices are unsafe for the native op")
++    if width == sequence:
++        expected = torch.arange(sequence, device=indices.device, dtype=indices.dtype)
++        if not torch.equal(indices, expected.view(1, 1, -1).expand_as(indices)):
++            raise ValueError("Full-window mode requires arange; arbitrary full-width slots are not covered")
++        return 0
++    leading = width - 1
++    # Only tail rows reach the final output through SFA. For each such row the
++    # kernel consumes all K slots because K <= query_position + 1.
++    active = indices[:, leading:].clamp_min(0)
++    positions = torch.arange(leading, sequence, device=indices.device).view(1, -1, 1)
++    if not bool((active <= positions).any(dim=-1).all().item()):
++        raise ValueError("Every active sparse row must contain at least one causal key")
++    return leading
++
++
++
++def _full_window_score_gradient(query, latent, qr, kr, raw, maximum, total, rho,
++                                grad_scaled, scale, query_tile=128):
++    """Same score correction for validated arange slots; bounded FP32 workspace.
++
++    All keys are contiguous and unique in this branch. Flatten query/head rows
++    for GEMMs, so key gradients sum those rows without gathers or index_add.
++    Do not use this branch for sparse, repeated, or clamped-negative slots.
++    """
++    sequence, batch, heads, width = query.shape
++    rope_width = qr.shape[-1]
++    gq = torch.empty_like(query, dtype=torch.float32)
++    gk = torch.zeros_like(latent, dtype=torch.float32)
++    gqr = torch.empty_like(qr, dtype=torch.float32)
++    gkr = torch.zeros_like(kr, dtype=torch.float32)
++    columns = torch.arange(sequence, device=query.device).view(1, 1, sequence)
++    for bi in range(batch):
++        k, rkey = latent[:, bi].float(), kr[:, bi, 0].float()
++        for qs in range(0, sequence, query_tile):
++            qe = min(sequence, qs + query_tile)
++            rows = qe - qs
++            q = query[qs:qe, bi].float().reshape(rows * heads, width)
++            r = qr[qs:qe, bi].float().reshape(rows * heads, rope_width)
++            score = ((q @ k.t()) + (r @ rkey.t())).reshape(rows, heads, sequence) * scale
++            positions = torch.arange(qs, qe, device=query.device).view(rows, 1, 1)
++            score = score.masked_fill(columns > positions, float('-inf'))
++            probability = torch.exp(score - maximum[qs:qe, bi].float().unsqueeze(-1))
++            probability = probability / total[qs:qe, bi].float().unsqueeze(-1)
++            f = rho[qs:qe, bi].float()
++            coefficient = (grad_scaled[qs:qe, bi].float() * raw[qs:qe, bi].float()).sum(-1) * f * (1-f)
++            dscore = (probability * coefficient.unsqueeze(-1) * scale).reshape(rows * heads, sequence)
++            gq[qs:qe, bi] = (dscore @ k).reshape(rows, heads, width)
++            gqr[qs:qe, bi] = (dscore @ rkey).reshape(rows, heads, rope_width)
++            gk[:, bi] += dscore.t() @ q
++            gkr[:, bi, 0] += dscore.t() @ r
++    return gq, gk, gqr, gkr
++
++
++class _SparseSinkScoreGradient(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, scaled, raw, query, latent, query_rope, key_rope,
++                maximum, total, rho, actual_indices, scale, leading_rows, query_tile, key_tile):
++        sequence, batch, heads, width = query.shape
++        if scaled.shape != query.shape or raw.shape != query.shape:
++            raise ValueError("Expected scaled/raw/query [S,B,H,D]")
++        if latent.shape != (sequence, batch, width):
++            raise ValueError("Expected shared latent [S,B,D]")
++        if query_rope.shape[:3] != query.shape[:3] or key_rope.shape != (sequence, batch, 1, query_rope.shape[-1]):
++            raise ValueError("Unexpected RoPE layouts")
++        if maximum.shape != (sequence, batch, heads) or total.shape != maximum.shape or rho.shape != maximum.shape:
++            raise ValueError("Unexpected softmax statistic layouts")
++        if maximum.requires_grad or total.requires_grad:
++            raise ValueError("Stats have gradients; attaching this correction would double-count")
++        if actual_indices.ndim != 3 or actual_indices.shape[:2] != (batch, sequence):
++            raise ValueError("Expected actual native slots [B,S,K]")
++        if actual_indices.dtype not in (torch.int32, torch.int64):
++            raise ValueError("Native slot ids must be integer")
++        k = actual_indices.shape[-1]
++        expected_leading = k-1 if k < sequence else 0
++        if int(leading_rows) != expected_leading or not 1 <= k <= sequence:
++            raise ValueError("Leading replacement must match the current source")
++        if k == sequence:
++            expected = torch.arange(sequence, device=actual_indices.device, dtype=actual_indices.dtype)
++            if not torch.equal(actual_indices, expected.view(1, 1, -1).expand_as(actual_indices)):
++                raise ValueError("Full-window mode requires the actual arange slots")
++        if bool(((actual_indices < 0) | (actual_indices >= sequence)).any().item()):
++            raise ValueError("Pass the already-clamped exact slots used by SFA")
++        active = slice(expected_leading, sequence)
++        if not bool((torch.isfinite(maximum[active]).all() & torch.isfinite(total[active]).all()
++                     & (total[active] > 0).all() & torch.isfinite(rho[active]).all()).item()):
++            raise ValueError("Nonfinite/empty active SFA statistics")
++        ctx.save_for_backward(query, latent, query_rope, key_rope, raw.detach(),
++                              maximum.detach(), total.detach(), rho.detach(), actual_indices)
++        ctx.scale = float(scale)
++        ctx.leading, ctx.query_tile, ctx.key_tile = int(leading_rows), int(query_tile), int(key_tile)
++        ctx.set_materialize_grads(False)
++        return scaled
++
++    @staticmethod
++    @once_differentiable
++    def backward(ctx, grad_scaled):
++        if grad_scaled is None:
++            return (None,) * 14
++        query, latent, qr, kr, raw, maximum, total, rho, indices = ctx.saved_tensors
++        sequence, batch, heads, width = query.shape
++        if indices.shape[-1] == sequence and ctx.leading == 0:
++            gq, gk, gqr, gkr = _full_window_score_gradient(
++                query, latent, qr, kr, raw, maximum, total, rho, grad_scaled, ctx.scale)
++            return (grad_scaled, None, gq.to(query.dtype), gk.to(latent.dtype),
++                    gqr.to(qr.dtype), gkr.to(kr.dtype), None, None, None, None, None, None, None, None)
++        rope_width = qr.shape[-1]
++        gq = torch.zeros_like(query, dtype=torch.float32)
++        gk = torch.zeros_like(latent, dtype=torch.float32)
++        gqr = torch.zeros_like(qr, dtype=torch.float32)
++        gkr = torch.zeros_like(kr, dtype=torch.float32)
++        for bi in range(batch):
++            # No extra derivative for leading rows: the caller's cat replacement
++            # already routes their gradient through the exact dense graph.
++            for qs in range(ctx.leading, sequence, ctx.query_tile):
++                qe = min(sequence, qs + ctx.query_tile)
++                rows = qe - qs
++                q = query[qs:qe, bi].float()
++                r = qr[qs:qe, bi].float()
++                f = rho[qs:qe, bi].float()
++                coefficient = (grad_scaled[qs:qe, bi].float() * raw[qs:qe, bi].float()).sum(-1) * f * (1-f)
++                m, l = maximum[qs:qe, bi].float().unsqueeze(-1), total[qs:qe, bi].float().unsqueeze(-1)
++                positions = torch.arange(qs, qe, device=query.device).view(rows, 1)
++                for ks in range(0, indices.shape[-1], ctx.key_tile):
++                    ke = min(indices.shape[-1], ks + ctx.key_tile)
++                    slots = indices[bi, qs:qe, ks:ke].long()
++                    flat_ids = slots.reshape(-1)
++                    columns = ke - ks
++                    k = latent[:, bi].index_select(0, flat_ids).float().reshape(rows, columns, width)
++                    k_rope = kr[:, bi, 0].index_select(0, flat_ids).float().reshape(rows, columns, rope_width)
++                    score = (torch.bmm(q, k.transpose(1, 2)) + torch.bmm(r, k_rope.transpose(1, 2))) * ctx.scale
++                    score = score.masked_fill((slots > positions).unsqueeze(1), float("-inf"))
++                    probability = torch.exp(score-m) / l
++                    dscore = probability * coefficient.unsqueeze(-1) * ctx.scale
++                    gq[qs:qe, bi] += torch.bmm(dscore, k)
++                    gqr[qs:qe, bi] += torch.bmm(dscore, k_rope)
++                    # Each slot contributes, including repeated/clamped-zero slots.
++                    # index_add sums both repeated keys and different query rows.
++                    k_contribution = torch.bmm(dscore.transpose(1, 2), q).reshape(-1, width)
++                    kr_contribution = torch.bmm(dscore.transpose(1, 2), r).reshape(-1, rope_width)
++                    gk[:, bi].index_add_(0, flat_ids, k_contribution)
++                    gkr[:, bi, 0].index_add_(0, flat_ids, kr_contribution)
++        return (grad_scaled, None, gq.to(query.dtype), gk.to(latent.dtype),
++                gqr.to(qr.dtype), gkr.to(kr.dtype), None, None, None, None, None, None, None, None)
++
++
++def attach_sparse_sink_score_gradient(scaled, raw, query, latent, query_rope, key_rope,
++                                      maximum, total, rho, actual_indices, scale, leading_rows,
++                                      query_tile=8, key_tile=128):
++    if query_tile <= 0 or key_tile <= 0:
++        raise ValueError("Tile sizes must be positive")
++    return _SparseSinkScoreGradient.apply(scaled, raw, query, latent, query_rope, key_rope,
++                                         maximum, total, rho, actual_indices, scale, leading_rows,
++                                         query_tile, key_tile)
+--- a/mindspeed_bridge/models/hy_v4/modelling_hy_v4/spec.py
++++ b/mindspeed_bridge/models/hy_v4/modelling_hy_v4/spec.py
+@@ -8,6 +8,8 @@
+ 
+ from __future__ import annotations
+ 
++from copy import copy
++from functools import partial
+ from typing import Optional
+ 
+ from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
+@@ -38,6 +40,13 @@
+ )
+ from mindspeed_bridge.models.hy_v4.modelling_hy_v4.layer import Hy4TransformerLayer
+ from mindspeed_bridge.models.hy_v4.modelling_hy_v4.model import Hy4FinalNorm
++
++
++def _build_shared_expert(factory, *, config, **kwargs):
++    # HY4 applies the SwiGLU clamp only to routed experts.
++    shared_config = copy(config)
++    shared_config.activation_func_clamp_value = None
++    return factory(config=shared_config, **kwargs)
+ 
+ 
+ def _unwrap_mlp_spec(spec):
+@@ -111,6 +120,13 @@
+         moe_layer_spec, fuse_layernorm_pre_moe = _unwrap_mlp_spec(
+             _get_moe_module_spec(config=config, backend=backend)
+         )
++        submodules = (
++            moe_layer_spec.keywords["submodules"]
++            if isinstance(moe_layer_spec, partial)
++            else moe_layer_spec.submodules
++        )
++        if submodules.shared_experts is not None:
++            submodules.shared_experts = partial(_build_shared_expert, submodules.shared_experts)
+     if 0 in moe_layer_pattern:
+         dense_mlp_layer_spec, fuse_layernorm_pre_dense = _unwrap_mlp_spec(
+             _get_hy4_dense_mlp_spec(config=config, backend=backend)
