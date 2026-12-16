@@ -464,10 +464,10 @@ index 0000000..65fd0e0
 +        indexer.forward = MethodType(weights_forward(indexer.forward), indexer)
 diff --git a/vllm_ascend/models/deepseek_v4/rl_lifecycle.py b/vllm_ascend/models/deepseek_v4/rl_lifecycle.py
 new file mode 100644
-index 0000000..ca070e4
+index 0000000..fa1f362
 --- /dev/null
 +++ b/vllm_ascend/models/deepseek_v4/rl_lifecycle.py
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,52 @@
 +# Copyright 2025 Bytedance Ltd. and/or its affiliates
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -501,6 +501,10 @@ index 0000000..ca070e4
 +        projection.install(layer)
 +    for impl in c4_layers:
 +        impl.get_kv_plan = c4_pages.get_plan_wrapper(impl.get_kv_plan, runner)
++    if runner.vllm_config.use_v2_model_runner:
++        from vllm_ascend.patch.worker.patch_v2.patch_model_runner import install_vision_dp_sync
++
++        install_vision_dp_sync()
 +    runner._vision_rl = True
 +
 +
@@ -625,6 +629,90 @@ index 2e93646..5bc92be 100644
  
  
  class DeepseekV4VisionBlock(nn.Module):
+diff --git a/vllm_ascend/patch/__init__.py b/vllm_ascend/patch/__init__.py
+index bd4d43b..b9b9cd8 100644
+--- a/vllm_ascend/patch/__init__.py
++++ b/vllm_ascend/patch/__init__.py
+@@ -1666,6 +1666,19 @@
+ #    Future Plan:
+ #       Remove once upstream dispatches sharded PCP decode with local counts.
+ #
++#   4. `vllm.v1.worker.gpu.dp_utils.dist`
++#    Why:
++#       A Vision RL rollout stalled in one of the TP ranks' DP collectives.
++#    How:
++#       In V2 Vision RL workers, reduce graph modes within TP and exchange
++#       CPU batch descriptors across DP once per TP group. Keep upstream
++#       graph selection, padding and sync reuse, including the skip path.
++#    Related PR (if no, explain why):
++#       No upstream PR yet. The stall was observed on Ascend with EP.
++#    Future Plan:
++#       Remove the local binding when vLLM coordinates TP and DP together
++#       or exposes a hook for exchanging the descriptor.
++#
+ # ** 34. File: platform/patch_vision.py**
+ # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ #   1. `vllm.model_executor.models.vision.FusedInputNorm.forward`
+diff --git a/vllm_ascend/patch/worker/patch_v2/patch_model_runner.py b/vllm_ascend/patch/worker/patch_v2/patch_model_runner.py
+index 95609d3..1f23299 100644
+--- a/vllm_ascend/patch/worker/patch_v2/patch_model_runner.py
++++ b/vllm_ascend/patch/worker/patch_v2/patch_model_runner.py
+@@ -3,13 +3,55 @@
+
+ from contextlib import AbstractContextManager
+
++import torch
++import torch.distributed as dist
++from vllm.distributed.parallel_state import get_dp_group, get_tp_group
+ from vllm.v1.kv_cache_interface import KVCacheConfig
++from vllm.v1.worker.gpu import dp_utils
+ from vllm.v1.worker.gpu import model_runner as upstream
+ from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
+
+ from vllm_ascend.attention.context_parallel.common_cp import is_pcp_decode_sharding_enabled
+ from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+
++# vLLM ced6857a packs six rows per DP rank. TP peers share the batch and vote on graph mode.
++_DP_FIELDS = 6
++_GRAPH_MODE = 1
++
++
++class _VisionDPCollectives:
++    """Adapt only the V2 batch descriptor exchange in a Vision RL worker."""
++
++    def __getattr__(self, name):
++        return getattr(dist, name)
++
++    def all_reduce(self, tensor, op=dist.ReduceOp.SUM, group=None, async_op=False):
++        dp = get_dp_group()
++        if (
++            group is not dp.cpu_group
++            or async_op
++            or op != dist.ReduceOp.SUM
++            or tensor.dtype != torch.int32
++            or tensor.shape != (_DP_FIELDS, dp.world_size)
++        ):
++            return dist.all_reduce(tensor, op=op, group=group, async_op=async_op)
++
++        tp = get_tp_group()
++        dist.reduce(tensor[_GRAPH_MODE], dst=tp.ranks[0], op=dist.ReduceOp.MIN, group=tp.cpu_group)
++        if tp.rank_in_group == 0:
++            gathered = [torch.empty_like(tensor) for _ in dp.ranks] if dp.rank_in_group == 0 else None
++            dist.gather(tensor, gathered, dst=dp.ranks[0], group=dp.cpu_group)
++            if gathered is not None:
++                # Ascend's batch-invariant sum does not support out=.
++                tensor.copy_(torch.stack(gathered).sum(dim=0, dtype=tensor.dtype))
++            dist.broadcast(tensor, src=dp.ranks[0], group=dp.cpu_group)
++        dist.broadcast(tensor, src=tp.ranks[0], group=tp.cpu_group)
++
++
++def install_vision_dp_sync():
++    # Rebind the local import only. Never modify torch.distributed.all_reduce.
++    dp_utils.dist = _VisionDPCollectives()
++
+
+ # TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
+ # rank-local request counts.
 diff --git a/vllm_ascend/platform.py b/vllm_ascend/platform.py
 index 8868f0f..b86c5cb 100644
 --- a/vllm_ascend/platform.py

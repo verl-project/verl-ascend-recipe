@@ -53,7 +53,7 @@ export RECIPE=/path/to/verl-ascend-recipe/DeepSeek-V4-Flash-Vision
 export MODEL_PATH=/models/DeepSeek-V4-Flash-Vision-Exp-bf16
 ```
 
-每份独立源码执行一次。共享目录只需执行一次。以下命令先检查全部六份补丁，再依次应用。
+每份独立源码执行一次。共享目录只需执行一次。若之前使用了 vLLM 本体补丁，请使用干净的固定版本，避免旧补丁绕过新的同步逻辑。以下命令先检查全部五份补丁，再依次应用。
 
 ```bash
 python3 - <<'PY'
@@ -160,7 +160,7 @@ DATA_DIR=/datasets/geometry3k DSV4_PERF_DIR=/logs/dsv4/geometry3k \
 
 ## 补丁范围
 
-两种 Runner 共用六份补丁，其中 vLLM 补丁只作用于 V2。Megatron Core 和 TransformerEngine NPU 的补丁是[独立的运行时修复](patch/prerequisites/README_A3.md)。Megatron Bridge 和 TransferQueue 沿用固定版本。各补丁的基线和 SHA-256 见 [manifest](patch/manifest_A3.json)。
+两种 Runner 共用五份补丁。vLLM 沿用固定版本，V2 的批次同步由 vLLM-Ascend 适配。Megatron Core 和 TransformerEngine NPU 的补丁是[独立的运行时修复](patch/prerequisites/README_A3.md)。Megatron Bridge 和 TransferQueue 沿用固定版本。各补丁的基线和 SHA-256 见 [manifest](patch/manifest_A3.json)。
 
 | 补丁 | 解决的问题 | 具体处理 |
 | --- | --- | --- |
@@ -170,11 +170,11 @@ DATA_DIR=/datasets/geometry3k DSV4_PERF_DIR=/logs/dsv4/geometry3k \
 | [mindspeed-bridge_A3.patch](patch/mindspeed-bridge_A3.patch) · 9 个文件 | 纯文本因果窗口会遮住图像内后续 token，打包后的图像位置也可能错位 | 校验图像块、网格与 patch 的对应关系，在文档边界内生成图像双向注意力窗口。视觉塔采用与 Rollout 一致的 BSND v3 Attention。 |
 | MindSpeed-Bridge · MoE 路由 | 图像 token 需要视觉偏置。PP4 交错反向重算可能取到另一批 token 的 ID | 从 checkpoint 加载 FP32 `bias_vl`，区分文本和图像路由。把 ID 与各 micro-batch 的 THD 元数据绑定，反向重算时恢复。 |
 | MindSpeed-Bridge · 可选配置 | Vision 路由绕过了 Megatron 的回放接口。融合 mHC 在两个算子之间将 FP32 系数降精度后再转回 FP32 | 在自定义路由中接入回放接口。融合路径保留 `h_post` 和 `h_res` 的 FP32 精度。 |
-| [vllm-ascend_A3.patch](patch/vllm-ascend_A3.patch) · 15 个文件 | 重复展开图片或让分块预填充切入图像，会改变可见上下文 | 识别已展开的图像块，同步和异步调度时保持双向区间完整。ratio-4 prefill 只重算可见范围超出原滑窗的行，复用压缩 key。 |
+| [vllm-ascend_A3.patch](patch/vllm-ascend_A3.patch) · 17 个文件 | 重复展开图片或让分块预填充切入图像，会改变可见上下文 | 识别已展开的图像块，同步和异步调度时保持双向区间完整。ratio-4 prefill 只重算可见范围超出原滑窗的行，复用压缩 key。 |
 | vLLM-Ascend · 数值与 Graph | 两端视觉算子、TP 求和、矩阵形状及物理页顺序都会影响结果。EP 内各 rank 还需要一致的执行模式 | 对齐 RoPE、RMSNorm、Attention 和 SwiGLU。`wo_b` 仅 TP 求和用 FP32，小投影补至 16 行后切回。按逻辑顺序映射 C4 页，并汇总 TP/DP 工作量与 Graph 模式。 |
 | vLLM-Ascend · 卸载与同步 | Rollout 休眠时整份锁页备份占用过大，更新后推理态专家权重轴序与 checkpoint 不同 | 使用可分页备份和可复用的 16 MiB 锁页缓冲。重载时仅跳过目标不存在的 `tid2eid` 缓冲。 |
 | vLLM-Ascend · V2 | V2 的请求和页表接口与 V1 不同 | 从编码器缓存恢复去除前导填充后的图像区间，传入注意力元数据。在写入 V2 页表前检查物理页号。 |
-| [vllm_A3.patch](patch/vllm_A3.patch) · 1 个文件 | V2 下同一 EP 组可能选择不同的 Graph 模式 | 先在 TP 组内取共同支持的模式，再由代表 rank 在 DP 组内交换批次信息并广播。合并时保留 int32，避免使用 Ascend 批次不变模式不支持的 `out` 参数。仅在 `DSV4_VISION_RL=1` 时启用。 |
+| vLLM-Ascend · V2 批次同步 | 四机推理时曾有一个 DP 组停在批次同步，其他组在等待任务 | 先在 TP 组内取共同支持的模式，再由代表 rank 在 DP 组内交换批次信息并广播。合并时保留 int32，避免使用 Ascend 批次不变模式不支持的 `out` 参数。仅在 `DSV4_VISION_RL=1` 时启用。 |
 | [megatron-lm_A3.patch](patch/prerequisites/megatron-lm_A3.patch) · 1 个文件 | 优化器卸载时，即使传入 `pin_cpu_params=False` 仍会锁页 | 复制参数后按已有开关决定是否锁页。默认开启行为和优化器算法保持不变。 |
 | [transformer-engine-npu_A3.patch](patch/prerequisites/transformer-engine-npu_A3.patch) · 1 个文件 | EP 分发后某个专家可能分到零个 token，空输入可能触发分组矩阵乘故障 | 按分组类型返回正确形状和 dtype 的空张量或零张量，跳过空的权重梯度累加。非空输入走原路径。 |
 
@@ -231,7 +231,7 @@ DATA_DIR=/datasets/geometry3k DSV4_PERF_DIR=/logs/dsv4/geometry3k \
 
 ### 当前补丁的验证范围
 
-六份补丁已通过应用、回退及 CPU 测试。固定轨迹复核、实际 Graph replay 和吞吐对比仍待验证。
+五份补丁已通过应用和回退检查。上述 V2 四机实验使用了 vLLM 本体补丁。迁移到 vLLM-Ascend 后，已在单机 CPU 上用 Gloo 对照 64 个进程的调度结果。四机回归、固定轨迹复核、实际 Graph replay 和吞吐对比仍待验证。
 
 CPU 用例覆盖相邻图片、同步和异步调度、PP 重算、C4 页表容量（16、24、32）与越界、分块拷贝、空专家、两桶权重同步及更新前异常检查。启动模拟覆盖 Graph、Eager、命令行覆盖和错误返回。此前在 A3 头节点用并发 16 预览了 verl 配置，检查了两套数据、评分函数、processor、256 专家的 Vision provider 和 Ascend 扩展导入。
 

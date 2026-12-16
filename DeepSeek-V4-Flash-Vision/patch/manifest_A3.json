@@ -3,24 +3,13 @@
     {
       "directory": "vllm-ascend",
       "base_commit": "c09d3e20b9c45c80b34ae3781440d90904a44023",
-      "files": 15,
-      "purpose": "Vision prefill, projections, C4 pages, V1 EP scheduling, V2 image ranges and CaMem",
+      "files": 17,
+      "purpose": "Vision prefill, projections, C4 pages, V1 EP scheduling, V2 image ranges, TP/DP batch sync and CaMem",
       "patch": "vllm-ascend_A3.patch",
-      "sha256": "621d26896c1c17ea77cc60da515f0ac1443665c801539ba833ed38dab3d1c1e3",
+      "sha256": "747a2d5c2644d5f0f6a80e24aa09c8cb20c6cd2deeb998037e42dc75635fd1b5",
       "scope": "model-adaptation",
-      "additions": 498,
+      "additions": 557,
       "deletions": 29
-    },
-    {
-      "directory": "vllm",
-      "base_commit": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
-      "files": 1,
-      "purpose": "Model Runner V2 Graph mode agreement across TP and DP ranks for Vision rollouts",
-      "patch": "vllm_A3.patch",
-      "sha256": "3033467f3a8fe577c373bafc1488e91e1117b5523a8d90cb0b0589e96aa0ecdf",
-      "scope": "model-adaptation",
-      "additions": 14,
-      "deletions": 1
     },
     {
       "directory": "mindspeed-bridge",
@@ -70,7 +59,8 @@
   ],
   "unpatched_dependencies": {
     "megatron-bridge": "fcbb6031103d0ca845c1a54d4fee55ecfcca17b6",
-    "transfer-queue": "06ad9c9022d49bb4791289edb3b50951fe665e9f"
+    "transfer-queue": "06ad9c9022d49bb4791289edb3b50951fe665e9f",
+    "vllm": "ced6857afa0ea7b2e3f0846a62e1394e90f15607"
   },
   "processor_sha256": {
     "encoding_dsv4.py": "b4bbb74bbb11a9c8ada04daa30cc7de7dba3abba08e9ade06d38b51a3d0d1701",
