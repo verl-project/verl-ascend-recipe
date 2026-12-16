@@ -1,0 +1,157 @@
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py
+index ff9166fc215e0c699e60223fd59d1d37fa929fd4..04838051a521186612d15b8119e89645971fe479 100644
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py
+@@ -18,6 +18,8 @@
+ from dataclasses import dataclass
+ from typing import NoReturn, Optional, Union
+ 
++import os
++
+ import torch
+ 
+ from megatron.core import tensor_parallel
+@@ -163,8 +165,9 @@ class DSv4HybridAttention(Attention):
+         rope_base = self.config.csa_compress_rotary_base if use_compressed_yarn else self.config.rotary_base
+         self._dsv4_compress_ratio = compress_ratio
+         self._dsv4_rope_base = rope_base
+-        self._dsv4_uses_yarn_rope = use_compressed_yarn
+-        if not use_compressed_yarn:
++        use_yarn = use_compressed_yarn or os.environ.get("DSV4_ALIGN_SWA_YARN") == "1"
++        self._dsv4_uses_yarn_rope = use_yarn
++        if not use_yarn:
+             self.rotary_pos_emb = RotaryEmbedding(
+                 self.config.qk_pos_emb_head_dim,
+                 rotary_percent=self.config.rotary_percent,
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
+index 91240603bd81e218272ad815f06439896f64385d..e061c3b1f8fd4c27e8c79e52187c5b45fff74bdb 100644
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
+@@ -875,6 +875,7 @@ class Compressor(MegatronModule):
+             nvtx_range_pop("compressor")
+             return None
+ 
++
+         kv = self._eager_compressed_kv(x)
+         n_compressed = sq // ratio
+ 
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/hyper_connection.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/hyper_connection.py
+index ac2e922d9e61df224e48c3aa04097d21e9f9f9a8..0761edfadf4f6c70fb21e51ef4175df3ad6d2ace 100644
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/hyper_connection.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/hyper_connection.py
+@@ -174,9 +174,17 @@ def learned_output_contract(
+     head_fn = head_fn.to(torch.float32)
+     base = base.to(torch.float32)
+     scale = scale.to(torch.float32)
+-    rsqrt = torch.rsqrt(hidden_states.square().mean(-1, keepdim=True) + eps)
+-    mixes = F.linear(hidden_states, head_fn) * rsqrt
+-    pre = torch.sigmoid(mixes * scale + base) + eps
++    if __import__("os").environ.get("DSV4_ALIGN_HC_HEAD") == "1":
++        import torch_npu
++        normalized = torch_npu.npu_rms_norm(
++            hidden_states, torch.ones(hidden_states.shape[-1], device=hidden_states.device, dtype=torch.float32), eps
++        )[0]
++        mixes = F.linear(normalized, head_fn)
++        pre = torch.sigmoid(mixes * scale + base) + 1e-6
++    else:
++        rsqrt = torch.rsqrt(hidden_states.square().mean(-1, keepdim=True) + eps)
++        mixes = F.linear(hidden_states, head_fn) * rsqrt
++        pre = torch.sigmoid(mixes * scale + base) + eps
+     y = torch.sum(pre.unsqueeze(-1) * hidden_states.view(*hidden_states.shape[:-1], n, -1), dim=-2)
+     return y.to(dtype)
+ 
+@@ -348,6 +356,8 @@ class HyperConnectionModule(MegatronModule):
+                 self.norm_eps,
+             )
+             self._fused_collapsed_stream = collapsed.to(x.dtype)
++            if __import__("os").environ.get("DSV4_ALIGN_MHC_FP32") == "1":
++                return self._fused_collapsed_stream, h_post, h_res
+             return self._fused_collapsed_stream, h_post.to(x.dtype), h_res.to(x.dtype)
+ 
+         # Reference chain: projection + norm, mapping, then Sinkhorn.
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/mhc_fused.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/mhc_fused.py
+index 71ad8717742e4643417ddc3f83c3f5ce8da55392..c54188e17e6668230de6fa96db5d9cd4586b72fb 100644
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/mhc_fused.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/mhc_fused.py
+@@ -105,6 +105,29 @@ def compute_fused_mhc_mappings(
+     return post, residual, collapsed.to(hidden_streams.dtype)
+ 
+ 
++class _ServingHcPostFunction(torch.autograd.Function):
++    """Opt-in serving arithmetic with the existing mathematical MHC backward."""
++
++    @staticmethod
++    def forward(ctx, residual, mapping, output, post):
++        import os
++        if not hasattr(torch.ops._C_ascend, "npu_hc_post"):
++            library = os.environ.get("DSV4_HC_POST_LIBRARY")
++            if not library:
++                raise RuntimeError("DSV4_ALIGN_HC_POST requires DSV4_HC_POST_LIBRARY or a registered npu_hc_post")
++            torch.ops.load_library(library)
++        ctx.save_for_backward(residual, mapping, output, post)
++        return torch.ops._C_ascend.npu_hc_post(output, residual, post, mapping)
++
++    @staticmethod
++    def backward(ctx, grad_output):
++        residual, mapping, output, post = ctx.saved_tensors
++        ops = _ops()
++        _require_ops(ops, ("mhc_post_backward",), "DSV4_ALIGN_HC_POST=1")
++        return tuple(ops.mhc_post_backward(grad_output.contiguous(), residual, mapping, output, post))
++
++
++
+ def fused_h_post_bda(
+     h_res: torch.Tensor,
+     original_residual: torch.Tensor,
+@@ -135,7 +158,10 @@ def fused_h_post_bda(
+     # output layout depends on the wheel, so accept both documented spellings.
+     ops = _ops()
+     _require_ops(ops, ("mhc_post",), "fused mHC post")
+-    fused = ops.mhc_post(residual_bsnd, mapping_bsnn, output_bsd, post_bsn)
++    if __import__("os").environ.get("DSV4_ALIGN_HC_POST") == "1":
++        fused = _ServingHcPostFunction.apply(residual_bsnd, mapping_bsnn, output_bsd, post_bsn)
++    else:
++        fused = ops.mhc_post(residual_bsnd, mapping_bsnn, output_bsd, post_bsn)
+     if isinstance(fused, (tuple, list)):
+         fused = next(value for value in fused if isinstance(value, torch.Tensor))
+     if tuple(fused.shape) == (batch, sequence, streams * hidden):
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/rope_fused.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/rope_fused.py
+index 1591d0ac4a39cfb3f1a733f72c9153cc2255c807..bd609758395fc608599376ba2c7e24ee3f79e8c0 100644
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/rope_fused.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/rope_fused.py
+@@ -36,6 +36,7 @@ Covered variants (``config.rotary_interleaved`` must be False):
+ 
+ from __future__ import annotations
+ 
++import os
+ from typing import Optional
+ 
+ import torch
+@@ -134,6 +135,27 @@ def fused_apply_rotary(
+         x = t_rot.contiguous()
+         mode = "half"
+ 
++    if os.environ.get("DSV4_ALIGN_ROPE_FP32") == "1":
++        # Preserve FP32 table and multiply/add precision used by serving's
++        # InplacePartialRotaryMul. Autograd differentiates this reference path.
++        cos = torch.cos(freqs.float()) * mscale
++        sin = torch.sin(freqs.float()) * mscale
++        if inverse:
++            sin = -sin
++        xf = x.float()
++        if mode == "interleave":
++            rotated = torch.stack((-xf[..., 1::2], xf[..., 0::2]), dim=-1).flatten(-2)
++        else:
++            first, second = torch.chunk(xf, 2, dim=-1)
++            rotated = torch.cat((-second, first), dim=-1)
++        out = (xf * cos + rotated * sin).to(x.dtype)
++        if mla_rotary_interleaved and mode == "half":
++            first, second = torch.chunk(out, 2, dim=-1)
++            out = torch.stack((first, second), dim=-1).flatten(-2)
++        if squeeze_head:
++            out = out.squeeze(-2)
++        return out if t_pass.numel() == 0 else torch.cat((out, t_pass), dim=-1)
++
+     cos = (torch.cos(freqs) * mscale).to(x.dtype)
+     sin = (torch.sin(freqs) * mscale).to(x.dtype)
+     if inverse:

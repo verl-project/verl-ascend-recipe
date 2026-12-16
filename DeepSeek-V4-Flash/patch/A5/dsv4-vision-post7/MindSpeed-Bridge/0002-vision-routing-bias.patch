@@ -1,0 +1,367 @@
+diff --git a/mindspeed_bridge/features/feature_list.py b/mindspeed_bridge/features/feature_list.py
+index 22088425f873e8e1a0cca5df6ac86509dbabc0a5..15fadbfad7c0574a3303fb152adb051ed08ff7ef 100644
+--- a/mindspeed_bridge/features/feature_list.py
++++ b/mindspeed_bridge/features/feature_list.py
+@@ -25,6 +25,7 @@ from mindspeed.features_manager.transformer.flash_attention.fusion_attention_v1_
+ 
+ from mindspeed_bridge.features.data.vlm_datasets.shuffle_control import PreloadedVLMShuffleControlFeature
+ from mindspeed_bridge.features.megatron.common.dsa_index_share_recompute import DSAIndexShareRecomputeFeature
++from mindspeed_bridge.features.megatron.deepseek_v4_flash.vision_router_ids import VisionRouterIDsFeature
+ from mindspeed_bridge.features.megatron.glm.dsa_indexer_loss_scale import DSAIndexerLossScaleFeature
+ from mindspeed_bridge.features.megatron.common.fast_multi_tensor_scale import FastMultiTensorScaleFeature
+ from mindspeed_bridge.features.megatron.deepseek_v4_flash.moe_fb_overlap import MoEFwdBwdOverlapFeature
+@@ -84,6 +85,7 @@ def create_bridge_features_list() -> list:
+         GDNFeature(),
+         NPUProfilingFeature(),
+         DSAIndexShareRecomputeFeature(),
++        VisionRouterIDsFeature(),
+         DSAIndexerLossScaleFeature(),
+         OptimizeSendRecvCommFeature(),
+         MHCFeature(),
+diff --git a/mindspeed_bridge/features/megatron/deepseek_v4_flash/vision_router_ids.py b/mindspeed_bridge/features/megatron/deepseek_v4_flash/vision_router_ids.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2965b611f72fd0fd2564a849c9a37718bcd9999d
+--- /dev/null
++++ b/mindspeed_bridge/features/megatron/deepseek_v4_flash/vision_router_ids.py
+@@ -0,0 +1,43 @@
++# Copyright 2026 Huawei Technologies Co., Ltd.
++#
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++# Licensed under the Apache License, Version 2.0.
++"""Preserve DSv4 vision routing IDs during BF16 recomputation."""
++
++from megatron_adaptor.features_manager.mindspeed_feature import MindSpeedFeature
++
++from mindspeed_bridge.features.adaptor import get_bridge_model_config
++
++
++class VisionRouterIDsFeature(MindSpeedFeature):
++    def __init__(self):
++        super().__init__(feature_name="dsv4_vision_router_ids", optimization_level=0)
++
++    def is_need_apply(self, args):
++        from mindspeed_bridge.models.deepseek_v4_flash_vision.deepseek_v4_flash_vision_provider import (
++            DeepSeekV4FlashVisionModelProvider,
++        )
++
++        return isinstance(get_bridge_model_config(args), DeepSeekV4FlashVisionModelProvider)
++
++    def register_patches(self, patch_manager, args):
++        from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.router import (
++            checkpoint_forward_vision_ids_wrapper,
++        )
++
++        patch_manager.register_patch(
++            "megatron.core.tensor_parallel.random.CheckpointFunction.forward",
++            checkpoint_forward_vision_ids_wrapper,
++        )
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
+index ae4447aec35da0323cc28a7ff335186e9fb07928..4ec11e5ce6745cd3414154547520709e5850689e 100644
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
+@@ -29,11 +29,18 @@ model forward; only layers whose table was actually loaded route by table.
+ from __future__ import annotations
+ 
+ import threading
++from contextlib import contextmanager
++from functools import wraps
+ 
+ import torch
+ import torch.nn.functional as F
+ 
+ from megatron.core.transformer.moe.router import TopKRouter
++from megatron.core.transformer.moe.moe_utils import (
++    apply_router_token_dropping,
++    compute_routing_scores_for_aux_loss,
++    topk_routing_with_score_function,
++)
+ 
+ _tls = threading.local()
+ 
+@@ -50,6 +57,42 @@ def _get_input_ids() -> torch.Tensor | None:
+     return getattr(_tls, "input_ids", None)
+ 
+ 
++@contextmanager
++def vision_router_input_ids(input_ids):
++    """Scope token IDs to one vision forward."""
++    previous = _get_input_ids()
++    active = getattr(_tls, "vision_active", False)
++    _tls.input_ids = input_ids.detach()
++    _tls.vision_active = True
++    try:
++        yield
++    finally:
++        if previous is None:
++            del _tls.input_ids
++        else:
++            _tls.input_ids = previous
++        _tls.vision_active = active
++
++
++def checkpoint_forward_vision_ids_wrapper(fn):
++    """Capture IDs when MCore creates a checkpoint, not when it replays it."""
++
++    @wraps(fn)
++    def wrapper(ctx, run_function, distribute_saved_activations, *args):
++        if not getattr(_tls, "vision_active", False):
++            return fn(ctx, run_function, distribute_saved_activations, *args)
++        saved_ids = _get_input_ids().detach().clone()
++
++        @wraps(run_function)
++        def replay(*inputs):
++            with vision_router_input_ids(saved_ids):
++                return run_function(*inputs)
++
++        return fn(ctx, replay, distribute_saved_activations, *args)
++
++    return wrapper
++
++
+ def _topk_probs_with_indices(logits, topk, indices, use_pre_softmax, score_function, scaling_factor):
+     """Per-slot routing probabilities from precomputed top-k indices.
+ 
+@@ -128,10 +171,145 @@ class Dsv4HashRouter(TopKRouter):
+         if not hasattr(self, "tid2eid"):
+             self.register_buffer("tid2eid", torch.zeros(config.vocab_size, self.topk, dtype=torch.long))
+ 
++        vision = getattr(config, "vision_config", None)
++        if getattr(vision, "vision_n_layers", 0) > 0:
++            self.register_buffer("bias_vl", torch.zeros(config.num_moe_experts, dtype=torch.float32))
++
++    def _apply(self, fn, recurse=True):
++        # Preserve the checkpoint's FP32 bias through model-wide BF16 casts.
++        bias = getattr(self, "bias_vl", None)
++
++        def apply_with_fp32_bias(tensor):
++            converted = fn(tensor)
++            if tensor is bias and converted.dtype != torch.float32:
++                if not tensor.is_meta and not converted.is_meta:
++                    # Recover values before a lossy dtype conversion. For meta
++                    # materialization, retain fn's newly allocated storage.
++                    return tensor.to(device=converted.device, dtype=torch.float32)
++                return converted.float()
++            return converted
++
++        return super()._apply(apply_with_fp32_bias, recurse=recurse)
++
++    def _vision_input_ids(self, logits):
++        """Align full CP-local IDs to the router's contiguous TP sequence shard."""
++        ids = _get_input_ids()
++        expected = (logits.shape[1], logits.shape[0])
++        if ids is not None and tuple(ids.shape) == expected:
++            return ids
++        if ids is not None and ids.ndim == 2 and getattr(self.config, "sequence_parallel", False):
++            # Keep the scoped IDs intact for checkpoint replay.
++            # Use the router's actual TP group, not a global rank or EP group.
++            group = self.tp_group
++            if group is not None and tuple(ids.shape) == (expected[0], expected[1] * group.size()):
++                return ids.narrow(1, group.rank() * expected[1], expected[1])
++        raise RuntimeError("Vision routing requires aligned [batch, sequence] input_ids")
++
++    def _vision_image_mask(self, logits):
++        ids = self._vision_input_ids(logits)
++        ids = ids.t().reshape(-1)
++        vocab = self.config.vocab_size
++        return ((ids >= 129257) & (ids < 129262)) | ((ids >= vocab) & (ids < vocab + 5))
++
++    def _routing_vision_learned(self, logits, padding_mask=None):
++        """Top-k routing function
++
++        Args:
++            logits (torch.Tensor): Logits tensor after gating.
++            padding_mask (torch.Tensor, optional): Boolean mask indicating non-padding tokens.
++                                                   Shape [seq_length, bsz]. True for valid tokens,
++                                                   False for padding tokens. Defaults to None.
++
++        Returns:
++            probs (torch.Tensor): The probabilities of token to experts assignment.
++            routing_map (torch.Tensor): The mapping of token to experts assignment,
++                with shape [num_tokens, num_experts].
++        """
++        if self.score_function != "sqrtsoftplus" or self.routing_type == "sinkhorn":
++            raise ValueError("DSv4 vision routing requires sqrtsoftplus top-k routing")
++        image_mask = self._vision_image_mask(logits)
++        text_bias = self.expert_bias
++        if text_bias is None:
++            text_bias = torch.zeros_like(self.bias_vl)
++        row_bias = torch.where(image_mask.unsqueeze(1), self.bias_vl, text_bias)
++        seq_length, bsz = logits.shape[:2]
++        logits = logits.view(-1, self.config.num_moe_experts)
++
++        # Flatten padding_mask to [num_tokens] if provided
++        if padding_mask is not None:
++            padding_mask = padding_mask.reshape(-1)
++
++        # Apply Z-Loss
++        logits = self.apply_z_loss(logits, padding_mask=padding_mask)
++
++        # Calculate probs and routing_map for token dispatching
++        probs, routing_map = topk_routing_with_score_function(
++            logits,
++            self.topk,
++            use_pre_softmax=self.config.moe_router_pre_softmax,
++            num_groups=self.config.moe_router_num_groups,
++            group_topk=self.config.moe_router_group_topk,
++            scaling_factor=self.config.moe_router_topk_scaling_factor,
++            score_function=self.score_function,
++            expert_bias=row_bias,
++            fused=False,
++            router_replay=self.router_replay,
++        )
++
++        # Apply token dropping to probs and routing_map.
++        if self.config.moe_expert_capacity_factor is not None:
++            probs, routing_map = apply_router_token_dropping(
++                probs,
++                routing_map,
++                router_topk=self.topk,
++                capacity_factor=self.config.moe_expert_capacity_factor,
++                drop_policy=self.config.moe_token_drop_policy,
++                pad_to_capacity=self.config.moe_pad_expert_input_to_capacity,
++            )
++
++        # Apply each aux loss type and attach aux loss autograd function to probs
++        if self.training and torch.is_grad_enabled() and self.is_aux_loss_enabled():
++            # Calculate scores and routing_map for aux loss
++            routing_map_for_aux_loss, scores_for_aux_loss = compute_routing_scores_for_aux_loss(
++                logits,
++                self.topk,
++                self.score_function,
++                fused=self.config.moe_router_fusion,
++                padding_mask=padding_mask,
++            )
++            probs = self._apply_aux_loss(
++                probs,
++                scores_for_aux_loss,
++                routing_map_for_aux_loss,
++                with_padding_mask=padding_mask is not None,
++            )
++            probs = self._apply_seq_aux_loss(
++                probs,
++                scores_for_aux_loss,
++                routing_map_for_aux_loss,
++                seq_length,
++                bsz,
++                with_padding_mask=padding_mask is not None,
++            )
++            probs = self._apply_global_aux_loss(
++                probs,
++                scores_for_aux_loss,
++                routing_map_for_aux_loss,
++                with_padding_mask=padding_mask is not None,
++            )
++
++        # Optionally apply expert bias
++        self._apply_expert_bias(routing_map, padding_mask=padding_mask)
++
++        return probs, routing_map
++
+     def routing(self, logits, padding_mask=None):
+         if not _is_hash_layer(self):
++            if hasattr(self, "bias_vl"):
++                return self._routing_vision_learned(logits, padding_mask)
+             return super().routing(logits, padding_mask)
+-        input_ids = _get_input_ids()
++        image_mask = self._vision_image_mask(logits) if hasattr(self, "bias_vl") else None
++        input_ids = self._vision_input_ids(logits) if image_mask is not None else _get_input_ids()
+         if input_ids is None:
+             return super().routing(logits, padding_mask)
+         # Entered with [seq, bs, E]; flatten as the original routing does
+@@ -146,6 +324,10 @@ class Dsv4HashRouter(TopKRouter):
+         if ids.numel() and bool((ids >= self.tid2eid.size(0)).any()):
+             ids = torch.where(ids >= self.tid2eid.size(0), torch.zeros_like(ids), ids)
+         indices = self.tid2eid[ids.long()].long()  # [T, topk]
++        if image_mask is not None:
++            scores = F.softplus(logits.float()).sqrt()
++            dynamic_ids = torch.topk(scores + self.bias_vl, k=self.topk, dim=-1, sorted=True).indices
++            indices = torch.where(image_mask.unsqueeze(1), dynamic_ids, indices)
+         per_slot_probs, _ = _topk_probs_with_indices(
+             logits,
+             self.topk,
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py
+index bb55037021ab8e5c90e6c12f222289833cfc3d3e..5683b72ca22f754c914b73b6fa5433f14fddee2f 100644
+--- a/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py
+@@ -342,7 +342,13 @@ class DeepSeekV4FlashVisionBridge(DeepSeekV4Bridge):
+ 
+     def mapping_registry(self) -> MegatronMappingRegistry:
+         text_mappings = [_prefix_language_model(m) for m in _patch_text_mappings(super().mapping_registry()).mappings]
+-        return MegatronMappingRegistry(*text_mappings, *_get_vision_mappings())
++        vision_bias_mappings = [
++            ReplicatedMapping("language_model.decoder.layers.*.mlp.router.bias_vl", "layers.*.ffn.gate.bias_vl"),
++            ReplicatedMapping(
++                "language_model.mtp.layers.*.mtp_model_layer.mlp.router.bias_vl", "mtp.*.ffn.gate.bias_vl"
++            ),
++        ]
++        return MegatronMappingRegistry(*vision_bias_mappings, *text_mappings, *_get_vision_mappings())
+ 
+     # ------------------------------------------------------------------
+     # HF export
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
+index eb5e8eb58956842b18ce0e4e97ada2171192bbc0..05a84a276a9bb469e443491c6b1ebe3a1ffe2e65 100644
+--- a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
+@@ -26,7 +26,6 @@ layer zero-masks out-of-range ids and the encoded block is written into ``h``.
+ 
+ from __future__ import annotations
+ 
+-
+ import torch
+ import torch.nn.functional as F
+ from torch import nn
+@@ -34,6 +33,10 @@ from torch import nn
+ from megatron.core import tensor_parallel
+ from megatron.core.transformer import MegatronModule
+ 
++from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.router import (
++    vision_router_input_ids,
++)
++
+ from . import attn_fused, rmsnorm_fused, rope_fused, swiglu_fused
+ 
+ 
+@@ -399,18 +402,19 @@ class DeepSeekV4FlashVisionModel(MegatronModule):
+                     decoder_input,
+                     group=self.language_model.pg_collection.tp,
+                 ).contiguous()
+-        out = self.language_model(
+-            # decoder_input bypasses the embedding, but raw input_ids must
+-            # still flow through — the MTP stack expands next-token embeddings
+-            # from them (None crashes in _get_embeddings).
+-            input_ids=input_ids,
+-            position_ids=position_ids,
+-            attention_mask=attention_mask,
+-            decoder_input=decoder_input if self.pre_process else None,
+-            labels=labels,
+-            packed_seq_params=packed_seq_params,
+-            **kwargs,
+-        )
++        with vision_router_input_ids(input_ids):
++            out = self.language_model(
++                # decoder_input bypasses the embedding, but raw input_ids must
++                # still flow through — the MTP stack expands next-token embeddings
++                # from them (None crashes in _get_embeddings).
++                input_ids=input_ids,
++                position_ids=position_ids,
++                attention_mask=attention_mask,
++                decoder_input=decoder_input if self.pre_process else None,
++                labels=labels,
++                packed_seq_params=packed_seq_params,
++                **kwargs,
++            )
+         return out
+ 
+ 

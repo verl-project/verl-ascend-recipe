@@ -1,0 +1,30 @@
+diff --git a/transformer_engine/pytorch/ops/gemm.py b/transformer_engine/pytorch/ops/gemm.py
+index 193d35ea17cf624d4148be99babe3338518fab1d..0e3e8af082e75733c6e5968f9b856a1ca678e3e3 100644
+--- a/transformer_engine/pytorch/ops/gemm.py
++++ b/transformer_engine/pytorch/ops/gemm.py
+@@ -301,6 +301,15 @@ def general_grouped_gemm(
+             out = _process_debug_gemm_output(out, quantization_params)
+         return out
+ 
++    if isinstance(A, torch.Tensor) and A.numel() == 0:
++        if group_type == 2:
++            return torch.zeros(
++                (len(group_split), A.shape[0], B[0].shape[-1]),
++                dtype=out_dtype,
++                device=A.device,
++            )
++        return torch.zeros((0, B[0].shape[-1]), dtype=out_dtype, device=A.device)
++
+     out = torch_npu.npu_grouped_matmul(
+         [A],
+         B,
+@@ -426,6 +435,9 @@ def general_grouped_gemm_add_(
+     is_low_precision = A.quantizer is not None and B.quantizer is not None
+     g_size = len(group_split)
+ 
++    if a_data.numel() == 0 or b_data.numel() == 0:
++        return None
++
+     if not is_low_precision:
+         # general_grouped_gemm is declared as (B, A, ...). The wgrad caller
+         # passes (saved_input, grad_output), and this helper receives the same

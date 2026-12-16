@@ -96,36 +96,10 @@ index 306d01e60fb8a7bf14741681e13f3e5bcf2cbb04..dfb6c8fdee50813719a38950c3b502da
          multi_modal_inputs = build_multimodal_processor_inputs(
              self.processor,
 diff --git a/verl/models/mcore/model_forward.py b/verl/models/mcore/model_forward.py
-index de512c78d5a08e5cd7e1e63df4493594c2bd1168..5c567307b3afd1e53aed0c4aab8aa82cfc0de9d8 100644
+index de512c78d5a08e5cd7e1e63df4493594c2bd1168..55ab98287d044a24b839709bd3655416310eed29 100644
 --- a/verl/models/mcore/model_forward.py
 +++ b/verl/models/mcore/model_forward.py
-@@ -30,6 +30,25 @@ from .util import (
- )
- 
- 
-+def _stash_dsv4_hash_router_ids(ids):
-+    """[patch 20261105] Hand the Dsv4HashRouter the exact token ids fed to the
-+    model so the static-table (hash) MoE layers can look up expert ids.
-+
-+    verl's megatron engine never runs the bridge's training step (the former
-+    stash site), so without this the table layers silently fall back to score
-+    routing and diverge from the inference engine's table routing.  Guarded:
-+    any failure must not break non-DSv4 models.
-+    """
-+    try:
-+        from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.router import (
-+            stash_input_ids,
-+        )
-+        if ids is not None and torch.is_tensor(ids) and ids.dim() <= 2:
-+            stash_input_ids(ids)
-+    except Exception:
-+        pass
-+
-+
- def _convert_to_nested_tensor(v, input_ids_lengths):
-     """Convert regular tensor to NestedTensor, slicing according to input_ids_lengths.
- 
-@@ -113,6 +132,60 @@ def _build_mtp_loss_mask_nested(response_mask, input_ids_lengths, response_atten
+@@ -113,6 +113,60 @@ def _build_mtp_loss_mask_nested(response_mask, input_ids_lengths, response_atten
      return torch.nested.nested_tensor(pieces, layout=torch.jagged)
  
  
@@ -186,24 +160,22 @@ index de512c78d5a08e5cd7e1e63df4493594c2bd1168..5c567307b3afd1e53aed0c4aab8aa82c
  def gptmodel_forward_model_engine(
      model,
      input_ids,
-@@ -209,6 +282,9 @@ def gptmodel_forward_model_engine(
+@@ -209,6 +263,8 @@ def gptmodel_forward_model_engine(
          if router_padding_mask is not None:
              model_kwargs["padding_mask"] = router_padding_mask
  
 +        if isinstance(multi_modal_inputs, dict) and multi_modal_inputs.get("patches") is not None:
 +            model_kwargs["images"] = _build_dsv4_images_from_mm(multi_modal_inputs, input_ids_rmpad)
-+        _stash_dsv4_hash_router_ids(input_ids_rmpad)
          output_orig = model(
              input_ids=input_ids_rmpad,
              attention_mask=attention_mask,
-@@ -306,7 +382,9 @@ def gptmodel_forward_model_engine(
+@@ -306,7 +362,8 @@ def gptmodel_forward_model_engine(
              )
          else:
              attention_mask = attention_mask_bshd
 -
 +        if isinstance(multi_modal_inputs, dict) and multi_modal_inputs.get("patches") is not None:
 +            model_kwargs["images"] = _build_dsv4_images_from_mm(multi_modal_inputs, input_ids_bshd)
-+        _stash_dsv4_hash_router_ids(input_ids_bshd)
          output_orig = model(
              input_ids=input_ids_bshd,
              attention_mask=attention_mask,
@@ -562,7 +534,7 @@ index 354c3a372d8132d214795b5e6515755eb3c537da..d43465e759b84653367aa6020b41f1be
                  data_format=data_format,
                  mtp_enable_train=self.model_config.mtp.enable and self.model_config.mtp.enable_train,
 diff --git a/verl/workers/rollout/vllm_rollout/utils.py b/verl/workers/rollout/vllm_rollout/utils.py
-index 213b0727b3b98e60a33c8a4b5f0ac2fc6bb7f023..96930e33693e2524f8714d6dc75099772100f35f 100644
+index 213b0727b3b98e60a33c8a4b5f0ac2fc6bb7f023..89aa4460446a25ad4996d2a0d03cd7a59836f754 100644
 --- a/verl/workers/rollout/vllm_rollout/utils.py
 +++ b/verl/workers/rollout/vllm_rollout/utils.py
 @@ -18,6 +18,7 @@ import json
@@ -614,15 +586,7 @@ index 213b0727b3b98e60a33c8a4b5f0ac2fc6bb7f023..96930e33693e2524f8714d6dc7509977
              # Add the FP8 related logic here as sharding manager has been deprecated.
              # Check if FP8 quantization is enabled and apply appropriate weight loading
              if is_quantized_model(self.model_runner.vllm_config):
-@@ -414,6 +435,7 @@ class vLLMColocateWorkerExtension:
-             else:
-                 if param_updates:
-                     for model in self._iter_all_models():
-+                        patch_vllm_moe_model_weight_loader(model)
-                         model_updates = drop_tied_alias_updates(model, param_updates)
-                         if peft_config is None:
-                             model.load_weights(model_updates)
-@@ -427,6 +449,41 @@ class vLLMColocateWorkerExtension:
+@@ -427,6 +448,41 @@ class vLLMColocateWorkerExtension:
                      f"loaded_params: {len(param_updates)}, loaded_buffers: {loaded_buffers}"
                  )
  

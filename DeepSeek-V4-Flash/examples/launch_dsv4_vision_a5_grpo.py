@@ -16,6 +16,20 @@ from string import Template
 ROOT = Path(__file__).resolve().parent
 WORKER_ENV = "ray_kwargs.ray_init.runtime_env.env_vars."
 TORCH_NPU_VERSIONS = {"post7": "2.10.0.post7", "post4": "2.10.0.post4"}
+POST4_ONLY_WORKER_ENV = {
+    "DSV4_XFER_SENDER_EXPERT_FILTER",
+    "DSV4_FIXED_TILE_GEMM",
+    "DSV4_MHC_PRE_BLOCK",
+    "DSV4_ALIGN_COMPRESSOR",
+    "DSV4_COMPRESSOR_PER_REQUEST",
+    "DSV4_COMPRESSOR_CHUNK",
+    "DSV4_COMPRESSOR_CHUNK_CSA",
+    "DSV4_ALLOW_CLAMPED_GMM",
+    "DSV4_VERIFY_GMM_FORWARD_ONCE",
+    "DSV4_SORT_EXPERT_COMBINE",
+    "DSV4_ALIGN_MC2_COMBINE",
+    "DSV4_FAST_GRAD_GEMM",
+}
 BASELINE_50_OVERRIDES = {
     "trainer.experiment_name": "geo3k-full-bs64n8-p1024r512-100step-c05-2net-head26-eval10-nockpt",
     "trainer.save_freq": "-1",
@@ -36,7 +50,7 @@ INPUTS = (
 )
 
 
-def plan(example=False, output_override=None, *, profile="checkpoint"):
+def plan(example=False, output_override=None, *, profile="checkpoint", runtime="post7"):
     values = {key: os.environ.get(key, "") for key in INPUTS}
     if example:
         values = {key: "/legacy/" + key.lower() for key in INPUTS}
@@ -55,6 +69,11 @@ def plan(example=False, output_override=None, *, profile="checkpoint"):
         raise ValueError("TRAINING_STEPS must be positive")
     values.update(TRAINING_STEPS=str(steps), RUN_TOKEN="example-run" if example else str(uuid.uuid4()))
     lines = GRPO_OVERRIDES.strip().splitlines()
+    if runtime == "post7":
+        lines = [
+            line for line in lines
+            if line.partition("=")[0].removeprefix(f"++{WORKER_ENV}") not in POST4_ONLY_WORKER_ENV
+        ]
     if profile == "baseline50":
         keys = {line.partition("=")[0] for line in lines}
         if BASELINE_50_OVERRIDES.keys() - keys:
@@ -65,6 +84,9 @@ def plan(example=False, output_override=None, *, profile="checkpoint"):
                 lines[index] = f"{key}={BASELINE_50_OVERRIDES[key]}"
     overrides = [Template(line).substitute(values) for line in lines]
     env = dict(os.environ)
+    if runtime == "post7":
+        for key in POST4_ONLY_WORKER_ENV:
+            env.pop(key, None)
     for override in overrides:
         key, value = override.lstrip("+").split("=", 1)
         if key.startswith(WORKER_ENV):
@@ -156,7 +178,7 @@ def main():
     )
     parser.add_argument("--runtime", choices=TORCH_NPU_VERSIONS, default="post7")
     mode = parser.parse_args()
-    values, env, args = plan(mode.example, profile=mode.profile)
+    values, env, args = plan(mode.example, profile=mode.profile, runtime=mode.runtime)
     if mode.example or mode.dry_run:
         print(json.dumps(args, indent=2))
         return 0
@@ -166,7 +188,7 @@ def main():
         raise ValueError(f"The {mode.runtime} runtime requires torch-npu {expected_torch_npu}")
     if mode.check_config:
         with tempfile.TemporaryDirectory(prefix="c05-compose-") as scratch:
-            values, env, args = plan(output_override=scratch, profile=mode.profile)
+            values, env, args = plan(output_override=scratch, profile=mode.profile, runtime=mode.runtime)
             make_run_dirs(Path(scratch))
             return subprocess.run([*args, "--cfg", "job"], env=env, cwd=values["VERL_DIR"]).returncode
     output = Path(values["OUTPUT_ROOT"])

@@ -1,9 +1,5 @@
-# Public base for the historical c05 veRL checkout.
-# Prepare and mount the c05 veRL overlay at VERL_DIR before running the recipe.
-# The root installer installs the veRL base. Follow README.md to replay the required patches.
+# Base veRL revision for the repository installer. See source-lock-post7.json for the patch lock.
 MODE=pinned_commit
 UPSTREAM=https://github.com/verl-project/verl.git
 COMMIT=5b550b0c3dad8c7bb7aab834a3fe195f8cdfc517
 PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@5b550b0c3dad8c7bb7aab834a3fe195f8cdfc517
-PATCH_SHA256=8bf6d02ed4454dc26458bbd05bd29adf8cb78d2112733a50982619027fe55c1c
-PATCHED_TREE=b59315aa1ff20cdb6c930f6a049e21fb143c8f89

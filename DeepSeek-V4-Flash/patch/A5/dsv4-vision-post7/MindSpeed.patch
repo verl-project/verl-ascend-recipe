@@ -1,0 +1,15 @@
+diff --git a/mindspeed/megatron_adaptor.py b/mindspeed/megatron_adaptor.py
+index f00069ff1fbc925422e292b9e35a5e7cbe477e6a..9adac00233c1d76d1359aafc2b317e370aac3de5 100644
+--- a/mindspeed/megatron_adaptor.py
++++ b/mindspeed/megatron_adaptor.py
+@@ -41,6 +41,10 @@ def patch_features():
+ 
+ def delete_lock_file():
+     """Delete lock file in multiprocess for JIT build.."""
++    # Ray workers can import this module after another process has loaded JIT
++    # libraries. Never remove that shared cache during this diagnostic run.
++    if os.environ.get("MINDSPEED_PRESERVE_EXTENSION_CACHE") == "1":
++        return
+     directory = Path(_get_build_directory("", True))
+     if not directory.exists():
+         return

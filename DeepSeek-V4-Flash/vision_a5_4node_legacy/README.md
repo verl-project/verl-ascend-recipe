@@ -1,6 +1,6 @@
 # DeepSeek-V4 Flash Vision 四机 A5 GRPO
 
-沿用 c05 四机基线的训练与推理配置。训练使用 Megatron PP4，Rollout 使用 vLLM 0.30.0、TP1/DP32/EP32、BF16 KV 和 sleep level 2。默认目标环境为标准 A5 CANN 9.2.1、torch-npu 2.10.0.post7 和 Transformers 5.14.1。
+沿用 c05 四机基线的拓扑和训练规模，默认使用经过短程回归筛选的 post7 源码候选。训练使用 Megatron PP4，Rollout 使用 vLLM 0.30.0、TP1/DP32/EP32、BF16 KV 和 sleep level 2。默认目标环境为标准 A5 CANN 9.2.1、torch-npu 2.10.0.post7 和 Transformers 5.14.1。
 
 | Profile | 评测 | Checkpoint |
 | --- | --- | --- |
@@ -20,12 +20,12 @@
 | | 默认 post7 候选 | 历史 post4 |
 | --- | --- | --- |
 | 运行环境 | 标准 A5 CANN 9.2.1，torch-npu 2.10.0.post7 | CANN 9.2.0，torch-npu 2.10.0.post4 |
-| 推理源码 | vLLM 0.30.0，vLLM Ascend `83c11467` 与 19 文件补丁（+479 / −116） | 历史 IE3 源码和配套 wheel |
-| 源码回放 | 默认或 `--source-profile post7` | `--source-profile post4` |
+| 推理源码 | vLLM 0.30.0，vLLM Ascend `83c11467` 与 14 个源码文件的补丁（+296 / −87） | 历史 IE3 源码和配套 wheel |
+| 源码回放 | 从本仓 `patch/A5/dsv4-vision-post7/` 回放 | 使用下方锁定的历史提交 |
 | 启动器 | 默认或 `--runtime post7` | `--runtime post4` |
 | 验收 | 10 仓源码和 13 份补丁可回放。配套 wheel、A5 训推和四机指标待验收 | 已记录历史四机结果及 post4 wheel 导入检查 |
 
-[REQUIRED_VERL.txt](REQUIRED_VERL.txt) 记录 veRL 基础提交。回放脚本根据 [post7 源码清单](source-lock-post7.json) 校验 [精简补丁 ZIP](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/download/c05-post4-draft-inputs-v1/c05-post7-minimal-source-patches.zip)，并使用 PR 内的 [veRL 补丁](../patch/A5/verl-dsv4-vision-a5.patch)。使用 Linux、Python 3.12、Git 和 curl。已下载 ZIP 时可通过 `--archive /path/to/patches.zip` 指定，单独使用 `--archive` 可验证归档。
+根目录安装器从 [REQUIRED_VERL.txt](REQUIRED_VERL.txt) 读取 veRL 基础提交和安装命令。补丁的版本信息统一由源码清单维护。回放脚本根据 [post7 源码清单](source-lock-post7.json) 校验[仓内补丁目录](../patch/A5/dsv4-vision-post7/)的顺序、SHA-256 和预期 Git tree。使用 Linux、Python 3.12 和 Git。单独运行 `python3 replay_source_patches.py` 可离线验证清单和补丁文件；加 `--output` 会获取固定上游源码并回放补丁。
 
 ```bash
 python3 replay_source_patches.py --output "$PWD/sources"
@@ -37,12 +37,12 @@ export LEGACY_PYTHONPATH="$VERL_DIR:$bridge:$third_party/Megatron-LM:$third_part
 
 按 [vLLM Ascend 0.30.0 发布说明](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0.post2) 准备 post7 的 A5 构建环境，从回放后的 `sources/vllm` 和 `sources/vllm-ascend` 构建并安装配套 wheel。将 `HC_POST_LIBRARY` 指向这套环境对应的 HC post 原生共享库。扩展缓存也应由该环境独立准备。
 
-post7 精简补丁排除了 Kimi 分片 Indexer、Mamba 配对缓存、量化特例和调试代码，并复用上游的 Attention Sink 和视觉恢复修复。MindSpeed-Bridge 使用同一商发提交上的精简运行补丁。当前源码可回放，安装和启动步骤仍需用新构建的 post7 wheel 验收。
+post7 保留完整 BF16 的 Vision 接入和当前正式配置所需的数值路径。候选已通过 10 仓源码回放；配套原生扩展、完整 BF16 权重同步和四机 Geo3K 训练仍待验收。
 
 <details>
 <summary>历史 post4 源码与 wheel</summary>
 
-用 `python3 replay_source_patches.py --source-profile post4 --output "$PWD/sources"` 回放 [post4 清单](source-lock.json)，启动器加 `--runtime post4`。
+复现历史 post4 时先切换到[旧版 recipe 的固定提交](https://github.com/RiceOnlyPig/verl-ascend-recipe/tree/d2a3618a171e423051d716211a68828c797bf93d/DeepSeek-V4-Flash/vision_a5_4node_legacy)，再按该版本说明回放源码并使用 `--runtime post4`。当前目录的默认源码和补丁面向 post7。
 
 从[公开预发布](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1)下载以下两个 IE3 wheel。环境配置和构建记录见 [验证记录](#验证)。自行构建时使用 [A5 CMake 兼容补丁](../patch/A5/vllm-ascend-a5-post4-cmake.patch)。
 
@@ -115,10 +115,10 @@ python ../examples/launch_dsv4_vision_a5_grpo.py --profile baseline50 --launch
 | --- | --- |
 | [README.md](README.md) | 说明四机运行步骤、默认 Geo3K 奖励与历史基线的差异，以及验证结果。 |
 | [REQUIRED_VERL.txt](REQUIRED_VERL.txt) | 记录 veRL 基础提交和通用安装器使用的版本信息。 |
-| [source-lock.json](source-lock.json) | 锁定 10 个仓库、13 份补丁及其哈希，并记录预期 Git tree。 |
-| [replay_source_patches.py](replay_source_patches.py) | 读取仓内的 veRL 补丁和 Release ZIP 中其余补丁，校验后应用到固定源码。 |
+| [source-lock-post7.json](source-lock-post7.json) | 锁定 10 个仓库、13 份补丁的顺序与 SHA-256，并记录预期 Git tree。 |
+| [replay_source_patches.py](replay_source_patches.py) | 校验仓内补丁并应用到固定源码。 |
 | [launch_dsv4_vision_a5_grpo.py](../examples/launch_dsv4_vision_a5_grpo.py) | 内嵌四机 Hydra 参数，检查运行输入和 Ray 资源，启动 GRPO。 |
-| [verl-dsv4-vision-a5.patch](../patch/A5/verl-dsv4-vision-a5.patch) | 提供固定 veRL 版本所需的 DSv4 Vision 训练和 Rollout 适配。 |
+| [verl-dsv4-vision-a5.patch](../patch/A5/dsv4-vision-post7/verl-dsv4-vision-a5.patch) | 提供固定 veRL 版本所需的 DSv4 Vision 训练和 Rollout 适配。 |
 | [vllm-ascend-a5-post4-cmake.patch](../patch/A5/vllm-ascend-a5-post4-cmake.patch) | 提供从源码构建 post4 IE3 wheel 时使用的 A5 CMake 修正。 |
 | [readme_A5.md](../readme_A5.md) | 在现有 A5 指南中添加这套四机 Vision recipe 的入口。 |
 

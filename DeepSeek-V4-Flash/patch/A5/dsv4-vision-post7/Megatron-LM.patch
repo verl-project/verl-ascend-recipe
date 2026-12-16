@@ -1,0 +1,126 @@
+diff --git a/megatron/core/dist_checkpointing/strategies/filesystem_async.py b/megatron/core/dist_checkpointing/strategies/filesystem_async.py
+index 1b144822839e3dd6e3310e3d1ffbe530d3245853..20737e381bc0a9e4a567241f64502e9e1391646e 100644
+--- a/megatron/core/dist_checkpointing/strategies/filesystem_async.py
++++ b/megatron/core/dist_checkpointing/strategies/filesystem_async.py
+@@ -219,7 +219,7 @@ class FileSystemWriterAsync(FileSystemWriter):
+         transform_list = [self.transforms] if hasattr(self, "transforms") else []
+         return (
+             partial(self.write_preloaded_data_multithread, transform_list, self.use_msc),
+-            partial(self.preload_tensors, self.write_buckets, True),
++            partial(type(self).preload_tensors, self.write_buckets, True),
+             [torch.distributed.get_rank(), self.write_buckets, self.results_queue],
+         )
+ 
+diff --git a/megatron/core/dist_checkpointing/strategies/nvrx.py b/megatron/core/dist_checkpointing/strategies/nvrx.py
+index e4b1c1a9a86fbdb3c8b3943d5a9b178c6aebf143..46d43337657eee82627762cbf6495b975718a595 100644
+--- a/megatron/core/dist_checkpointing/strategies/nvrx.py
++++ b/megatron/core/dist_checkpointing/strategies/nvrx.py
+@@ -41,9 +41,8 @@ def has_nvrx_async_support() -> bool:
+         getattr(state_dict_saver, "save_state_dict_async_finalize", None),
+         getattr(state_dict_saver, "save_state_dict_async_plan", None),
+     )
+-    assert (
+-        is_nvrx_min_version()
+-    ), f"Minimum required nvidia-resiliency-ext package version is {NVRX_MIN_VERSION}."
++    if not is_nvrx_min_version():
++        return False
+ 
+     return all(symbol is not None for symbol in required_symbols) and hasattr(
+         filesystem_async, "_results_queue"
+@@ -82,6 +81,6 @@ def is_nvrx_min_version(version: str = NVRX_MIN_VERSION) -> bool:
+     except (ImportError, ModuleNotFoundError):
+         HAVE_NVRX = False
+ 
+-    nvrx_version = str(nvrx.__version__) if HAVE_NVRX else "0.0.0"
++    nvrx_version = str(getattr(nvrx, "__version__", "0.0.0")) if HAVE_NVRX else "0.0.0"
+ 
+     return PkgVersion(nvrx_version) >= PkgVersion(version)
+diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
+index c87ccd5ff311b600d85fc3b727684651c26f4238..7772ee86d6cf5e3c4aaaed8be767eb94b0c8df61 100644
+--- a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
++++ b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
+@@ -106,9 +106,14 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
+ 
+                 param.requires_grad = False
+                 if param not in self.cpu_copy_map_grad:
+-                    self.cpu_copy_map_grad[param] = torch.empty(
+-                        param.shape, dtype=param.dtype, pin_memory=self.pin_cpu_grads, device="cpu"
+-                    )
++                    try:
++                        self.cpu_copy_map_grad[param] = torch.empty(
++                            param.shape, dtype=param.dtype, pin_memory=self.pin_cpu_grads, device="cpu"
++                        )
++                    except RuntimeError:
++                        self.cpu_copy_map_grad[param] = torch.empty(  # MB_PIN_FALLBACK_20261023
++                            param.shape, dtype=param.dtype, device="cpu"
++                        )
+                     param.grad = self.cpu_copy_map_grad[param]
+ 
+                 self.cpu_copy_map_grad[param].data.copy_(grad, non_blocking=True)
+@@ -271,7 +276,11 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
+                 orig_param = param
+                 cpu_copy = False
+                 if offload_params_numel < offload_threshold and param.is_cuda:
+-                    param = param.detach().clone().cpu().pin_memory()
++                    try:
++                        param = param.detach().clone().cpu().pin_memory()
++                    except Exception:
++                        param = param.detach().clone().cpu()  # MB_PIN_FALLBACK_20261023: container memlock=64MB
++
+                     offload_params_numel += param.numel()
+                     cpu_copy = True
+                 if self.param_update_in_fp32 and param.dtype != torch.float32:
+diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
+index ca004bd10b1fdcdae877ba54570f64aa8cb77791..4971a716954749e435c5ec655415278526c8496e 100644
+--- a/megatron/core/transformer/moe/moe_utils.py
++++ b/megatron/core/transformer/moe/moe_utils.py
+@@ -471,6 +471,8 @@ def unpermute(
+         if not HAVE_TE or fused_unpermute is None:
+             raise ValueError("fused_unpermute is not available. Please install TE >= 2.1.0.")
+         extra_kwargs = {}
++        if __import__("os").environ.get("DSV4_ALIGN_MOE_COMBINE") == "1" and probs is not None:
++            extra_kwargs["routing_map"] = routing_map
+         if is_te_min_version("2.12.0"):
+             extra_kwargs["pad_offsets"] = pad_offsets
+         return fused_unpermute(
+diff --git a/megatron/core/transformer/moe/shared_experts.py b/megatron/core/transformer/moe/shared_experts.py
+index 8fc7876bf32b31f6a58c366f511b058e700776e5..8ddf02e4f50d0473165123a644e16b4147425812 100644
+--- a/megatron/core/transformer/moe/shared_experts.py
++++ b/megatron/core/transformer/moe/shared_experts.py
+@@ -285,6 +285,15 @@ class SharedExpertMLP(MLP):
+                 if self.config.gated_linear_unit:
+ 
+                     def glu(x):
++                        if __import__("os").environ.get("DSV4_ALIGN_SHARED_SWIGLU") == "1":
++                            if self.config.activation_func is not F.silu:
++                                raise RuntimeError("Shared SwiGLU alignment requires silu")
++                            gate, up = torch.chunk(x, 2, dim=-1)
++                            limit = self.config.activation_func_clamp_value
++                            if limit is not None:
++                                gate = gate.clamp(max=limit)
++                                up = up.clamp(min=-limit, max=limit)
++                            return gate * torch.sigmoid(gate) * up
+                         x = torch.chunk(x, 2, dim=-1)
+                         return self.config.activation_func(x[0]) * x[1]
+ 
+diff --git a/megatron/core/transformer/moe/token_dispatcher.py b/megatron/core/transformer/moe/token_dispatcher.py
+index d7a1772b61e8534c0f31020419fd681a9deeae6f..e7d1937ec6648ef019ca7bdab2b971f6abfb9351 100644
+--- a/megatron/core/transformer/moe/token_dispatcher.py
++++ b/megatron/core/transformer/moe/token_dispatcher.py
+@@ -861,10 +861,16 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
+         """
+ 
+         # Unpermutation 1: AlltoAll output to output
++        merging_probs = None
++        if __import__("os").environ.get("DSV4_ALIGN_MOE_COMBINE") == "1":
++            if not self.config.moe_permute_fusion or self.config.moe_apply_probs_on_input:
++                raise RuntimeError("DSV4_ALIGN_MOE_COMBINE requires fused output weighting")
++            merging_probs = self.probs.to(permutated_local_input_tokens.dtype)
+         output = unpermute(
+             permutated_local_input_tokens,
+             self.reversed_local_input_permutation_mapping,
+             restore_shape=self.hidden_shape_before_permute,
++            probs=merging_probs,
+             routing_map=self.routing_map,
+             fused=self.config.moe_permute_fusion,
+             drop_and_pad=self.drop_and_pad,

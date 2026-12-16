@@ -1,0 +1,194 @@
+diff --git a/src/megatron/bridge/models/conversion/param_mapping.py b/src/megatron/bridge/models/conversion/param_mapping.py
+index c0b37a63a04e876a7e6108cc9db4391d0997b78a..a50a2be1696d88358fb943f028bbe906d5cb4ece 100644
+--- a/src/megatron/bridge/models/conversion/param_mapping.py
++++ b/src/megatron/bridge/models/conversion/param_mapping.py
+@@ -1567,7 +1567,18 @@ class AutoMapping(MegatronParamMapping[torch.Tensor]):
+                 self._detected_type = self.broadcast_obj_from_pp_rank(self._detected_type, "detected_type")
+             else:
+                 # Receive from owning rank
+-                self._detected_type = self.broadcast_obj_from_pp_rank(None, "detected_type")
++                try:
++                    self._detected_type = self.broadcast_obj_from_pp_rank(None, "detected_type")
++                except ValueError:
++                    # No PP rank owns this param (e.g. tid2eid buffer absent from
++                    # checkpoint on pruned/full models, or MoE modules on dense
++                    # layers from moe_layer_freq): skip export gracefully, which
++                    # is the behavior documented below.
++                    logger.warning(
++                        "skip export: no PP rank owns megatron_param=%s hf_param=%s",
++                        self.megatron_param, self.hf_param,
++                    )
++                    return {}
+                 if self._detected_type is None:
+                     # PP group likely has 1 member - skipping.
+                     return {}
+@@ -1612,7 +1623,16 @@ class AutoMapping(MegatronParamMapping[torch.Tensor]):
+                 self._detected_type = self._detect_parallelism_type(megatron_module)
+                 self._detected_type = self.broadcast_obj_from_pp_rank(self._detected_type, "detected_type")
+             else:
+-                self._detected_type = self.broadcast_obj_from_pp_rank(None, "detected_type")
++                try:
++                    self._detected_type = self.broadcast_obj_from_pp_rank(None, "detected_type")
++                except ValueError:
++                    logger.warning(
++                        "skip quant export: no PP rank owns megatron_param=%s hf_param=%s",
++                        self.megatron_param, self.hf_param,
++                    )
++                    return {}
++            if self._detected_type is None:
++                return {}
+             self._mapping = self._get_or_create_mapping(self._detected_type)
+ 
+         result = self._mapping.megatron_to_hf_quant(
+diff --git a/src/megatron/bridge/models/conversion/quantization_utils.py b/src/megatron/bridge/models/conversion/quantization_utils.py
+index fe3f7d5a57c4e70422808b4ef1e7c60f6bf83b20..de0df555f1e636378c693ef221e7483459258674 100644
+--- a/src/megatron/bridge/models/conversion/quantization_utils.py
++++ b/src/megatron/bridge/models/conversion/quantization_utils.py
+@@ -65,6 +65,18 @@ def scale_from_amax(amax: torch.Tensor, max_quantized_value: float, scale_dtype:
+     return scale
+ 
+ 
++def cast_scale_to_dtype(scale: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
++    """Cast quantization scales to their storage dtype.
++
++    NPU copy kernels do not implement float32 -> float8_e8m0fnu, so E8M0 casts
++    on device tensors are routed through the host. Scales hold one element per
++    quantization block, so the roundtrip is cheap.
++    """
++    if is_float8_e8m0_dtype(dtype) and scale.device.type != "cpu":
++        return scale.cpu().to(dtype=dtype).to(scale.device)
++    return scale.to(dtype=dtype)
++
++
+ def dequantize_fp8_blockwise(
+     weight: torch.Tensor,
+     scale_inv: torch.Tensor,
+@@ -189,7 +201,7 @@ def _quantize_fp8_2d_blocks(
+     scale_f32 = scale_from_amax(blocks.abs().amax(dim=(-1, -2)), FP8_E4M3_MAX, source_scale.dtype)
+     q_blocks = (blocks / scale_f32[:, :, None, None]).to(torch.float8_e4m3fn)
+     q_weight = q_blocks.transpose(1, 2).reshape(scale_rows * block_size, scale_cols * block_size)[:rows, :cols]
+-    return q_weight.contiguous(), scale_f32.to(dtype=source_scale.dtype)
++    return q_weight.contiguous(), cast_scale_to_dtype(scale_f32, source_scale.dtype)
+ 
+ 
+ def _quantize_fp8_per_row_tiles(
+@@ -211,7 +223,7 @@ def _quantize_fp8_per_row_tiles(
+     grouped = weight.to(torch.float32).reshape(rows, scale_cols, tile_cols)
+     scale_f32 = scale_from_amax(grouped.abs().amax(dim=-1), FP8_E4M3_MAX, source_scale.dtype)
+     q_weight = (grouped / scale_f32[:, :, None]).to(torch.float8_e4m3fn).reshape(rows, cols)
+-    return q_weight.contiguous(), scale_f32.to(dtype=source_scale.dtype)
++    return q_weight.contiguous(), cast_scale_to_dtype(scale_f32, source_scale.dtype)
+ 
+ 
+ def _quantize_fp8_1d_scale(
+@@ -228,7 +240,7 @@ def _quantize_fp8_1d_scale(
+     if scale_len == rows:
+         scale_f32 = scale_from_amax(weight_f32.abs().amax(dim=1), FP8_E4M3_MAX, source_scale.dtype)
+         q_weight = (weight_f32 / scale_f32[:, None]).to(torch.float8_e4m3fn)
+-        return q_weight.contiguous(), scale_f32.to(dtype=source_scale.dtype)
++        return q_weight.contiguous(), cast_scale_to_dtype(scale_f32, source_scale.dtype)
+ 
+     expected_len = (rows + block_size - 1) // block_size
+     if scale_len != expected_len:
+@@ -247,7 +259,7 @@ def _quantize_fp8_1d_scale(
+         block_scale = scale_from_amax(block.abs().amax().reshape(()), FP8_E4M3_MAX, source_scale.dtype)
+         q_weight[row_start:row_end] = (block / block_scale).to(torch.float8_e4m3fn)
+         scale_f32[block_idx] = block_scale
+-    return q_weight.contiguous(), scale_f32.to(dtype=source_scale.dtype)
++    return q_weight.contiguous(), cast_scale_to_dtype(scale_f32, source_scale.dtype)
+ 
+ 
+ def quantize_fp8_e4m3fn_like_scale(
+@@ -401,7 +413,7 @@ def quantize_mxfp4_e2m1_like_scale(
+         hi = codes[:, 1::2].to(torch.int16)
+         packed[row_start:row_end] = (lo | (hi << 4)).to(torch.uint8)
+ 
+-    return packed.contiguous().view(torch.int8), scale_f32.to(dtype=source_scale.dtype)
++    return packed.contiguous().view(torch.int8), cast_scale_to_dtype(scale_f32, source_scale.dtype)
+ 
+ 
+ def maybe_dequantize_hf_quantized_weight(
+diff --git a/src/megatron/bridge/models/deepseek/deepseek_v4_bridge.py b/src/megatron/bridge/models/deepseek/deepseek_v4_bridge.py
+index 89dc4ef5fb293620afd0e5b0849c4e923ee91a75..ab0e10f56bd5770015db7c3febd994503572d507 100644
+--- a/src/megatron/bridge/models/deepseek/deepseek_v4_bridge.py
++++ b/src/megatron/bridge/models/deepseek/deepseek_v4_bridge.py
+@@ -388,7 +388,23 @@ class DeepSeekV4Bridge(MegatronModelBridge):
+         # override the default transformer_engine_layer_spec with the experimental
+         # attention variant block spec builder.
+         # GPTModelProvider IS the TransformerConfig (not cfg.transformer)
+-        provider.transformer_layer_spec = _get_exp_attn_spec
++        try:
++            from mindspeed_bridge.models.deepseek_v4_flash.modelling_dsv4_hybrid.spec import (
++                get_dsv4_hybrid_block_spec as _get_dsv4_hybrid_block_spec,
++            )
++            provider.transformer_layer_spec = _get_dsv4_hybrid_block_spec
++        except ImportError:
++            provider.transformer_layer_spec = _get_exp_attn_spec
++        # --- mirror mindspeed_bridge MHC provider fields (required by
++        # get_dsv4_hybrid_block_spec at spec.py:131; logic copied from
++        # mindspeed_bridge deepseek_v4_flash_bridge.py provider_bridge) ---
++        _text_config = getattr(hf_config, "text_config", hf_config)
++        _hc_mult = int(getattr(_text_config, "hc_mult", getattr(hf_config, "hc_mult", 1)) or 1)
++        provider.enable_mhc_connections = _hc_mult > 1
++        provider.mhc_num_residual_streams = _hc_mult
++        provider.mhc_sinkhorn_iterations = int(
++            getattr(_text_config, "hc_sinkhorn_iters", getattr(hf_config, "hc_sinkhorn_iters", 20))
++        )
+         provider.qk_layernorm = True
+         provider.normalization = "RMSNorm"
+         provider.add_bias_linear = False
+diff --git a/src/megatron/bridge/models/hf_pretrained/state.py b/src/megatron/bridge/models/hf_pretrained/state.py
+index 58ff80cf62c5b907373c986922860f1af903994d..7f6dd9b44b7654bd8e12312575269a8a19bc1501 100644
+--- a/src/megatron/bridge/models/hf_pretrained/state.py
++++ b/src/megatron/bridge/models/hf_pretrained/state.py
+@@ -813,6 +813,36 @@ class SafeTensorsStateSource(StateSource):
+                     all_saved_keys.update(keys_for_file)
+                     del files_to_save[filename]
+ 
++        # fallback: fill keys the generator never yielded
++        # (bias_vl / indexer.compressor.* / mtp.* — weights the Megatron model
++        # does not carry) with the ORIGINAL checkpoint values, so every shard is
++        # complete and no trained tensor is dropped together with a skipped shard.
++        if files_to_save:
++            _missing = set()
++            for _keys in files_to_save.values():
++                _missing |= (_keys - all_yielded_keys)
++            _missing -= all_saved_keys
++            _orig = {}
++            if _missing:
++                _loader = getattr(self, "load_tensors", None)
++                if _loader is not None:
++                    try:
++                        _orig = _loader(sorted(_missing))
++                    except Exception as _exc:  # noqa: BLE001
++                        print("Warning: fallback load of %d unyielded keys failed: %s" % (len(_missing), _exc))
++            if _orig:
++                print("Info: filled %d unyielded tensors with original checkpoint values" % len(_orig))
++                buffered_tensors.update(_orig)
++            for filename in list(files_to_save.keys()):
++                keys_for_file = files_to_save[filename]
++                if keys_for_file.issubset(buffered_tensors.keys()):
++                    tensors_to_save = {key: buffered_tensors[key] for key in keys_for_file}
++                    save_file(tensors_to_save, output_path / filename)
++                    for key in keys_for_file:
++                        del buffered_tensors[key]
++                    all_saved_keys.update(keys_for_file)
++                    del files_to_save[filename]
++
+         # --- Final Reporting ---
+         if files_to_save:
+             if strict:
+diff --git a/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py b/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py
+index 811d0b60501bfd71ffb5e4b2ea9a34f97c02ebfe..c9cefa195c464c283265525d486ff08c8a6947cc 100644
+--- a/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py
++++ b/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py
+@@ -35,6 +35,6 @@ from .modeling_qwen3_asr import Qwen3ASRAudioEncoder, Qwen3ASRForConditionalGene
+ from .processing_qwen3_asr import Qwen3ASRProcessor
+ 
+ 
+-AutoConfig.register("qwen3_asr", Qwen3ASRConfig)
+-AutoModel.register(Qwen3ASRConfig, Qwen3ASRForConditionalGeneration)
+-AutoProcessor.register(Qwen3ASRConfig, Qwen3ASRProcessor)
++AutoConfig.register("qwen3_asr", Qwen3ASRConfig, exist_ok=True)
++AutoModel.register(Qwen3ASRConfig, Qwen3ASRForConditionalGeneration, exist_ok=True)
++AutoProcessor.register(Qwen3ASRConfig, Qwen3ASRProcessor, exist_ok=True)

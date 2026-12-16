@@ -1,4 +1,4 @@
-"""Verify a pinned recipe source archive and optionally replay it in new checkouts."""
+"""Verify pinned recipe source patches and optionally replay it in new checkouts."""
 
 import argparse
 import hashlib
@@ -6,16 +6,11 @@ import json
 import os
 import re
 import subprocess
-import tempfile
 from pathlib import Path
-from zipfile import ZipFile
 
-VERL_PATCH = Path(__file__).resolve().parent.parent / "patch/A5/verl-dsv4-vision-a5.patch"
-RELEASE = "https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/download/c05-post4-draft-inputs-v1"
-SOURCE_PROFILES = {
-    "post4": ("source-lock.json", "c05-post4-source-patches.zip"),
-    "post7": ("source-lock-post7.json", "c05-post7-minimal-source-patches.zip"),
-}
+RECIPE_DIR = Path(__file__).resolve().parent.parent
+PATCH_DIR = RECIPE_DIR / "patch/A5/dsv4-vision-post7"
+LOCK_FILE = Path(__file__).with_name("source-lock-post7.json")
 
 
 def git(repo, *args, patch=None):
@@ -32,27 +27,30 @@ def git(repo, *args, patch=None):
     )
 
 
-def verify(manifest, archive):
-    with archive.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != manifest["source_candidate_sha256"]:
-            raise ValueError("Source archive SHA-256 differs from the pinned manifest")
+def verify(manifest, patch_dir):
+    patch_dir = patch_dir.resolve()
     result = {}
-    with ZipFile(archive) as bundle:
-        for repo, pin in manifest["sources"].items():
-            if not re.fullmatch(r"[A-Za-z0-9_-]+", repo):
-                raise ValueError(f"Invalid repository name {repo}")
-            if not pin["repository"].startswith("https://"):
-                raise ValueError(f"Expected an HTTPS repository for {repo}")
-            for key in ("commit", "expected_candidate_tree"):
-                if not re.fullmatch(r"[0-9a-f]{40}", pin[key]):
-                    raise ValueError(f"Invalid {key} for {repo}")
-            patches = [
-                VERL_PATCH.read_bytes() if repo == "verl" and name == "patches/verl.patch" else bundle.read(name)
-                for name in pin.get("candidate_patch_series", ())
-            ]
-            if patches and hashlib.sha256(b"".join(patches)).hexdigest() != pin["candidate_patch_series_sha256"]:
-                raise ValueError(f"Patch series SHA-256 mismatch for {repo}")
-            result[repo] = patches
+    listed = set()
+    for repo, pin in manifest["sources"].items():
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", repo):
+            raise ValueError(f"Invalid repository name {repo}")
+        if not pin["repository"].startswith("https://"):
+            raise ValueError(f"Expected an HTTPS repository for {repo}")
+        for key in ("commit", "expected_candidate_tree"):
+            if not re.fullmatch(r"[0-9a-f]{40}", pin[key]):
+                raise ValueError(f"Invalid {key} for {repo}")
+        patches = []
+        for name in pin.get("candidate_patch_series", ()):
+            path = (patch_dir / name).resolve()
+            if not path.is_relative_to(patch_dir) or path.suffix != ".patch" or path in listed:
+                raise ValueError(f"Invalid or duplicate patch path for {repo}: {name}")
+            listed.add(path)
+            patches.append(path.read_bytes())
+        if patches and hashlib.sha256(b"".join(patches)).hexdigest() != pin["candidate_patch_series_sha256"]:
+            raise ValueError(f"Patch series SHA-256 mismatch for {repo}")
+        result[repo] = patches
+    if listed != {path.resolve() for path in patch_dir.rglob("*.patch")}:
+        raise ValueError("Patch directory and source manifest contain different files")
     return result
 
 
@@ -77,30 +75,19 @@ def replay(sources, patches_by_repo, output):
         print(repo, pin["commit"], tree, flush=True)
 
 
-def run(archive, output, lock_name):
-    lock = Path(__file__).with_name(lock_name)
-    manifest = json.loads(lock.read_text(encoding="utf-8"))
-    patches = verify(manifest, archive)
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, help="New directory for anonymous source fetch and patch replay")
+    parser.add_argument("--source-profile", choices=("post7",), default="post7")
+    options = parser.parse_args()
+    if options.output is not None and (options.output.exists() or options.output.is_symlink()):
+        parser.error(f"choose a new source directory: {options.output}")
+    manifest = json.loads(LOCK_FILE.read_text(encoding="utf-8"))
+    patches = verify(manifest, PATCH_DIR)
     print(f"Verified {len(patches)} source pins and {sum(map(len, patches.values()))} patches", flush=True)
-    if output is not None:
-        replay(manifest["sources"], patches, output)
+    if options.output is not None:
+        replay(manifest["sources"], patches, options.output)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive", type=Path, help="Local source patch archive. With no --output, only verify it.")
-    parser.add_argument("--output", type=Path, help="New directory for anonymous source fetch and patch replay")
-    parser.add_argument("--source-profile", choices=SOURCE_PROFILES, default="post7")
-    options = parser.parse_args()
-    if options.output is None and options.archive is None:
-        parser.error("provide --output to replay the patches, or --archive to verify a local archive")
-    if options.output is not None and (options.output.exists() or options.output.is_symlink()):
-        parser.error(f"choose a new source directory: {options.output}")
-    lock_name, archive_name = SOURCE_PROFILES[options.source_profile]
-    if options.archive is not None:
-        run(options.archive, options.output, lock_name)
-    else:
-        with tempfile.TemporaryDirectory() as tmp:
-            archive = Path(tmp) / archive_name
-            subprocess.run(["curl", "-fsSL", f"{RELEASE}/{archive.name}", "-o", str(archive)], check=True)
-            run(archive, options.output, lock_name)
+    main()

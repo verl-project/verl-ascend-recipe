@@ -1,0 +1,99 @@
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_fused.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_fused.py
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_fused.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_fused.py
+@@ -228,7 +228,7 @@
+         return meta
+     cu_q = torch.arange(b + 1, device=device, dtype=torch.int32) * sq
+     cu_ori = torch.arange(b + 1, device=device, dtype=torch.int32) * ori
+-    resid = torch.zeros(b, dtype=torch.int32, device=device)
++    resid = torch.full((b,), ori % 4 if scene == "csa" and __import__("os").environ.get("DSV4_ALIGN_SMLA_FORWARD") == "1" else (ori % 128 if scene == "hca" and __import__("os").environ.get("DSV4_ALIGN_SMLA_FORWARD") == "1" else 0), dtype=torch.int32, device=device)
+     if scene == "swa":
+         meta = builder(
+             num_heads_q=np_,
+@@ -308,7 +308,8 @@
+         # rows are visible only to pad rows (causal reachability). Under
+         # context parallelism the gate has already required 128-divisibility,
+         # so this arm only serves the CP=1 off-grid case.
+-        pad = (-ori) % 128 if ori == sq else 0
++        aligned = __import__("os").environ.get("DSV4_ALIGN_SMLA_FORWARD") == "1" and ori == sq
++        pad = 0 if aligned else ((-ori) % 128 if ori == sq else 0)
+         sq_p = sq + pad
+         ori_p = ori + pad
+         n_cmp_p = ori_p // 128
+@@ -334,7 +335,7 @@
+         cmp_kv = cmp_full.permute(1, 0, 2).contiguous().reshape(b * n_cmp_p, 1, hn)
+         # per-batch int32 residual count; DSV4 HCA layers carry no residual
+         # semantics -> zeros.
+-        resid = torch.zeros(b, dtype=torch.int32, device=kv_full.device)
++        resid = torch.full((b,), ori % 128 if __import__("os").environ.get("DSV4_ALIGN_SMLA_FORWARD") == "1" else 0, dtype=torch.int32, device=kv_full.device)
+         cu_q = torch.arange(b + 1, device=kv_full.device, dtype=torch.int32) * sq_p
+         if pad:
+             cu_q[1:] += sq - sq_p  # real-length boundary at i*sq_p + sq
+@@ -439,7 +440,7 @@
+         else:
+             dout = grad_output.reshape(sq, b, np_, hn)
+         dout = dout.permute(1, 0, 2, 3).contiguous().reshape(b * (sq + pad), np_, hn)
+-        resid = torch.zeros(b, dtype=torch.int32, device=q.device)
++        resid = torch.full((b,), ori % 128 if __import__("os").environ.get("DSV4_ALIGN_SMLA_FORWARD") == "1" else 0, dtype=torch.int32, device=q.device)
+         cu_q = torch.arange(b + 1, device=q.device, dtype=torch.int32) * (sq + pad)
+         if pad:
+             cu_q[1:] += sq - (sq + pad)
+@@ -517,7 +518,7 @@
+         q = query.permute(1, 0, 2, 3).contiguous().reshape(b * sq, np_, hn)  # [T, np, hn]
+         ori_kv = kv_full[:ori].permute(1, 0, 2).contiguous().reshape(b * ori, 1, hn)
+         cmp_kv = kv_full[ori:].permute(1, 0, 2).contiguous().reshape(b * n_cmp, 1, hn)
+-        resid = torch.zeros(b, dtype=torch.int32, device=kv_full.device)
++        resid = torch.full((b,), ori % 4 if __import__("os").environ.get("DSV4_ALIGN_SMLA_FORWARD") == "1" else 0, dtype=torch.int32, device=kv_full.device)
+         cu_q = torch.arange(b + 1, device=kv_full.device, dtype=torch.int32) * sq
+         cu_ori = torch.arange(b + 1, device=kv_full.device, dtype=torch.int32) * ori
+         cu_cmp = torch.arange(b + 1, device=kv_full.device, dtype=torch.int32) * n_cmp
+@@ -553,7 +554,7 @@
+             cu_1 = torch.tensor([0, sq], dtype=torch.int32, device=q.device)
+             cu_o1 = torch.tensor([0, ori], dtype=torch.int32, device=q.device)
+             cu_c1 = torch.tensor([0, n_cmp], dtype=torch.int32, device=q.device)
+-            resid_1 = torch.zeros(1, dtype=torch.int32, device=q.device)
++            resid_1 = torch.full((1,), ori % 4 if __import__("os").environ.get("DSV4_ALIGN_SMLA_FORWARD") == "1" else 0, dtype=torch.int32, device=q.device)
+             meta_1 = _smla_metadata_cached("csa", sq, 1, np_, hn, n_cmp, k2, q.device, ori)
+             for i in range(b):
+                 o, lse_i = sparse_flash_mla(
+@@ -598,7 +599,7 @@
+         q, ori_kv, cmp_kv, csi, attn_sink, lse, out = ctx.saved_tensors
+         sq, b, np_, hn, n_cmp, ori = ctx.shape
+         dout = grad_output.reshape(sq, b, np_, hn).permute(1, 0, 2, 3).contiguous().reshape(b * sq, np_, hn)
+-        resid = torch.zeros(b, dtype=torch.int32, device=q.device)
++        resid = torch.full((b,), ori % 4 if __import__("os").environ.get("DSV4_ALIGN_SMLA_FORWARD") == "1" else 0, dtype=torch.int32, device=q.device)
+         cu_q = torch.arange(b + 1, device=q.device, dtype=torch.int32) * sq
+         cu_ori = torch.arange(b + 1, device=q.device, dtype=torch.int32) * ori
+         cu_cmp = torch.arange(b + 1, device=q.device, dtype=torch.int32) * n_cmp
+@@ -630,7 +631,7 @@
+             cu_1 = torch.tensor([0, sq], dtype=torch.int32, device=q.device)
+             cu_o1 = torch.tensor([0, ori], dtype=torch.int32, device=q.device)
+             cu_c1 = torch.tensor([0, n_cmp], dtype=torch.int32, device=q.device)
+-            resid_1 = torch.zeros(1, dtype=torch.int32, device=q.device)
++            resid_1 = torch.full((1,), ori % 4 if __import__("os").environ.get("DSV4_ALIGN_SMLA_FORWARD") == "1" else 0, dtype=torch.int32, device=q.device)
+             dqs, doris, dcmps, dsinks = [], [], [], []
+             for i in range(b):
+                 dq, dori, dcmp, dsink, _, _ = sparse_flash_mla_grad(
+@@ -780,6 +781,22 @@
+         sq = query.size(0)
+         n_kv = kv_full.size(0)
+         topk_width = topk_indices.size(-1)
++        import os
++        if os.environ.get("DSV4_ALIGN_SMLA_FORWARD") == "1":
++            # Match the established eager sink rounding and serving arithmetic.
++            attn_sink = attn_sink.to(query.dtype).float()
++            ori = sq if ori_len is None else ori_len
++            # Validated on CANN 9.2 / Ascend 950, including backward.
++            # Leave CP and other kernel contracts on the existing dispatcher.
++            if ori == sq and n_kv == sq and topk_width == _WINDOW_WIDTH:
++                return _SmlaSwaFunction.apply(query, kv_full, attn_sink, topk_indices, softmax_scale, ori_len)
++            n_cmp = n_kv - ori
++            if ori == sq and n_cmp > 0 and n_cmp == sq // 4 and topk_width == _WINDOW_WIDTH + n_cmp:
++                return _SmlaCsaFunction.apply(query, kv_full, attn_sink, topk_indices, softmax_scale, ori_len)
++            if ori == sq and n_cmp > 0 and n_cmp == sq // 128 and topk_width == _WINDOW_WIDTH + n_cmp:
++                return _SmlaHcaFunction.apply(query, kv_full, attn_sink, topk_indices, softmax_scale, ori_len)
++            # Keep CP and unverified shapes on the established eager path.
++            return _EAGER_FALLBACK(query, kv_full, attn_sink, topk_indices, softmax_scale, ori_len)
+         if _is_hca_layer(sq, n_kv, topk_width, ori_len):
+             return _SmlaHcaFunction.apply(query, kv_full, attn_sink, topk_indices, softmax_scale, ori_len)
+         if _is_csa_layer(sq, n_kv, topk_width, ori_len):

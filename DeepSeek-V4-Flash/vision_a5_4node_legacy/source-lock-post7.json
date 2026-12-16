@@ -5,11 +5,11 @@
     "verl": {
       "repository": "https://github.com/verl-project/verl.git",
       "commit": "5b550b0c3dad8c7bb7aab834a3fe195f8cdfc517",
-      "expected_candidate_tree": "b59315aa1ff20cdb6c930f6a049e21fb143c8f89",
+      "expected_candidate_tree": "0ce8473778650671ea23d10d8ca0d5c7e6a677e1",
       "candidate_patch_series": [
-        "patches/verl.patch"
+        "verl-dsv4-vision-a5.patch"
       ],
-      "candidate_patch_series_sha256": "8bf6d02ed4454dc26458bbd05bd29adf8cb78d2112733a50982619027fe55c1c"
+      "candidate_patch_series_sha256": "bb225b8ae01751c889b3881ffb57efde2a2ae85c5a885eadc8721ce3119c56fb"
     },
     "MindSpeed-Bridge": {
       "repository": "https://gitcode.com/Ascend/MindSpeed-Bridge",
@@ -27,52 +27,52 @@
         "MindSpeed-Ops": "d8a496617404245c02d2f91fb65fafffda9072dd",
         "TransformerEngineNPU": "87b4ded237b18cddb87aecb57c366016766411a4"
       },
-      "expected_candidate_tree": "16c40119afa1fb7e051db2e90db53c77910876a8",
+      "expected_candidate_tree": "ba5c1bb84c272f96477443427207664e9751da0e",
       "candidate_patch_series": [
-        "patches/MindSpeed-Bridge/0001-vision-checkpoint.patch",
-        "patches/MindSpeed-Bridge/0002-vision-routing-bias.patch",
-        "patches/MindSpeed-Bridge/mindSpeed-bridge-transformers514-recipe.patch",
-        "patches/MindSpeed-Bridge/0003-baseline-moe-numerics.patch",
-        "patches/MindSpeed-Bridge/0004-baseline-attention-mhc-compressor.patch",
-        "patches/MindSpeed-Bridge/0005-c05-smla-forward-backward.patch"
+        "MindSpeed-Bridge/0001-vision-checkpoint.patch",
+        "MindSpeed-Bridge/0002-vision-routing-bias.patch",
+        "MindSpeed-Bridge/mindSpeed-bridge-transformers514-recipe.patch",
+        "MindSpeed-Bridge/0003-baseline-moe-numerics.patch",
+        "MindSpeed-Bridge/0004-baseline-attention-mhc-compressor.patch",
+        "MindSpeed-Bridge/0005-c05-smla-forward-backward.patch"
       ],
-      "candidate_patch_series_sha256": "6d83f8b9487e3851f96f5c24001b25ee58a1961e687e4331a78eddbf9269657e"
+      "candidate_patch_series_sha256": "73a4dd82a4a3b0db11b334762beb2c08fab7c63c7265f4f958553f3b11fc235d"
     },
     "Megatron-Bridge": {
       "repository": "https://github.com/NVIDIA-NeMo/Megatron-Bridge.git",
       "commit": "fcbb6031103d0ca845c1a54d4fee55ecfcca17b6",
-      "expected_candidate_tree": "01333be9afc56ae182fdd3a721872e137801f27f",
+      "expected_candidate_tree": "7d6b003ba46abd8622aae5664805a8df17409bc5",
       "candidate_patch_series": [
-        "patches/Megatron-Bridge.patch"
+        "Megatron-Bridge.patch"
       ],
-      "candidate_patch_series_sha256": "6043319d140739a97ae8d15c02f33c94c168ea584bde0dd40855e2f133b726cb"
+      "candidate_patch_series_sha256": "918f124bf0ae42c28a47a6edba8d2f182d82b3b68c6f859f2501595882d7dcac"
     },
     "Megatron-LM": {
       "repository": "https://github.com/NVIDIA/Megatron-LM.git",
       "commit": "ba7b5ebce12af60627a80985792a1449ce45f46c",
-      "expected_candidate_tree": "b474af269f03c7d8b1c190b3def18d4f4d5e7d10",
+      "expected_candidate_tree": "2262871c049b77cc8273dcf60a24fa566e6f577e",
       "candidate_patch_series": [
-        "patches/Megatron-LM.patch"
+        "Megatron-LM.patch"
       ],
-      "candidate_patch_series_sha256": "bda88a9b215403f8e68aaec5d957d31440cd0737c17b5c4a265450cf2224a53e"
+      "candidate_patch_series_sha256": "a7bd9fab03e250bfb8cef65fd23d0573d359e38b2a6a1b715a236f00283a3133"
     },
     "MindSpeed": {
       "repository": "https://gitcode.com/Ascend/MindSpeed.git",
       "commit": "83654268ad10020d332a40718eee1a49f9c5178c",
       "expected_candidate_tree": "8bd9499deadc1486dca4198a1cab05d3a2e20e9e",
       "candidate_patch_series": [
-        "patches/MindSpeed.patch"
+        "MindSpeed.patch"
       ],
       "candidate_patch_series_sha256": "588412263cef5fa96fee22ca765ebf1eea85d0954325733f1ccde72fc3cb3d51"
     },
     "TransformerEngineNPU": {
       "repository": "https://gitcode.com/Ascend/TransformerEngineNPU.git",
       "commit": "87b4ded237b18cddb87aecb57c366016766411a4",
-      "expected_candidate_tree": "d3c72e18f7793157fee12bc6905d067954e78baa",
+      "expected_candidate_tree": "47af366b3ec406003fd3555bbf710d099a229cd5",
       "candidate_patch_series": [
-        "patches/TransformerEngineNPU.patch"
+        "TransformerEngineNPU.patch"
       ],
-      "candidate_patch_series_sha256": "a713aecd620088afd8870e3b7e2bdf667bf566091cd9c118b75ae03dca3e4606"
+      "candidate_patch_series_sha256": "e8691284bfb4673cecf5a8fe09991fb63a46178ebbd0f6fc83679b65985e8b93"
     },
     "MindSpeed-Ops": {
       "repository": "https://gitcode.com/Ascend/MindSpeed-Ops.git",
@@ -90,25 +90,24 @@
       "historical_head": "d7b4b4aeadb97cdc73267ba0478198c5406de832",
       "commits_above_public_base": 1,
       "tracked_worktree_paths_above_historical_head": 1,
-      "expected_candidate_tree": "bbd76bef90363cf6e2ef9bd11bb9c498a115014b",
+      "expected_candidate_tree": "7dc92c3ad7db1078dcba747120d6e5f7fcdb0673",
       "candidate_patch_series": [
-        "patches/vllm.patch"
+        "vllm.patch"
       ],
-      "candidate_patch_series_sha256": "e2a33b9870f2e71ea8e21446be3db040ca48e940e03538b7118797895028589e"
+      "candidate_patch_series_sha256": "5bd5ce43c05cd5173148e6926c5d3ba54abe6693a687f1f4ff2fc6e7c9895502"
     },
     "vllm-ascend": {
       "repository": "https://github.com/vllm-project/vllm-ascend.git",
       "commit": "83c11467418f6ace4ba8fb4c1b86ffd487fe5fbc",
-      "expected_candidate_tree": "e4f42d682d5be733ef437524930b47a3a982bf4c",
+      "expected_candidate_tree": "7aa91f0de7a298e89801a6bf69363cb967d597c4",
       "candidate_patch_series": [
-        "patches/vllm-ascend.patch"
+        "vllm-ascend.patch"
       ],
-      "candidate_patch_series_sha256": "910ddb4b1ed9c59e19f989a237d612d9908bfb4d921c88af9c0d08ca32bc81dd",
+      "candidate_patch_series_sha256": "18bf22ea2601bb7705b4ce9b8701a8e726bf0d5451b940a1a0dc400be7610a36",
       "ref": "releases/v0.30.0"
     }
   },
   "runtime_validated": false,
-  "source_candidate_sha256": "0a5f1d127ef11ff6f4f8a5deb2454772540cc23e1cb737a0e8570f03cb0e58c0",
   "runtime_candidate": {
     "torch_npu": "2.10.0.post7",
     "cann_standard_a5": "9.2.1",
