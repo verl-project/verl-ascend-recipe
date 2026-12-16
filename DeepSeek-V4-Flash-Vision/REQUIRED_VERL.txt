@@ -1,0 +1,5 @@
+# DeepSeek V4 Flash Vision on Ascend A3. Apply patch/verl_A3.patch to this checkout.
+UPSTREAM=https://github.com/verl-project/verl.git
+MODE=pinned_commit
+COMMIT=b151d444f4a7ebd9ed54cdbf0242ff572b9d7424
+PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@b151d444f4a7ebd9ed54cdbf0242ff572b9d7424
