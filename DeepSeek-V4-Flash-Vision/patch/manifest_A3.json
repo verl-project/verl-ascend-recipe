@@ -17,7 +17,7 @@
       "files": 1,
       "purpose": "Model Runner V2 Graph mode agreement across TP and DP ranks for Vision rollouts",
       "patch": "vllm_A3.patch",
-      "sha256": "9c2a62a71baedb0ac9418823146cd8ea19d52a791ac54e14f569d82347afe1e4",
+      "sha256": "3033467f3a8fe577c373bafc1488e91e1117b5523a8d90cb0b0589e96aa0ecdf",
       "scope": "model-adaptation",
       "additions": 14,
       "deletions": 1
@@ -25,14 +25,14 @@
     {
       "directory": "mindspeed-bridge",
       "base_commit": "626fd9220ad09e51babcd2f3b1306af394f3fed1",
-      "files": 8,
-      "purpose": "Vision attention windows, image inputs and microbatch-bound expert routing",
+      "files": 9,
+      "purpose": "Vision attention windows, image inputs, microbatch-bound expert routing, optional router replay and FP32 fused mHC coefficients",
       "patch": "mindspeed-bridge_A3.patch",
-      "sha256": "ebeb0a7508e3ce9f4549499ee0a20dc876b6045d5588c203267ecf316cf6a9fa",
+      "sha256": "13e8b577971281246f8098091765ca3592abb1276c1ec8ff7933fb7f04794c9d",
       "branch": "26.3.0_v0.5.0",
       "scope": "model-adaptation",
-      "additions": 170,
-      "deletions": 33
+      "additions": 178,
+      "deletions": 34
     },
     {
       "directory": "verl",

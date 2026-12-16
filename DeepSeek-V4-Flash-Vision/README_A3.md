@@ -135,13 +135,28 @@ rollout=(
 
 DATA_DIR=/datasets/countbenchqa DSV4_PERF_DIR=/logs/dsv4/countbenchqa \
   bash "$RECIPE/run_A3.sh" "${rollout[@]}" trainer.total_training_steps=50
+```
 
+如需复现下方的 [R3 与融合 mHC 对照](#model-runner-v2)，在同一终端执行以下命令。跳过此段可沿用原配置。前两个 Hydra 参数共同开启专家路由回放（R3）。Actor 复用 Rollout 选中的专家编号，自行计算路由权重、logprob 和梯度。第三个参数开启融合 mHC，首次运行需要编译算子。
+
+```bash
+export VLLM_USE_V2_MODEL_RUNNER=1 ROLLOUT_MAX_NUM_SEQS=32
+rollout+=(
+  actor_rollout_ref.actor.megatron.router_replay.mode=R3
+  actor_rollout_ref.rollout.enable_rollout_routing_replay=True
+  ++actor_rollout_ref.actor.megatron.override_transformer_config.use_fused_mhc=True
+)
+```
+
+从初始权重启动 Geometry3K。脚本末尾可追加 Hydra 覆盖项。
+
+```bash
 DATA_DIR=/datasets/geometry3k DSV4_PERF_DIR=/logs/dsv4/geometry3k \
   bash "$RECIPE/run_A3.sh" "${rollout[@]}" trainer.total_training_steps=300 \
   data.val_files=/datasets/geometry3k/test.parquet reward.custom_reward_function.path=null
 ```
 
-脚本末尾可追加 Hydra 覆盖项。请保留 `actor_rollout_ref.model.use_remove_padding=True`。固定版本的 verl Worker 会用该值覆盖引擎设置，仅设置 Actor 的同名开关仍可能走 BSHD，导致 PP4 重算缺少当前 micro-batch 的 THD 元数据。
+请保留 `actor_rollout_ref.model.use_remove_padding=True`。固定版本的 verl Worker 会用该值覆盖引擎设置，仅设置 Actor 的同名开关仍可能走 BSHD，导致 PP4 重算缺少当前 micro-batch 的 THD 元数据。
 
 ## 补丁范围
 
@@ -152,13 +167,14 @@ DATA_DIR=/datasets/geometry3k DSV4_PERF_DIR=/logs/dsv4/geometry3k \
 | [verl_A3.patch](patch/verl_A3.patch) · 10 个文件 | 多图输入可能丢失占位符，Actor 可能选到文本模型或使用错位的图片索引 | 使用配套 processor 和 Vision provider，保留 V4 的 EOS 规则。按实际送入 Actor 的 token 排列构造图像记录。 |
 | verl · 参数卸载与更新前检查 | 大块锁页备份可能失败。跳过独立重算会让一致性检查失效 | NPU Vision 训练使用可分页的 Actor 参数备份。要求 Rollout 提供采样 logprob、Actor 独立重算，更新前检查掩码、形状、有限值和概率误差。 |
 | verl · 权重同步 | 按桶加载时才恢复专家权重布局会晚于 IPC 准备阶段，且每桶都会重复遍历模型 | 每次同步在分桶前用转置视图恢复一次布局。缓存 BF16 参数映射，后续更新仍读取当前权重。 |
-| [mindspeed-bridge_A3.patch](patch/mindspeed-bridge_A3.patch) · 8 个文件 | 纯文本因果窗口会遮住图像内后续 token，打包后的图像位置也可能错位 | 校验图像块、网格与 patch 的对应关系，在文档边界内生成图像双向注意力窗口。视觉塔采用与 Rollout 一致的 BSND v3 Attention。 |
+| [mindspeed-bridge_A3.patch](patch/mindspeed-bridge_A3.patch) · 9 个文件 | 纯文本因果窗口会遮住图像内后续 token，打包后的图像位置也可能错位 | 校验图像块、网格与 patch 的对应关系，在文档边界内生成图像双向注意力窗口。视觉塔采用与 Rollout 一致的 BSND v3 Attention。 |
 | MindSpeed-Bridge · MoE 路由 | 图像 token 需要视觉偏置。PP4 交错反向重算可能取到另一批 token 的 ID | 从 checkpoint 加载 FP32 `bias_vl`，区分文本和图像路由。把 ID 与各 micro-batch 的 THD 元数据绑定，反向重算时恢复。 |
+| MindSpeed-Bridge · 可选配置 | Vision 路由绕过了 Megatron 的回放接口。融合 mHC 在两个算子之间将 FP32 系数降精度后再转回 FP32 | 在自定义路由中接入回放接口。融合路径保留 `h_post` 和 `h_res` 的 FP32 精度。 |
 | [vllm-ascend_A3.patch](patch/vllm-ascend_A3.patch) · 15 个文件 | 重复展开图片或让分块预填充切入图像，会改变可见上下文 | 识别已展开的图像块，同步和异步调度时保持双向区间完整。ratio-4 prefill 只重算可见范围超出原滑窗的行，复用压缩 key。 |
 | vLLM-Ascend · 数值与 Graph | 两端视觉算子、TP 求和、矩阵形状及物理页顺序都会影响结果。EP 内各 rank 还需要一致的执行模式 | 对齐 RoPE、RMSNorm、Attention 和 SwiGLU。`wo_b` 仅 TP 求和用 FP32，小投影补至 16 行后切回。按逻辑顺序映射 C4 页，并汇总 TP/DP 工作量与 Graph 模式。 |
 | vLLM-Ascend · 卸载与同步 | Rollout 休眠时整份锁页备份占用过大，更新后推理态专家权重轴序与 checkpoint 不同 | 使用可分页备份和可复用的 16 MiB 锁页缓冲。重载时仅跳过目标不存在的 `tid2eid` 缓冲。 |
 | vLLM-Ascend · V2 | V2 的请求和页表接口与 V1 不同 | 从编码器缓存恢复去除前导填充后的图像区间，传入注意力元数据。在写入 V2 页表前检查物理页号。 |
-| [vllm_A3.patch](patch/vllm_A3.patch) · 1 个文件 | V2 下同一 EP 组可能选择不同的 Graph 模式 | 先在 TP 组内取共同支持的模式，再由代表 rank 在 DP 组内交换批次信息并广播。仅在 `DSV4_VISION_RL=1` 时启用。 |
+| [vllm_A3.patch](patch/vllm_A3.patch) · 1 个文件 | V2 下同一 EP 组可能选择不同的 Graph 模式 | 先在 TP 组内取共同支持的模式，再由代表 rank 在 DP 组内交换批次信息并广播。合并时保留 int32，避免使用 Ascend 批次不变模式不支持的 `out` 参数。仅在 `DSV4_VISION_RL=1` 时启用。 |
 | [megatron-lm_A3.patch](patch/prerequisites/megatron-lm_A3.patch) · 1 个文件 | 优化器卸载时，即使传入 `pin_cpu_params=False` 仍会锁页 | 复制参数后按已有开关决定是否锁页。默认开启行为和优化器算法保持不变。 |
 | [transformer-engine-npu_A3.patch](patch/prerequisites/transformer-engine-npu_A3.patch) · 1 个文件 | EP 分发后某个专家可能分到零个 token，空输入可能触发分组矩阵乘故障 | 按分组类型返回正确形状和 dtype 的空张量或零张量，跳过空的权重梯度累加。非空输入走原路径。 |
 
@@ -202,6 +218,16 @@ DATA_DIR=/datasets/geometry3k DSV4_PERF_DIR=/logs/dsv4/geometry3k \
 ### Model Runner V2
 
 四台 A3 上使用 Geometry3K、Actor CP1、Rollout TP4 / DP16 / EP64、每个 DP 并发 32、显存利用率参数 0.60 和 `FULL_DECODE_ONLY`。前 7 步均完成了权重同步，最大单步概率 MAE 为 0.007202，最低 Pearson 相关系数为 0.996516，平均训练 reward 为 0.55823。这段记录用于验证连续更新，尚不足以判断收敛或性能提升。
+
+从相同初始权重分别启动三组实验。下表统计 Actor 更新前的采样概率 MAE，按前三次记录取算术均值。全量覆盖所有有效响应 token，包含首 token。
+
+| Geometry3K 配置 | 首 token MAE | 全量 MAE | 第 2、3 步平均耗时（秒） |
+| --- | ---: | ---: | ---: |
+| 原 V2 | 0.085820 | 0.006742 | 471.60 |
+| V2 + R3 | 0.027450 | 0.004193 | 497.95 |
+| V2 + R3 + 融合 mHC | 0.026600 | 0.003990 | 462.17 |
+
+原 V2 的首 token 来自早期三次更新前诊断，全量和耗时来自另一次运行。仅开启 R3 时首 token MAE 降低 68.0%。同时开启两项后，相比原 V2，首 token MAE 降低 **69.0%**，全量 MAE 降低 **40.8%**。首步包含编译，各次采样长度不同，短测耗时仅供参考。
 
 ### 当前补丁的验证范围
 

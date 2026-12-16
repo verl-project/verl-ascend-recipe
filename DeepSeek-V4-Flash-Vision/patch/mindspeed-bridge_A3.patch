@@ -86,8 +86,30 @@ index 94fbba5..2779c94 100644
          )
      if torch.is_grad_enabled():
          # Short documents/padding-only ranks can skip entire modules. Keep
+diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/hyper_connection.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/hyper_connection.py
+index ac2e922..0e021e8 100644
+--- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/hyper_connection.py
++++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/hyper_connection.py
+@@ -348,7 +348,7 @@ class HyperConnectionModule(MegatronModule):
+                 self.norm_eps,
+             )
+             self._fused_collapsed_stream = collapsed.to(x.dtype)
+-            return self._fused_collapsed_stream, h_post.to(x.dtype), h_res.to(x.dtype)
++            return self._fused_collapsed_stream, h_post, h_res
+
+         # Reference chain: projection + norm, mapping, then Sinkhorn.
+         with torch.cuda.nvtx.range("HyperConnection::projection_and_get_norm"):
+@@ -680,6 +680,8 @@ class HyperConnectionModule(MegatronModule):
+         Returns:
+             output: [s, b, n*C] - final output after all operations
+         """
++        if self._fused_mhc and training and dropout_prob > 0:
++            h_res, h_post = h_res.to(original_residual.dtype), h_post.to(original_residual.dtype)
+         if manager is not None:
+             return self._fused_h_res_h_post_bda_with_checkpoint(
+                 h_res,
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
-index ae4447a..55d52ce 100644
+index ae4447a..29248a8 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
 @@ -125,15 +125,34 @@ class Dsv4HashRouter(TopKRouter):
@@ -127,7 +149,7 @@ index ae4447a..55d52ce 100644
          # Entered with [seq, bs, E]; flatten as the original routing does
          # (row i = (s=i//bs, b=i%bs)).
          seq, bsz = logits.shape[:2]
-@@ -142,7 +161,34 @@ class Dsv4HashRouter(TopKRouter):
+@@ -142,7 +161,39 @@ class Dsv4HashRouter(TopKRouter):
          # input_ids is [bs, seq] — transpose and flatten so row i matches;
          # sentinel image-block ids (vocab_size + type) are out of the table
          # range, so mask them to 0 like the official VL router does.
@@ -152,6 +174,11 @@ index ae4447a..55d52ce 100644
 +                indices = torch.where(image_mask[:, None], dynamic, lookup)
 +            else:
 +                indices = dynamic
++            if self.router_replay is not None:
++                native = indices
++                _, indices = self.router_replay.get_replay_topk(
++                    scores, self.topk, default_compute_topk=lambda *args, **kwargs: (scores.gather(1, native), native)
++                )
 +            per_slot_probs, _ = _topk_probs_with_indices(
 +                logits, self.topk, indices, self.config.moe_router_pre_softmax,
 +                self.score_function, self.config.moe_router_topk_scaling_factor,
@@ -163,7 +190,7 @@ index ae4447a..55d52ce 100644
          if ids.numel() and bool((ids >= self.tid2eid.size(0)).any()):
              ids = torch.where(ids >= self.tid2eid.size(0), torch.zeros_like(ids), ids)
          indices = self.tid2eid[ids.long()].long()  # [T, topk]
-@@ -155,6 +201,10 @@ class Dsv4HashRouter(TopKRouter):
+@@ -155,6 +206,10 @@ class Dsv4HashRouter(TopKRouter):
              scaling_factor=self.config.moe_router_topk_scaling_factor,
          )
  

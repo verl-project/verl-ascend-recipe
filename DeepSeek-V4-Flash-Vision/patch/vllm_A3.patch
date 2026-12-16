@@ -1,5 +1,5 @@
 diff --git a/vllm/v1/worker/gpu/dp_utils.py b/vllm/v1/worker/gpu/dp_utils.py
-index 80309bc..d515acf 100644
+index 80309bc..95f4481 100644
 --- a/vllm/v1/worker/gpu/dp_utils.py
 +++ b/vllm/v1/worker/gpu/dp_utils.py
 @@ -1,16 +1,17 @@
@@ -35,7 +35,7 @@ index 80309bc..d515acf 100644
 +            gathered = [torch.empty_like(tensor) for _ in range(dp_size)] if dp_rank == 0 else None
 +            dist.gather(tensor, gathered, dst=dp.ranks[0], group=group)
 +            if gathered is not None:
-+                torch.sum(torch.stack(gathered), dim=0, dtype=tensor.dtype, out=tensor)
++                tensor = torch.stack(gathered).sum(dim=0, dtype=tensor.dtype)
 +            dist.broadcast(tensor, src=dp.ranks[0], group=group)
 +        dist.broadcast(tensor, src=tp.ranks[0], group=tp.cpu_group)
      else:
