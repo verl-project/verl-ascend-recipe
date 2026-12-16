@@ -44,7 +44,7 @@ post7 保留完整 BF16 的 Vision 接入和当前正式配置所需的数值路
 
 复现历史 post4 时先切换到[旧版 recipe 的固定提交](https://github.com/RiceOnlyPig/verl-ascend-recipe/tree/d2a3618a171e423051d716211a68828c797bf93d/DeepSeek-V4-Flash/vision_a5_4node_legacy)，再按该版本说明回放源码并使用 `--runtime post4`。当前目录的默认源码和补丁面向 post7。
 
-从[公开预发布](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1)下载以下两个 IE3 wheel。环境配置和构建记录见 [验证记录](#验证)。自行构建时使用 [A5 CMake 兼容补丁](../patch/A5/vllm-ascend-a5-post4-cmake.patch)。
+从[公开预发布](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1)下载以下两个 IE3 wheel。环境配置和构建记录见 [验证记录](#验证)。自行构建时使用 [固定历史提交中的 A5 CMake 兼容补丁](https://github.com/RiceOnlyPig/verl-ascend-recipe/blob/d2a3618a171e423051d716211a68828c797bf93d/DeepSeek-V4-Flash/patch/A5/vllm-ascend-a5-post4-cmake.patch)。
 
 ```bash
 CORE_WHEEL=vllm-0.30.0+empty-cp312-cp312-linux_aarch64.whl
@@ -119,7 +119,6 @@ python ../examples/launch_dsv4_vision_a5_grpo.py --profile baseline50 --launch
 | [replay_source_patches.py](replay_source_patches.py) | 校验仓内补丁并应用到固定源码。 |
 | [launch_dsv4_vision_a5_grpo.py](../examples/launch_dsv4_vision_a5_grpo.py) | 内嵌四机 Hydra 参数，检查运行输入和 Ray 资源，启动 GRPO。 |
 | [verl-dsv4-vision-a5.patch](../patch/A5/dsv4-vision-post7/verl-dsv4-vision-a5.patch) | 提供固定 veRL 版本所需的 DSv4 Vision 训练和 Rollout 适配。 |
-| [vllm-ascend-a5-post4-cmake.patch](../patch/A5/vllm-ascend-a5-post4-cmake.patch) | 提供从源码构建 post4 IE3 wheel 时使用的 A5 CMake 修正。 |
 | [readme_A5.md](../readme_A5.md) | 在现有 A5 指南中添加这套四机 Vision recipe 的入口。 |
 
 ## 验证
