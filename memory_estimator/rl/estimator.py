@@ -115,20 +115,21 @@ def forward_intervals(c, rank, stage):
         full = sum(x.full for x in ls)
         degree = ls[0].degree
         cb = 2 if ls[0].param.kind == "expert" else comp
+        prefetch = p.forward_prefetch if p.implementation == "native" else max(1, p.forward_prefetch)
+        pre = max(0, a - 10 * prefetch - 2)
         if degree > 1:
-            pre = max(0, a - 10 * max(1, p.forward_prefetch) - 2)
             gathered = gather_bytes(ls, o, cb)
-            tl.interval(g + ":ag_in", ceil(gathered / degree), "allgather_input", g, pre, a + 0.25)
-            tl.interval(g + ":ag_out", gathered, "allgather_output", g, pre, min(end, a + 10))
+            copy_end = a + 0.25
+            # Implicit prefetch retains the packed result until the next group's wait.
+            release = copy_end if p.forward_prefetch else (i + 1) * 10
+            if i == n and not p.forward_prefetch:
+                release = end
+            if p.implementation == "custom":
+                release = min(end, a + 10)
+            tl.interval(g + ":ag_in", ceil(gathered / degree), "allgather_input", g, pre, copy_end)
+            tl.interval(g + ":ag_out", gathered, "allgather_output", g, pre, release)
         if degree > 1 or o.cpu_offload:
-            tl.interval(
-                g + ":ag_workspace",
-                h.collective_workspace_bytes,
-                "workspace",
-                g,
-                max(0, a - 10 * max(1, p.forward_prefetch) - 2),
-                a + 0.5,
-            )
+            tl.interval(g + ":ag_workspace", h.collective_workspace_bytes, "workspace", g, pre, a + 0.5)
         if degree > 1 or o.cpu_offload or cb != stored:
             tl.interval(g + ":weight", full * cb, "unsharded_weight", g, a, z)
     for layer_index in range(c.model.layers):

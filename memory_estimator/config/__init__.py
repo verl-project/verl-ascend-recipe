@@ -70,7 +70,8 @@ class Config:
             ),
             "positive integer dimensions required",
         )
-        need(m.hidden % m.heads == 0 and m.heads % m.kv_heads == 0, "invalid attention heads")
+        need(type(m.head_dim) is int and m.head_dim >= 0, "invalid model attention head dimension")
+        need((m.head_dim or m.hidden % m.heads == 0) and m.heads % m.kv_heads == 0, "invalid attention heads")
         need(m.output_head in ("lm", "scalar"), "unknown output head")
         need(m.intermediate % p.tp == 0, "TP must evenly divide the intermediate size")
         need(t.seq % p.cp == 0, "CP must divide sequence")

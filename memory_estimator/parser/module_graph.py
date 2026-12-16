@@ -40,14 +40,15 @@ def inventory(c: Config):
         put(prefix + ".norm2", (H,), f)
         if m.experts and (layer_index + 1) % m.moe_every == 0:
             put(prefix + ".router", (m.experts, H), f)
+            expert_group = f if p.expert_uses_dense_fsdp else prefix + ".experts"
             put(
                 prefix + ".expert.gate_up",
                 (m.experts, 2 * m.expert_intermediate, H),
-                prefix + ".experts",
+                expert_group,
                 "expert",
                 q=True,
             )
-            put(prefix + ".expert.down", (m.experts, H, m.expert_intermediate), prefix + ".experts", "expert", q=True)
+            put(prefix + ".expert.down", (m.experts, H, m.expert_intermediate), expert_group, "expert", q=True)
         else:
             put(prefix + ".gate_up", (2 * intermediate, H), f, axis=0, q=True)
             put(prefix + ".down", (H, intermediate), f, axis=1, q=True)
@@ -92,9 +93,12 @@ def parameter_specs(c, layer):
             ("o", (H, nh * s.state_value_dim), 1, True),
         ]
     axis = None if nk == 1 and p.tp > 1 else 0
-    return [
+    projections = [
         ("q", (nh * d, H), 0, True),
         ("k", (nk * d, H), axis, True),
         ("v", (nk * d, H), axis, True),
         ("o", (H, nh * d), 1, True),
     ]
+    if m.qk_norm:
+        projections.extend((("q_norm", (d,), None, False), ("k_norm", (d,), None, False)))
+    return projections
