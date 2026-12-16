@@ -1,0 +1,1928 @@
+{
+  "verl_revision": "91b5caeb49f31fb8812c570b172879af8a19a403",
+  "checkpoint": {
+    "name": "Qwen/Qwen3-30B-A3B",
+    "shards": 16,
+    "bytes": 61064245248
+  },
+  "runs": {
+    "response_256": {
+      "workload": {
+        "dataset": "GSM8K",
+        "algorithm": "GRPO",
+        "device": "Ascend 910",
+        "devices": 16,
+        "rollout_tp": 4,
+        "rollout_replicas": 4,
+        "model_dtype": "bf16",
+        "prompts_per_batch": 32,
+        "samples_per_prompt": 2,
+        "max_prompt_tokens": 512,
+        "max_response_tokens": 256,
+        "rollout_memory_utilization": 0.35,
+        "steps": 2,
+        "capacity_gib": 61.27
+      },
+      "exit_code": 0,
+      "step_metrics": {
+        "1": {
+          "response_length/mean": 256,
+          "response_length/max": 256,
+          "response_length/min": 256,
+          "response_length/clip_ratio": 1,
+          "timing_s/gen": 36.91244004899636,
+          "timing_s/old_log_prob": 14.974501873948611,
+          "timing_s/ref": 4.375668341992423,
+          "timing_s/adv": 0.361618714989163,
+          "timing_s/update_actor": 20.6211623789859,
+          "timing_s/update_weights": 9.588521593017504,
+          "timing_s/step": 87.13865136198001,
+          "perf/total_num_tokens": 22362
+        },
+        "2": {
+          "response_length/mean": 255.5625,
+          "response_length/max": 256,
+          "response_length/min": 228,
+          "response_length/clip_ratio": 0.984375,
+          "timing_s/gen": 12.548143055988476,
+          "timing_s/old_log_prob": 5.301661096978933,
+          "timing_s/ref": 4.44017952401191,
+          "timing_s/adv": 0.34581993496976793,
+          "timing_s/update_actor": 12.301135368994437,
+          "timing_s/update_weights": 9.650984698033426,
+          "timing_s/step": 44.89251473901095,
+          "perf/total_num_tokens": 21856
+        }
+      },
+      "physical_hbm": {
+        "included_samples": 287,
+        "excluded_samples": 2,
+        "per_device": {
+          "0": {
+            "baseline_mib": 3161,
+            "peak_mib": 33689,
+            "peak_above_baseline_mib": 30528
+          },
+          "1": {
+            "baseline_mib": 2893,
+            "peak_mib": 33706,
+            "peak_above_baseline_mib": 30813
+          },
+          "2": {
+            "baseline_mib": 3159,
+            "peak_mib": 34031,
+            "peak_above_baseline_mib": 30872
+          },
+          "3": {
+            "baseline_mib": 2892,
+            "peak_mib": 33745,
+            "peak_above_baseline_mib": 30853
+          },
+          "4": {
+            "baseline_mib": 3157,
+            "peak_mib": 34023,
+            "peak_above_baseline_mib": 30866
+          },
+          "5": {
+            "baseline_mib": 2892,
+            "peak_mib": 33718,
+            "peak_above_baseline_mib": 30826
+          },
+          "6": {
+            "baseline_mib": 3160,
+            "peak_mib": 34024,
+            "peak_above_baseline_mib": 30864
+          },
+          "7": {
+            "baseline_mib": 2892,
+            "peak_mib": 33738,
+            "peak_above_baseline_mib": 30846
+          },
+          "8": {
+            "baseline_mib": 3168,
+            "peak_mib": 34035,
+            "peak_above_baseline_mib": 30867
+          },
+          "9": {
+            "baseline_mib": 2879,
+            "peak_mib": 33733,
+            "peak_above_baseline_mib": 30854
+          },
+          "10": {
+            "baseline_mib": 3156,
+            "peak_mib": 34020,
+            "peak_above_baseline_mib": 30864
+          },
+          "11": {
+            "baseline_mib": 2891,
+            "peak_mib": 33745,
+            "peak_above_baseline_mib": 30854
+          },
+          "12": {
+            "baseline_mib": 3163,
+            "peak_mib": 34022,
+            "peak_above_baseline_mib": 30859
+          },
+          "13": {
+            "baseline_mib": 2880,
+            "peak_mib": 33728,
+            "peak_above_baseline_mib": 30848
+          },
+          "14": {
+            "baseline_mib": 3154,
+            "peak_mib": 34012,
+            "peak_above_baseline_mib": 30858
+          },
+          "15": {
+            "baseline_mib": 2891,
+            "peak_mib": 33737,
+            "peak_above_baseline_mib": 30846
+          }
+        }
+      },
+      "worker_allocator": [
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 0,
+          "duration_us": 19896747.518,
+          "allocated_bytes": 22931384320,
+          "reserved_bytes": 29110566912
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 1,
+          "duration_us": 19220575.983,
+          "allocated_bytes": 22927181824,
+          "reserved_bytes": 29110566912
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 2,
+          "duration_us": 19382970.309,
+          "allocated_bytes": 22931176960,
+          "reserved_bytes": 29110566912
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 3,
+          "duration_us": 19869679.076,
+          "allocated_bytes": 22925529088,
+          "reserved_bytes": 29886513152
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 4,
+          "duration_us": 19420636.709,
+          "allocated_bytes": 22929523712,
+          "reserved_bytes": 29110566912
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 5,
+          "duration_us": 19915682.499,
+          "allocated_bytes": 22925666304,
+          "reserved_bytes": 29089595392
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 6,
+          "duration_us": 19172148.485,
+          "allocated_bytes": 22929043456,
+          "reserved_bytes": 29110566912
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 7,
+          "duration_us": 19246001.029,
+          "allocated_bytes": 22927940096,
+          "reserved_bytes": 29110566912
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 8,
+          "duration_us": 20008704.696,
+          "allocated_bytes": 22929248768,
+          "reserved_bytes": 29110566912
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 9,
+          "duration_us": 19595040.427,
+          "allocated_bytes": 22927389696,
+          "reserved_bytes": 29110566912
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 10,
+          "duration_us": 19440778.222,
+          "allocated_bytes": 22929180672,
+          "reserved_bytes": 29110566912
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 11,
+          "duration_us": 19844152.548,
+          "allocated_bytes": 22929180672,
+          "reserved_bytes": 29110566912
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 12,
+          "duration_us": 19607447.812,
+          "allocated_bytes": 22927181824,
+          "reserved_bytes": 29110566912
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 13,
+          "duration_us": 19351108.828,
+          "allocated_bytes": 22926700544,
+          "reserved_bytes": 29089595392
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 14,
+          "duration_us": 19235396.552,
+          "allocated_bytes": 22929386496,
+          "reserved_bytes": 29110566912
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 15,
+          "duration_us": 19303087.554,
+          "allocated_bytes": 22927044096,
+          "reserved_bytes": 29089595392
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 0,
+          "duration_us": 12984531.117,
+          "allocated_bytes": 7572008960,
+          "reserved_bytes": 9206497280
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 1,
+          "duration_us": 12710899.329,
+          "allocated_bytes": 7572008960,
+          "reserved_bytes": 9206497280
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 2,
+          "duration_us": 12290176.478,
+          "allocated_bytes": 7571998720,
+          "reserved_bytes": 9206497280
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 3,
+          "duration_us": 12429673.915,
+          "allocated_bytes": 7571998720,
+          "reserved_bytes": 9206497280
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 4,
+          "duration_us": 12571492.274,
+          "allocated_bytes": 7571928576,
+          "reserved_bytes": 9206497280
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 5,
+          "duration_us": 12868435.937,
+          "allocated_bytes": 7571928576,
+          "reserved_bytes": 9206497280
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 6,
+          "duration_us": 12578127.841,
+          "allocated_bytes": 7571928576,
+          "reserved_bytes": 9206497280
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 7,
+          "duration_us": 12217591.887,
+          "allocated_bytes": 7571928576,
+          "reserved_bytes": 9206497280
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 8,
+          "duration_us": 12478550.188,
+          "allocated_bytes": 7571928576,
+          "reserved_bytes": 9206497280
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 9,
+          "duration_us": 12572529.684,
+          "allocated_bytes": 7571928576,
+          "reserved_bytes": 9206497280
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 10,
+          "duration_us": 12296754.215,
+          "allocated_bytes": 7571919360,
+          "reserved_bytes": 9206497280
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 11,
+          "duration_us": 12709577.646,
+          "allocated_bytes": 7571919360,
+          "reserved_bytes": 9206497280
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 12,
+          "duration_us": 12845556.177,
+          "allocated_bytes": 7571919360,
+          "reserved_bytes": 9206497280
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 13,
+          "duration_us": 12238185.525,
+          "allocated_bytes": 7571919360,
+          "reserved_bytes": 9206497280
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 14,
+          "duration_us": 12346098.572,
+          "allocated_bytes": 7571911168,
+          "reserved_bytes": 9206497280
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 15,
+          "duration_us": 12220152.683,
+          "allocated_bytes": 7571911168,
+          "reserved_bytes": 9206497280
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 0,
+          "duration_us": 2242402.6,
+          "allocated_bytes": 3755264000,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 1,
+          "duration_us": 1741303.51,
+          "allocated_bytes": 3755264000,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 2,
+          "duration_us": 1889895.138,
+          "allocated_bytes": 3755253760,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 3,
+          "duration_us": 2348283.498,
+          "allocated_bytes": 3755253760,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 4,
+          "duration_us": 1989612.123,
+          "allocated_bytes": 3755183104,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 5,
+          "duration_us": 2216452.129,
+          "allocated_bytes": 3755183104,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 6,
+          "duration_us": 1738722.844,
+          "allocated_bytes": 3755183104,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 7,
+          "duration_us": 1789559.477,
+          "allocated_bytes": 3755183104,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 8,
+          "duration_us": 2087819.402,
+          "allocated_bytes": 3755183104,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 9,
+          "duration_us": 2475572.231,
+          "allocated_bytes": 3755183104,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 10,
+          "duration_us": 1954633.45,
+          "allocated_bytes": 3755173888,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 11,
+          "duration_us": 2337421.508,
+          "allocated_bytes": 3755173888,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 12,
+          "duration_us": 2116057.247,
+          "allocated_bytes": 3755173888,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 13,
+          "duration_us": 1867908.056,
+          "allocated_bytes": 3755173888,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 14,
+          "duration_us": 1763835.497,
+          "allocated_bytes": 3755165696,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 15,
+          "duration_us": 1824421.478,
+          "allocated_bytes": 3755165696,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 0,
+          "duration_us": 11504017.364,
+          "allocated_bytes": 22931036672,
+          "reserved_bytes": 29467082752
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 1,
+          "duration_us": 11191202.081,
+          "allocated_bytes": 22932550144,
+          "reserved_bytes": 29844570112
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 2,
+          "duration_us": 11460173.902,
+          "allocated_bytes": 22930484736,
+          "reserved_bytes": 29886513152
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 3,
+          "duration_us": 11538053.298,
+          "allocated_bytes": 22928625152,
+          "reserved_bytes": 29886513152
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 4,
+          "duration_us": 11377645.411,
+          "allocated_bytes": 22929934336,
+          "reserved_bytes": 29886513152
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 5,
+          "duration_us": 11825685.516,
+          "allocated_bytes": 22930278400,
+          "reserved_bytes": 29865541632
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 6,
+          "duration_us": 10945719.177,
+          "allocated_bytes": 22928833024,
+          "reserved_bytes": 29886513152
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 7,
+          "duration_us": 11057265.732,
+          "allocated_bytes": 22928556032,
+          "reserved_bytes": 29886513152
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 8,
+          "duration_us": 11205160.612,
+          "allocated_bytes": 22927866880,
+          "reserved_bytes": 29886513152
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 9,
+          "duration_us": 11637632.861,
+          "allocated_bytes": 22927866880,
+          "reserved_bytes": 29886513152
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 10,
+          "duration_us": 11346447.746,
+          "allocated_bytes": 22927315968,
+          "reserved_bytes": 29886513152
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 11,
+          "duration_us": 11769405.239,
+          "allocated_bytes": 22927040512,
+          "reserved_bytes": 29886513152
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 12,
+          "duration_us": 11017751.543,
+          "allocated_bytes": 22928141824,
+          "reserved_bytes": 29886513152
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 13,
+          "duration_us": 11295900.826,
+          "allocated_bytes": 22927385600,
+          "reserved_bytes": 29886513152
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 14,
+          "duration_us": 11057038.019,
+          "allocated_bytes": 22928004608,
+          "reserved_bytes": 29886513152
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 15,
+          "duration_us": 11126778.202,
+          "allocated_bytes": 22927798784,
+          "reserved_bytes": 29886513152
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 0,
+          "duration_us": 2962099.646,
+          "allocated_bytes": 7571954176,
+          "reserved_bytes": 9143582720
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 1,
+          "duration_us": 3094533.85,
+          "allocated_bytes": 7571899904,
+          "reserved_bytes": 9143582720
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 2,
+          "duration_us": 2783172.122,
+          "allocated_bytes": 7571737088,
+          "reserved_bytes": 9437184000
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 3,
+          "duration_us": 3209401.349,
+          "allocated_bytes": 7571727872,
+          "reserved_bytes": 9437184000
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 4,
+          "duration_us": 2959969.975,
+          "allocated_bytes": 7571727872,
+          "reserved_bytes": 9437184000
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 5,
+          "duration_us": 3345396.089,
+          "allocated_bytes": 7571719680,
+          "reserved_bytes": 9437184000
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 6,
+          "duration_us": 2564175.265,
+          "allocated_bytes": 7571719680,
+          "reserved_bytes": 9437184000
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 7,
+          "duration_us": 2580197.287,
+          "allocated_bytes": 7571719680,
+          "reserved_bytes": 9437184000
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 8,
+          "duration_us": 2690343.286,
+          "allocated_bytes": 7571597824,
+          "reserved_bytes": 9437184000
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 9,
+          "duration_us": 3092635.891,
+          "allocated_bytes": 7571588608,
+          "reserved_bytes": 9437184000
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 10,
+          "duration_us": 2638315.232,
+          "allocated_bytes": 7571553792,
+          "reserved_bytes": 9437184000
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 11,
+          "duration_us": 3340724.892,
+          "allocated_bytes": 7571545600,
+          "reserved_bytes": 9437184000
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 12,
+          "duration_us": 2762971.668,
+          "allocated_bytes": 7571545600,
+          "reserved_bytes": 9437184000
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 13,
+          "duration_us": 2827389.768,
+          "allocated_bytes": 7571545600,
+          "reserved_bytes": 9437184000
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 14,
+          "duration_us": 2645296.043,
+          "allocated_bytes": 7571545600,
+          "reserved_bytes": 9437184000
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 15,
+          "duration_us": 2827276.777,
+          "allocated_bytes": 7571545600,
+          "reserved_bytes": 9437184000
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 0,
+          "duration_us": 2404995.601,
+          "allocated_bytes": 3755208704,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 1,
+          "duration_us": 1999411.763,
+          "allocated_bytes": 3755153408,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 2,
+          "duration_us": 2147980.17,
+          "allocated_bytes": 3754991616,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 3,
+          "duration_us": 2543796.409,
+          "allocated_bytes": 3754982400,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 4,
+          "duration_us": 1892902.829,
+          "allocated_bytes": 3754982400,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 5,
+          "duration_us": 2325329.198,
+          "allocated_bytes": 3754974208,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 6,
+          "duration_us": 1817655.871,
+          "allocated_bytes": 3754974208,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 7,
+          "duration_us": 2154743.119,
+          "allocated_bytes": 3754974208,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 8,
+          "duration_us": 2088368.8,
+          "allocated_bytes": 3754852352,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 9,
+          "duration_us": 2445418.358,
+          "allocated_bytes": 3754843136,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 10,
+          "duration_us": 1879914.998,
+          "allocated_bytes": 3754808320,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 11,
+          "duration_us": 2413514.897,
+          "allocated_bytes": 3754800128,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 12,
+          "duration_us": 1894387.214,
+          "allocated_bytes": 3754800128,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 13,
+          "duration_us": 2207628.831,
+          "allocated_bytes": 3754800128,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 14,
+          "duration_us": 1843160.318,
+          "allocated_bytes": 3754800128,
+          "reserved_bytes": 5500829696
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 15,
+          "duration_us": 1841615.602,
+          "allocated_bytes": 3754800128,
+          "reserved_bytes": 5500829696
+        }
+      ],
+      "comparison": {
+        "modeled_and_measured": {
+          "0:actor_update": {
+            "median_signed_error_percent": 10.792362580501912,
+            "max_absolute_error_percent": 10.806680319089356,
+            "worst_modeled_bytes": 25403017728,
+            "worst_observed_bytes": 22931384320
+          },
+          "0:old_log_prob": {
+            "median_signed_error_percent": 7.95919351260399,
+            "max_absolute_error_percent": 7.959441713302473,
+            "worst_modeled_bytes": 8174593024,
+            "worst_observed_bytes": 7572008960
+          },
+          "0:ref_log_prob": {
+            "median_signed_error_percent": 16.05437815689532,
+            "max_absolute_error_percent": 16.054916155689124,
+            "worst_modeled_bytes": 4358054400,
+            "worst_observed_bytes": 3755264000
+          },
+          "1:actor_update": {
+            "median_signed_error_percent": 10.793052783013746,
+            "max_absolute_error_percent": 10.799375587547267,
+            "worst_modeled_bytes": 25403017728,
+            "worst_observed_bytes": 22932550144
+          },
+          "1:old_log_prob": {
+            "median_signed_error_percent": 7.963040758672058,
+            "max_absolute_error_percent": 7.964654191609166,
+            "worst_modeled_bytes": 8174593024,
+            "worst_observed_bytes": 7571954176
+          },
+          "1:ref_log_prob": {
+            "median_signed_error_percent": 16.06271772932746,
+            "max_absolute_error_percent": 16.066215282711305,
+            "worst_modeled_bytes": 4358054400,
+            "worst_observed_bytes": 3755208704
+          }
+        },
+        "calibration": {
+          "stages": {
+            "actor_update": {
+              "allocation_factor": 0.902589291615047,
+              "reserve_factor": 1.2695841208496559,
+              "samples": 16
+            },
+            "old_log_prob": {
+              "allocation_factor": 0.9262759080200541,
+              "reserve_factor": 1.2158721767636493,
+              "samples": 16
+            },
+            "ref_log_prob": {
+              "allocation_factor": 0.8616650365814617,
+              "reserve_factor": 1.4648632419922605,
+              "samples": 16
+            }
+          },
+          "unmatched": []
+        },
+        "heldout_max_absolute_error_percent": {
+          "allocated": 0.017696976457115994,
+          "reserved": 2.5993801085089525
+        }
+      }
+    },
+    "response_384": {
+      "exit_code": 0,
+      "step_metrics": {
+        "1": {
+          "response_length/mean": 384,
+          "response_length/max": 384,
+          "response_length/min": 384,
+          "response_length/clip_ratio": 1,
+          "timing_s/gen": 38.26596389198676,
+          "timing_s/old_log_prob": 36.19502270995872,
+          "timing_s/ref": 4.202825294982176,
+          "timing_s/adv": 0.2952841389924288,
+          "timing_s/update_actor": 17.365521372004878,
+          "timing_s/update_weights": 15.111681096022949,
+          "timing_s/step": 111.72303587500937,
+          "perf/total_num_tokens": 30554
+        },
+        "2": {
+          "response_length/mean": 379.109375,
+          "response_length/max": 384,
+          "response_length/min": 267,
+          "response_length/clip_ratio": 0.953125,
+          "timing_s/gen": 16.06111003801925,
+          "timing_s/old_log_prob": 36.534495052008424,
+          "timing_s/ref": 4.660161745036021,
+          "timing_s/adv": 0.3219237189623527,
+          "timing_s/update_actor": 13.627383902959991,
+          "timing_s/update_weights": 9.374560880009085,
+          "timing_s/step": 80.87209111795528,
+          "perf/total_num_tokens": 29763
+        }
+      },
+      "physical_hbm": {
+        "included_samples": 362,
+        "excluded_samples": 2,
+        "per_device": {
+          "0": {
+            "baseline_mib": 3175,
+            "peak_mib": 33505,
+            "peak_above_baseline_mib": 30330
+          },
+          "1": {
+            "baseline_mib": 2895,
+            "peak_mib": 33160,
+            "peak_above_baseline_mib": 30265
+          },
+          "2": {
+            "baseline_mib": 3171,
+            "peak_mib": 33447,
+            "peak_above_baseline_mib": 30276
+          },
+          "3": {
+            "baseline_mib": 2895,
+            "peak_mib": 33159,
+            "peak_above_baseline_mib": 30264
+          },
+          "4": {
+            "baseline_mib": 3168,
+            "peak_mib": 33421,
+            "peak_above_baseline_mib": 30253
+          },
+          "5": {
+            "baseline_mib": 2894,
+            "peak_mib": 33136,
+            "peak_above_baseline_mib": 30242
+          },
+          "6": {
+            "baseline_mib": 3172,
+            "peak_mib": 33423,
+            "peak_above_baseline_mib": 30251
+          },
+          "7": {
+            "baseline_mib": 2894,
+            "peak_mib": 33135,
+            "peak_above_baseline_mib": 30241
+          },
+          "8": {
+            "baseline_mib": 3171,
+            "peak_mib": 33442,
+            "peak_above_baseline_mib": 30271
+          },
+          "9": {
+            "baseline_mib": 2882,
+            "peak_mib": 33163,
+            "peak_above_baseline_mib": 30281
+          },
+          "10": {
+            "baseline_mib": 3159,
+            "peak_mib": 33427,
+            "peak_above_baseline_mib": 30268
+          },
+          "11": {
+            "baseline_mib": 2894,
+            "peak_mib": 33173,
+            "peak_above_baseline_mib": 30279
+          },
+          "12": {
+            "baseline_mib": 3166,
+            "peak_mib": 33429,
+            "peak_above_baseline_mib": 30263
+          },
+          "13": {
+            "baseline_mib": 2883,
+            "peak_mib": 33141,
+            "peak_above_baseline_mib": 30258
+          },
+          "14": {
+            "baseline_mib": 3157,
+            "peak_mib": 33407,
+            "peak_above_baseline_mib": 30250
+          },
+          "15": {
+            "baseline_mib": 2894,
+            "peak_mib": 33152,
+            "peak_above_baseline_mib": 30258
+          }
+        }
+      },
+      "worker_allocator": [
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 0,
+          "duration_us": 14428230.777,
+          "allocated_bytes": 22949021696,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 1,
+          "duration_us": 16768764.381,
+          "allocated_bytes": 22949021696,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 2,
+          "duration_us": 14602873.635,
+          "allocated_bytes": 22949778432,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 3,
+          "duration_us": 13934323.097,
+          "allocated_bytes": 22949778432,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 4,
+          "duration_us": 14118551.112,
+          "allocated_bytes": 22946130432,
+          "reserved_bytes": 29215424512
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 5,
+          "duration_us": 14073487.846,
+          "allocated_bytes": 22946130432,
+          "reserved_bytes": 29215424512
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 6,
+          "duration_us": 14061367.704,
+          "allocated_bytes": 22945852416,
+          "reserved_bytes": 29215424512
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 7,
+          "duration_us": 14574239.445,
+          "allocated_bytes": 22944751104,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 8,
+          "duration_us": 13880876.746,
+          "allocated_bytes": 22946886144,
+          "reserved_bytes": 29215424512
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 9,
+          "duration_us": 14436672.662,
+          "allocated_bytes": 22946886144,
+          "reserved_bytes": 29215424512
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 10,
+          "duration_us": 13928749.331,
+          "allocated_bytes": 22945852416,
+          "reserved_bytes": 29215424512
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 11,
+          "duration_us": 13876171.308,
+          "allocated_bytes": 22944544256,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 12,
+          "duration_us": 14317839.48,
+          "allocated_bytes": 22944337920,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 13,
+          "duration_us": 14097332.378,
+          "allocated_bytes": 22945782784,
+          "reserved_bytes": 29215424512
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 14,
+          "duration_us": 14251501.418,
+          "allocated_bytes": 22945439232,
+          "reserved_bytes": 29215424512
+        },
+        {
+          "step": 1,
+          "stage": "actor_update",
+          "device": 15,
+          "duration_us": 13949630.362,
+          "allocated_bytes": 22944681472,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 0,
+          "duration_us": 34136539.672,
+          "allocated_bytes": 7576496128,
+          "reserved_bytes": 9229565952
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 1,
+          "duration_us": 34267854.161,
+          "allocated_bytes": 7576496128,
+          "reserved_bytes": 9229565952
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 2,
+          "duration_us": 33993608.256,
+          "allocated_bytes": 7576485888,
+          "reserved_bytes": 9229565952
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 3,
+          "duration_us": 34001932.159,
+          "allocated_bytes": 7576485888,
+          "reserved_bytes": 9229565952
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 4,
+          "duration_us": 33796689.502,
+          "allocated_bytes": 7576415744,
+          "reserved_bytes": 9229565952
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 5,
+          "duration_us": 33568157.648,
+          "allocated_bytes": 7576415744,
+          "reserved_bytes": 9229565952
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 6,
+          "duration_us": 33644238.828,
+          "allocated_bytes": 7576415744,
+          "reserved_bytes": 9229565952
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 7,
+          "duration_us": 33565042.067,
+          "allocated_bytes": 7576415744,
+          "reserved_bytes": 9229565952
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 8,
+          "duration_us": 33867842.712,
+          "allocated_bytes": 7576415744,
+          "reserved_bytes": 9229565952
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 9,
+          "duration_us": 33729021.537,
+          "allocated_bytes": 7576415744,
+          "reserved_bytes": 9229565952
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 10,
+          "duration_us": 33575982.148,
+          "allocated_bytes": 7576406528,
+          "reserved_bytes": 9227468800
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 11,
+          "duration_us": 33591480.334,
+          "allocated_bytes": 7576406528,
+          "reserved_bytes": 9227468800
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 12,
+          "duration_us": 33610370.366,
+          "allocated_bytes": 7576406528,
+          "reserved_bytes": 9227468800
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 13,
+          "duration_us": 33688715.819,
+          "allocated_bytes": 7576406528,
+          "reserved_bytes": 9227468800
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 14,
+          "duration_us": 33856475.468,
+          "allocated_bytes": 7576398336,
+          "reserved_bytes": 9229565952
+        },
+        {
+          "step": 1,
+          "stage": "old_log_prob",
+          "device": 15,
+          "duration_us": 33595939.939,
+          "allocated_bytes": 7576398336,
+          "reserved_bytes": 9229565952
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 0,
+          "duration_us": 2063969.853,
+          "allocated_bytes": 3759757312,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 1,
+          "duration_us": 2450670.398,
+          "allocated_bytes": 3759757312,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 2,
+          "duration_us": 1718524.097,
+          "allocated_bytes": 3759747072,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 3,
+          "duration_us": 1700581.435,
+          "allocated_bytes": 3759747072,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 4,
+          "duration_us": 2190856.278,
+          "allocated_bytes": 3759676416,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 5,
+          "duration_us": 1817899.843,
+          "allocated_bytes": 3759676416,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 6,
+          "duration_us": 1791961.71,
+          "allocated_bytes": 3759676416,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 7,
+          "duration_us": 2306769.921,
+          "allocated_bytes": 3759676416,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 8,
+          "duration_us": 1742262.547,
+          "allocated_bytes": 3759676416,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 9,
+          "duration_us": 1921415.98,
+          "allocated_bytes": 3759676416,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 10,
+          "duration_us": 1903774.662,
+          "allocated_bytes": 3759667200,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 11,
+          "duration_us": 2044141.522,
+          "allocated_bytes": 3759667200,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 12,
+          "duration_us": 2324573.222,
+          "allocated_bytes": 3759667200,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 13,
+          "duration_us": 1938462.303,
+          "allocated_bytes": 3759667200,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 14,
+          "duration_us": 1786671.957,
+          "allocated_bytes": 3759659008,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 1,
+          "stage": "ref_log_prob",
+          "device": 15,
+          "duration_us": 1715919.761,
+          "allocated_bytes": 3759659008,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 0,
+          "duration_us": 11660680.573,
+          "allocated_bytes": 22947846656,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 1,
+          "duration_us": 12878617.792,
+          "allocated_bytes": 22947364864,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 2,
+          "duration_us": 11175190.359,
+          "allocated_bytes": 22946882560,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 3,
+          "duration_us": 11047004.12,
+          "allocated_bytes": 22946262528,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 4,
+          "duration_us": 11480555.98,
+          "allocated_bytes": 22947364864,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 5,
+          "duration_us": 11088798.874,
+          "allocated_bytes": 22946124288,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 6,
+          "duration_us": 11244281.678,
+          "allocated_bytes": 22945917440,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 7,
+          "duration_us": 11661209.298,
+          "allocated_bytes": 22944540672,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 8,
+          "duration_us": 11871463.237,
+          "allocated_bytes": 22945641984,
+          "reserved_bytes": 29215424512
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 9,
+          "duration_us": 11083600.312,
+          "allocated_bytes": 22945711104,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 10,
+          "duration_us": 11475643.88,
+          "allocated_bytes": 22945436160,
+          "reserved_bytes": 29215424512
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 11,
+          "duration_us": 11158336.618,
+          "allocated_bytes": 22944677888,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 12,
+          "duration_us": 11657960.255,
+          "allocated_bytes": 22945573888,
+          "reserved_bytes": 29215424512
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 13,
+          "duration_us": 11380293.694,
+          "allocated_bytes": 22944748032,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 14,
+          "duration_us": 10886066.571,
+          "allocated_bytes": 22944953344,
+          "reserved_bytes": 29215424512
+        },
+        {
+          "step": 2,
+          "stage": "actor_update",
+          "device": 15,
+          "duration_us": 12044682.17,
+          "allocated_bytes": 22944953344,
+          "reserved_bytes": 29236396032
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 0,
+          "duration_us": 34605402.714,
+          "allocated_bytes": 7576145408,
+          "reserved_bytes": 9185525760
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 1,
+          "duration_us": 34465846.971,
+          "allocated_bytes": 7576145408,
+          "reserved_bytes": 9185525760
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 2,
+          "duration_us": 34611184.103,
+          "allocated_bytes": 7576137216,
+          "reserved_bytes": 9187622912
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 3,
+          "duration_us": 34193558.625,
+          "allocated_bytes": 7576128000,
+          "reserved_bytes": 9185525760
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 4,
+          "duration_us": 33863427.563,
+          "allocated_bytes": 7576119808,
+          "reserved_bytes": 9187622912
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 5,
+          "duration_us": 33850060.778,
+          "allocated_bytes": 7576006144,
+          "reserved_bytes": 9185525760
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 6,
+          "duration_us": 34330506.571,
+          "allocated_bytes": 7576006144,
+          "reserved_bytes": 9185525760
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 7,
+          "duration_us": 34018241.171,
+          "allocated_bytes": 7576006144,
+          "reserved_bytes": 9185525760
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 8,
+          "duration_us": 33897403.857,
+          "allocated_bytes": 7576006144,
+          "reserved_bytes": 9185525760
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 9,
+          "duration_us": 34257555.943,
+          "allocated_bytes": 7575997952,
+          "reserved_bytes": 9187622912
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 10,
+          "duration_us": 33809248.115,
+          "allocated_bytes": 7575997952,
+          "reserved_bytes": 9187622912
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 11,
+          "duration_us": 33817418.047,
+          "allocated_bytes": 7575997952,
+          "reserved_bytes": 9187622912
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 12,
+          "duration_us": 34370609.028,
+          "allocated_bytes": 7575988736,
+          "reserved_bytes": 9185525760
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 13,
+          "duration_us": 34017981.378,
+          "allocated_bytes": 7575801344,
+          "reserved_bytes": 9187622912
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 14,
+          "duration_us": 34143279.336,
+          "allocated_bytes": 7575766528,
+          "reserved_bytes": 9187622912
+        },
+        {
+          "step": 2,
+          "stage": "old_log_prob",
+          "device": 15,
+          "duration_us": 33912105.506,
+          "allocated_bytes": 7575721984,
+          "reserved_bytes": 9185525760
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 0,
+          "duration_us": 2640211.068,
+          "allocated_bytes": 3759406080,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 1,
+          "duration_us": 2497995.767,
+          "allocated_bytes": 3759406080,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 2,
+          "duration_us": 2003925.576,
+          "allocated_bytes": 3759397888,
+          "reserved_bytes": 5460983808
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 3,
+          "duration_us": 1889948.843,
+          "allocated_bytes": 3759388672,
+          "reserved_bytes": 5440012288
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 4,
+          "duration_us": 1934024.149,
+          "allocated_bytes": 3759380480,
+          "reserved_bytes": 5440012288
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 5,
+          "duration_us": 2349568.635,
+          "allocated_bytes": 3759266816,
+          "reserved_bytes": 5440012288
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 6,
+          "duration_us": 2181957.089,
+          "allocated_bytes": 3759266816,
+          "reserved_bytes": 5440012288
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 7,
+          "duration_us": 2310108.506,
+          "allocated_bytes": 3759266816,
+          "reserved_bytes": 5440012288
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 8,
+          "duration_us": 2637746.442,
+          "allocated_bytes": 3759266816,
+          "reserved_bytes": 5440012288
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 9,
+          "duration_us": 2207628.848,
+          "allocated_bytes": 3759258624,
+          "reserved_bytes": 5440012288
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 10,
+          "duration_us": 2054589.849,
+          "allocated_bytes": 3759258624,
+          "reserved_bytes": 5440012288
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 11,
+          "duration_us": 1884612.849,
+          "allocated_bytes": 3759258624,
+          "reserved_bytes": 5440012288
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 12,
+          "duration_us": 2494781.485,
+          "allocated_bytes": 3759249408,
+          "reserved_bytes": 5440012288
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 13,
+          "duration_us": 2464624.519,
+          "allocated_bytes": 3759060992,
+          "reserved_bytes": 5440012288
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 14,
+          "duration_us": 1885867.761,
+          "allocated_bytes": 3759026176,
+          "reserved_bytes": 5440012288
+        },
+        {
+          "step": 2,
+          "stage": "ref_log_prob",
+          "device": 15,
+          "duration_us": 1938389.702,
+          "allocated_bytes": 3758981632,
+          "reserved_bytes": 5440012288
+        }
+      ],
+      "comparison": {
+        "modeled_and_measured": {
+          "0:actor_update": {
+            "median_signed_error_percent": 10.717060333075311,
+            "max_absolute_error_percent": 10.725039251862611,
+            "worst_modeled_bytes": 25405127168,
+            "worst_observed_bytes": 22949778432
+          },
+          "0:old_log_prob": {
+            "median_signed_error_percent": 12.002625815777822,
+            "max_absolute_error_percent": 12.00288315991731,
+            "worst_modeled_bytes": 8485784576,
+            "worst_observed_bytes": 7576496128
+          },
+          "0:ref_log_prob": {
+            "median_signed_error_percent": 24.192761167667463,
+            "max_absolute_error_percent": 24.193336205877536,
+            "worst_modeled_bytes": 4669245952,
+            "worst_observed_bytes": 3759757312
+          },
+          "1:actor_update": {
+            "median_signed_error_percent": 10.718579682501217,
+            "max_absolute_error_percent": 10.724060817668658,
+            "worst_modeled_bytes": 25405127168,
+            "worst_observed_bytes": 22947846656
+          },
+          "1:old_log_prob": {
+            "median_signed_error_percent": 12.008681285462263,
+            "max_absolute_error_percent": 12.012882652268143,
+            "worst_modeled_bytes": 8485784576,
+            "worst_observed_bytes": 7576145408
+          },
+          "1:ref_log_prob": {
+            "median_signed_error_percent": 24.206292890065505,
+            "max_absolute_error_percent": 24.215716093182536,
+            "worst_modeled_bytes": 4669245952,
+            "worst_observed_bytes": 3759406080
+          }
+        },
+        "cross_workload_max_absolute_error_percent": {
+          "allocated": 7.032339577018715,
+          "reserved": 8.338401348846364
+        }
+      },
+      "workload": {
+        "dataset": "GSM8K",
+        "algorithm": "GRPO",
+        "device": "Ascend 910",
+        "devices": 16,
+        "rollout_tp": 4,
+        "rollout_replicas": 4,
+        "model_dtype": "bf16",
+        "prompts_per_batch": 32,
+        "samples_per_prompt": 2,
+        "max_prompt_tokens": 512,
+        "max_response_tokens": 384,
+        "rollout_memory_utilization": 0.35,
+        "steps": 2,
+        "capacity_gib": 61.27
+      }
+    }
+  }
+}

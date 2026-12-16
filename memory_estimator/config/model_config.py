@@ -34,7 +34,7 @@ class AttentionSpec:
         """Resolve query heads, KV heads, and baseline width against the model."""
         nh = self.heads or model.heads
         nk = self.kv_heads or (nh if self.kind == "mha" else 1 if self.kind == "mqa" else model.kv_heads)
-        d = self.head_dim or model.hidden // model.heads
+        d = self.head_dim or model.head_dim or model.hidden // model.heads
         return nh, nk, d
 
 
@@ -53,3 +53,5 @@ class Model:
     tied_embeddings: bool = True
     output_head: str = "lm"
     attention_layers: tuple[AttentionSpec | dict, ...] = ()
+    head_dim: int = 0  # Infer from hidden size and query heads when omitted.
+    qk_norm: bool = False

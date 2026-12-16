@@ -57,7 +57,18 @@ def _role(options, model_options, devices, model, scoring, *, scalar=False):
         legacy = options["ppo_micro_batch_size"]
         if legacy:
             raise ValueError("use the resolved per-GPU microbatch field")
-    param_offload = fsdp.get("param_offload", False) or fsdp.get("offload_policy", False)
+    forward_only = fsdp.get("forward_only", False)
+    native = strategy in ("fsdp", "fsdp2")
+    # Native FSDP2 uses per-group CPU offload for forward-only models and explicit offload_policy.
+    hook_offload = strategy == "fsdp2" and (forward_only or fsdp.get("offload_policy", False))
+    param_offload = fsdp.get("param_offload", False)
+    optimizer_offload = fsdp.get("optimizer_offload", False)
+    optimizer_residency = "always" if native else "follow_role"
+    if native and optimizer_offload and not hook_offload:
+        optimizer_residency = "update_only"
+    storage = dtype(fsdp.get("model_dtype") or ("fp32" if native and not forward_only else compute))
+    optim = options.get("optim") or {}
+    torch_adam = optim.get("optimizer_impl") == "torch.optim" and optim.get("optimizer") in ("Adam", "AdamW")
     opts = Config(
         model=model,
         parallel=Parallel(
@@ -66,6 +77,7 @@ def _role(options, model_options, devices, model, scoring, *, scalar=False):
             cp=cp,
             ep=turbo.get("expert_parallel_size", 1),
             efsdp=turbo.get("expert_fully_shard_parallel_size", 1),
+            expert_uses_dense_fsdp=native,
             implementation=plan.get("fsdp_implementation", "custom") if strategy == "fsdp_turbo" else "native",
             forward_prefetch=plan.get("num_to_forward_prefetch", int(bool(fsdp.get("forward_prefetch", False)))),
             backward_prefetch=plan.get("num_to_backward_prefetch", 0),
@@ -76,12 +88,13 @@ def _role(options, model_options, devices, model, scoring, *, scalar=False):
             seq=cp,
             compute_dtype=compute,
             reduce_dtype=reduce,
-            storage_dtype=dtype(fsdp.get("model_dtype") or compute),
+            storage_dtype=storage,
+            optimizer_dtype=storage if native and torch_adam else "fp32",
             sync_each_microstep=not fsdp.get("use_no_sync_for_gradient_accumulation", False),
         ),
         memory=Memory(
-            cpu_offload=param_offload,
-            swap_optimizer=fsdp.get("optimizer_offload", False),
+            cpu_offload=hook_offload or (param_offload and not native),
+            swap_optimizer=optimizer_offload and not native,
             recompute=model_options.get("enable_gradient_checkpointing", False),
         ),
     )
@@ -91,6 +104,8 @@ def _role(options, model_options, devices, model, scoring, *, scalar=False):
     return Role(
         tuple(devices),
         opts,
+        residency="active" if native and param_offload and not hook_offload else "always",
+        optimizer_residency=optimizer_residency,
         value_head=scalar,
         forward_micro_batch=scoring.get("log_prob_micro_batch_size_per_gpu") or 1,
         dynamic_batch=dynamic,

@@ -1,12 +1,15 @@
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from memory_estimator.config import read_config_mapping
+from memory_estimator.layout import group_layouts
 from memory_estimator.verl_adapter.__main__ import run
 from memory_estimator.verl_adapter.config import adapt_config
 from memory_estimator.verl_adapter.execution import event_dag
 from memory_estimator.verl_adapter.observe import ObserverConfig, WorkerObserver, ledger
+from memory_estimator.verl_adapter.source import scan_source
 from memory_estimator.verl_adapter.storage import replay_storage
 from memory_estimator.verl_adapter.tuning import fit_residuals, search_native
 
@@ -21,6 +24,39 @@ def inputs():
 
 
 class AdapterTest(unittest.TestCase):
+    def test_source_scan_tracks_rollout_dispatch_moves(self):
+        old = "verl/trainer/ppo/v1/trainer_base.py"
+        new = "verl/trainer/ppo/v1/streaming_dataloader.py"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / old).parent.mkdir(parents=True)
+            implementation = "    def _submit_batch_to_rollout(self): ...\n"
+            (root / old).write_text("class PPOTrainer:\n" + implementation, encoding="utf-8")
+            self.assertEqual(scan_source(root)["rollout"][0]["source_class"], "PPOTrainer")
+            (root / new).write_text("class StreamingDataloader:\n" + implementation, encoding="utf-8")
+            row = scan_source(root)["rollout"][0]
+            self.assertEqual(row["source_class"], "StreamingDataloader")
+            self.assertEqual(row["confidence"], "SYMBOL_PRESENT")
+
+    def test_native_fsdp2_moe_uses_dense_mesh_and_stage_offload(self):
+        native, deployment = inputs()
+        deployment["model_overrides"] = {"tiny-local-example": {"experts": 4, "top_k": 2}}
+        actor = native["actor_rollout_ref"]["actor"]
+        actor["strategy"] = "fsdp2"
+        actor["fsdp_config"].update(param_offload=True, optimizer_offload=True, model_dtype="bf16")
+        actor["optim"] = {"optimizer_impl": "torch.optim", "optimizer": "AdamW"}
+        config, _ = adapt_config(native, deployment)
+        role = config.actor
+        self.assertEqual(role.residency, "active")
+        self.assertEqual(role.optimizer_residency, "update_only")
+        self.assertFalse(role.config.memory.cpu_offload)
+        self.assertFalse(role.config.memory.swap_optimizer)
+        self.assertEqual(role.config.training.optimizer_dtype, "bf16")
+        group = group_layouts(role.config, 0)["layers.0"]
+        experts = [layout for layout in group if layout.param.kind == "expert"]
+        self.assertEqual(len(experts), 2)
+        self.assertTrue(all(item.degree == 2 and item.local_shape[0] == 2 for item in experts))
+
     def test_native_config_algorithm_and_search(self):
         native, deployment = inputs()
         native["actor_rollout_ref"]["actor"]["fsdp_config"]["turbo_config"] = {

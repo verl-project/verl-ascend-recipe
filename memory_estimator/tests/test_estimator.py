@@ -1,5 +1,6 @@
 import unittest
 from dataclasses import replace
+from math import prod
 from pathlib import Path
 
 from memory_estimator import MemoryEstimator
@@ -173,6 +174,30 @@ class Tests(unittest.TestCase):
             }
         )
         self.assertEqual(m.kv_heads, 8)
+
+    def test_qwen3_moe_checkpoint_parameter_bytes(self):
+        model = from_hf_config(
+            {
+                "model_type": "qwen3_moe",
+                "num_hidden_layers": 48,
+                "hidden_size": 2048,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 4,
+                "head_dim": 128,
+                "intermediate_size": 6144,
+                "vocab_size": 151936,
+                "num_experts": 128,
+                "moe_intermediate_size": 768,
+                "num_experts_per_tok": 8,
+                "tie_word_embeddings": False,
+            }
+        )
+        tensors = {param.name: param.shape for param in inventory(Config(model=model))}
+        self.assertEqual(tensors["layers.0.q"], (4096, 2048))
+        self.assertEqual(tensors["layers.0.k"], (512, 2048))
+        self.assertEqual(tensors["layers.0.q_norm"], (128,))
+        self.assertEqual(tensors["layers.0.k_norm"], (128,))
+        self.assertEqual(2 * sum(map(prod, tensors.values())), 61064245248)
 
     def test_examples(self):
         for name in ["dense", "moe"]:

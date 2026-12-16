@@ -34,7 +34,7 @@ def layout(c: Config, param: Param, rank: int) -> Layout:
     mesh = Mesh.from_config(c)
     coordinates = mesh.coords(rank)
     shape = list(param.shape)
-    if param.kind == "expert":
+    if param.kind == "expert" and not c.parallel.expert_uses_dense_fsdp:
         shape[0] = local_experts(shape[0], mesh.ep, coordinates["ep"])
         degree, position, axis, replica = expert_shard(mesh, coordinates, shape, c.memory.low_precision_ag)
     else:

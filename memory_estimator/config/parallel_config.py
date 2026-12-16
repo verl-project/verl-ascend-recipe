@@ -19,3 +19,4 @@ class Parallel:
     custom_shared_layer_hook: bool = True
     dispatcher: str = "eager"
     expert_imbalance: float = 1.0
+    expert_uses_dense_fsdp: bool = False
