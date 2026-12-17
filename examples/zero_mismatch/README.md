@@ -12,6 +12,10 @@ The [Xing4 recipe](xing4/README.md) adds a training bridge and a portable contin
 acceptance runner. Inference arithmetic lives in vllm-ascend, and a small vLLM
 general-plugin entry point activates it without editing the upstream model plugin.
 
+The [Qwen4 recipe](qwen4/README.md) uses FSDPTurbo on Ascend A5 and checks
+FP32 log probabilities across rollout, old-policy recomputation and the
+actor forward pass before each weight update.
+
 For the pinned Qwen3.5-35B-A3B BF16 training setup, enable these engine controls:
 
 ```yaml
