@@ -164,6 +164,8 @@ python examples/zero_mismatch/xing4/verify_saved_evidence.py
 
 ### Qwen4-35B-A3B
 
+The [200-step GSM8K comparison](Qwen4-35B-A3B/README.md#gsm8k-training-evidence) recorded zero mismatches at both boundaries across 147,630 valid aligned response positions per phase. The [current draft revisions](Qwen4-35B-A3B/README.md#current-source-revisions) still require a joint run. The 50-step results refer to the historical DAPO stack.
+
 Follow the [Qwen4 setup and launch guide](Qwen4-35B-A3B/README.md)
 to prepare the four source trees for eight Ascend A5 NPUs. vLLM Ascend
 generates responses, and FSDPTurbo runs the actor. Before each weight update,

@@ -1,3 +1,4 @@
+# Historical 50-step reproduction only. For the main-based drafts see README.md.
 # Qwen4-35B-A3B on Ascend A5. See README.md for the four-source setup.
 UPSTREAM=https://github.com/verl-project/verl.git
 MODE=pinned_commit
