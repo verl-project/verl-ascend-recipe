@@ -1,0 +1,17 @@
+# The root installer only installs the upstream base. Use this recipe's install.sh.
+UPSTREAM=https://github.com/verl-project/verl.git
+MODE=pinned_commit
+COMMIT=7335a578f86f561e46afd9231666cd785ef668d7
+PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@7335a578f86f561e46afd9231666cd785ef668d7
+RECIPE_FOLDER=Qwen4-35B-A3B/FSDPTurbo-R3
+VERL_PATCH=patch/verl.patch
+PATCHED_TREE=97696c932ed07e43207302b57d911c68292649fe
+# Source provenance only. Installation does not fetch the PR or its branch.
+SOURCE_PR=https://github.com/verl-project/verl/pull/9281
+SOURCE_HEAD=987d43660ba7618773e6ef43aaa63bc98aa3193b
+# Provision these upstream dependencies before installation.
+FSDPTURBO_COMMIT=fa2310c48077e425399a7be3e2b2d019c2305596
+VLLM_COMMIT=ebf0f0c00ceaff5d77d097b8aedd73dfe8d06c71
+VLLM_ASCEND_COMMIT=0ec97ef2e43158ee11ea6c9a0308ef8962e7d41b
+MINDSPEED_OPS_COMMIT=ad91dee6f8cb639a0a2bb13a0844bf7d81f4bca9
+TRANSFORMERS_VERSION=5.26.0

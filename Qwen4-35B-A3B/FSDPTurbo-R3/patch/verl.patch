@@ -1,0 +1,1321 @@
+diff --git a/examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh b/examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..f5b6079070642cd578dd8392d65a75259166ae68
+--- /dev/null
++++ b/examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh
+@@ -0,0 +1,264 @@
++#!/usr/bin/env bash
++# Qwen4-35B-A3B GRPO with FSDP-Turbo R3 on Ascend. Pass a3 or a5, then optional --dry-run.
++# Tested on A5 with FSDPTurbo fa2310c4, vLLM ebf0f0c0, vLLM-Ascend 0ec97ef2 and Transformers 5.26.0.
++# AscendC GDN needs fla_npu and the MindSpeed-OPS ad91dee6 Python sources on PYTHONPATH.
++set -euo pipefail
++script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
++root=$(cd -- "$script_dir/../../.." && pwd)
++cd "$root"
++case "${1:-}" in
++    a5)
++        devices=8; tp=4; validate=True; test_freq=10
++        MODEL_PATH=${MODEL_PATH:-/mnt/weight/Qwen4-35B-A3B}
++        TRAIN_FILE=${TRAIN_FILE:-/inputs/geo3k/train.parquet}
++        TEST_FILE=${TEST_FILE:-/inputs/geo3k/test.parquet}
++        ;;
++    a3)
++        devices=16; tp=8; validate=False; test_freq=-1
++        MODEL_PATH=${MODEL_PATH:-/mnt/share/weight/Qwen4-35B-A3B}
++        TRAIN_FILE=${TRAIN_FILE:-/mnt/share/weight/datasets/dapo-math-17k/dapo-math-17k.parquet}
++        TEST_FILE=${TEST_FILE:-$root/../datasets/aime2025/test.parquet}
++        ;;
++    *) echo "Usage: bash run_qwen4_35b_fsdp_turbo.sh a3|a5 [--dry-run] [Hydra overrides ...]" >&2; exit 2 ;;
++esac
++target=$1
++shift
++dry_run=0
++if [[ ${1:-} == --dry-run ]]; then dry_run=1; shift; fi
++export MODEL_PATH TRAIN_FILE TEST_FILE
++export USE_HUB_KERNELS=0 PYTHONUNBUFFERED=1
++export TORCH_EXTENSIONS_DIR=${TORCH_EXTENSIONS_DIR:-$root/.cache/torch_extensions_$target}
++export PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}"
++NDEVICES_PER_NODE=${NDEVICES_PER_NODE:-$devices}
++NNODES=${NNODES:-1}
++FSDP_SIZE=${FSDP_SIZE:-$NDEVICES_PER_NODE}
++EP_SIZE=${EP_SIZE:-$NDEVICES_PER_NODE}
++VP_SIZE=${VP_SIZE:-$NDEVICES_PER_NODE}
++GEN_TP=${GEN_TP:-$tp}
++GEN_PP=${GEN_PP:-1}
++ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.5}
++TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-16}
++PPO_MINI_BATCH_SIZE=${PPO_MINI_BATCH_SIZE:-$TRAIN_BATCH_SIZE}
++MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-1024}
++MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-2048}
++ROLLOUT_N=${ROLLOUT_N:-5}
++TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-10}
++PROJECT_NAME=${PROJECT_NAME:-GRPO-Qwen4}
++EXPERIMENT_NAME=${EXPERIMENT_NAME:-qwen4-fsdp-turbo-$target}
++LOG_DIR=${LOG_DIR:-logs}
++
++
++world_size=$((NNODES * NDEVICES_PER_NODE))
++for size in "$GEN_TP" "$GEN_PP" "$FSDP_SIZE" "$EP_SIZE" "$VP_SIZE"; do
++    if ! [[ "$size" =~ ^[1-9][0-9]*$ ]] || (( world_size % size != 0 )); then
++        echo "Parallel size $size must be positive and divide world size $world_size" >&2
++        exit 1
++    fi
++done
++if (( VP_SIZE == 1 || world_size % (GEN_TP * GEN_PP) != 0 )); then
++    echo "Use VP > 1 and rollout TP x PP dividing the world size" >&2
++    exit 1
++fi
++
++if (( !dry_run )); then
++    for path in "$MODEL_PATH/config.json" "$TRAIN_FILE" "$TEST_FILE"; do
++        if [[ ! -f "$path" ]]; then echo "File not found: $path" >&2; exit 1; fi
++    done
++    mkdir -p "$TORCH_EXTENSIONS_DIR" "$LOG_DIR"
++    python3 - "$MODEL_PATH/config.json" <<'CHECK'
++import json
++import sys
++from importlib.util import find_spec
++
++with open(sys.argv[1], encoding="utf-8") as f:
++    model = json.load(f)
++text = model["text_config"]
++if model["model_type"] != "qwen4_moe" or not text.get("ple_layer_ids"):
++    raise ValueError("Expected a Qwen4 MoE checkpoint with PLE")
++for package in ("verl", "fsdp_turbo", "vllm", "vllm_ascend"):
++    print(package, find_spec(package).origin)
++CHECK
++    hf_modules_cache=$(python3 -c 'from transformers.utils import HF_MODULES_CACHE; print(HF_MODULES_CACHE)')
++    export PYTHONPATH="$PYTHONPATH:$hf_modules_cache"
++fi
++
++export HCCL_CONNECT_TIMEOUT=1500
++export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
++export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
++export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
++export CPU_AFFINITY_CONF=1
++export VLLM_ASCEND_TASK_QUEUE_ENABLE=1
++export TASK_QUEUE_ENABLE=2
++export MULTI_STREAM_MEMORY_REUSE=1
++export HCCL_OP_EXPANSION_MODE=AIV
++
++layers='model.language_model.layers.{*}'
++ple_exclusion="$layers.ple.ple_embedding.ngram_embedding"
++expert_list="['${layers}.mlp.experts']"
++fsdp_modules='{model.visual.blocks.\{*\}:{},model.visual.patch_embed:{},model.visual.pos_embed:{},model.language_model.embed_tokens:{},model.language_model.layers.\{*\}:{},lm_head:{}}'
++
++model_args=(
++    "actor_rollout_ref.model.path=$MODEL_PATH"
++    # Set TRUST_REMOTE_CODE=True only after reviewing the checkpoint's Python code.
++    "actor_rollout_ref.model.trust_remote_code=${TRUST_REMOTE_CODE:-False}"
++    actor_rollout_ref.model.use_remove_padding=True
++    actor_rollout_ref.model.enable_gradient_checkpointing=False
++    +actor_rollout_ref.model.override_config.attn_implementation=sdpa
++    +actor_rollout_ref.model.override_config.head_dtype=float32
++    +actor_rollout_ref.rollout.engine_kwargs.vllm.hf_overrides.head_dtype=float32
++    actor_rollout_ref.model.use_fused_kernels=False
++    actor_rollout_ref.actor.fsdp_config.use_torch_compile=False
++    actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.fsdp_plan.output_dtype=null
++    actor_rollout_ref.actor.fsdp_config.qwen4_ple_sharded_load=True
++    '+actor_rollout_ref.actor.fsdp_config.router_replay={_target_:verl.workers.config.EngineRouterReplayConfig,mode:R3}'
++    actor_rollout_ref.rollout.enable_rollout_routing_replay=True
++)
++if [[ $target == a5 ]]; then
++    model_args+=(
++        +actor_rollout_ref.model.override_config.text_config.gdn_implementation=ascendc
++        +actor_rollout_ref.model.override_config.text_config.causal_conv1d_implementation=ascendc
++    )
++fi
++
++turbo_args=()
++for role in actor ref; do
++    worker="actor_rollout_ref.$role"
++    turbo="$worker.fsdp_config.turbo_config"
++
++    turbo_args+=(
++        "$worker.strategy=fsdp_turbo"
++        "$turbo.distributed.fully_shard_parallel_size=$FSDP_SIZE"
++        "$turbo.distributed.expert_parallel_size=$EP_SIZE"
++        "$turbo.distributed.ulysses_parallel_size=1"
++        "+$turbo.distributed.fsdp_plan.apply_modules=$fsdp_modules"
++        "+$turbo.distributed.fsdp_plan.hook_modules=['$layers']"
++        "+$turbo.distributed.ep_plan.apply_modules=$expert_list"
++        "+$turbo.distributed.ep_plan.dispatcher=all2all"
++        "+$turbo.distributed.ep_plan.use_fused_ops=True"
++        "+$turbo.distributed.ep_plan.apply_efsdp_modules=$expert_list"
++        "+$turbo.memory.recompute=True"
++        "+$turbo.memory.recompute_plan=['$layers','model.visual.blocks.{*}']"
++        "+$turbo.model.use_fused_causal_conv1d=True"
++        "+$turbo.model.use_fused_gdn=True"
++        "+$turbo.model.model_name_or_path=qwen4_moe"
++        "$worker.fsdp_config.reshard_after_forward=True"
++        "$worker.fsdp_config.offload_policy=True"
++        "$worker.fsdp_config.param_offload=True"
++        "$worker.entropy_from_logits_with_chunking=True"
++        "$worker.use_torch_compile=False"
++        "+$turbo.distributed.vocab_parallel_size=$VP_SIZE"
++        "+$turbo.distributed.vp_plan.apply_modules=['${layers}.ple.ple_embedding.ngram_embedding']"
++        "+$turbo.distributed.fsdp_plan.ignored_modules=['$ple_exclusion']"
++    )
++done
++
++run_name="${EXPERIMENT_NAME}-$(date +%Y%m%d_%H%M%S)"
++log_file="$LOG_DIR/$run_name.log"
++
++# PROFILE_STEP=5 bash run_qwen4_35b_fsdp_turbo.sh a3 enables the usual rollout-only NPU capture.
++# Explicit Hydra overrides take precedence over these defaults.
++profile_args=()
++profile_step=${PROFILE_STEP:-}
++profile_dir=${PROFILE_DIR:-}
++rollout_profile=false
++vllm_profile_key=actor_rollout_ref.rollout.engine_kwargs.vllm.profiler_config
++for arg in "$@"; do
++    case "$arg" in
++        global_profiler.save_path=*) profile_dir=${arg#*=} ;;
++        actor_rollout_ref.rollout.profiler.enable=*) rollout_profile=${arg#*=} ;;
++    esac
++done
++if [[ -n "$profile_step" ]]; then
++    if [[ ! "$profile_step" =~ ^[1-9][0-9]*$ ]]; then
++        echo "PROFILE_STEP must be a positive integer" >&2
++        exit 1
++    fi
++    profile_args+=(
++        global_profiler.tool=npu
++        "global_profiler.steps=[$profile_step]"
++        actor_rollout_ref.actor.profiler.enable=False
++        actor_rollout_ref.rollout.profiler.enable=True
++        actor_rollout_ref.rollout.profiler.all_ranks=False
++        'actor_rollout_ref.rollout.profiler.ranks=[0]'
++        actor_rollout_ref.rollout.profiler.tool_config.npu.discrete=True
++    )
++fi
++if [[ -n "$profile_step" || "$rollout_profile" =~ ^[Tt]rue$ ]]; then
++    profile_dir=${profile_dir:-$script_dir/profiles/$run_name}
++    profile_args+=("global_profiler.save_path=$profile_dir")
++    if [[ " $* " != *"$vllm_profile_key="* ]]; then
++        profile_args+=("+$vllm_profile_key={profiler:torch,torch_profiler_dir:$profile_dir,delay_iterations:128,max_iterations:10,ignore_frontend:true,torch_profiler_with_stack:false,torch_profiler_with_memory:false,torch_profiler_record_shapes:false}")
++    fi
++fi
++
++args=(
++    algorithm.adv_estimator=grpo
++    algorithm.use_kl_in_reward=False
++    "data.train_files=$TRAIN_FILE"
++    "data.val_files=$TEST_FILE"
++    "data.train_batch_size=$TRAIN_BATCH_SIZE"
++    "data.max_prompt_length=$MAX_PROMPT_LENGTH"
++    "data.max_response_length=$MAX_RESPONSE_LENGTH"
++    data.filter_overlong_prompts=True
++    data.filter_overlong_prompts_workers=null
++    data.truncation=error
++    data.image_key=images
++    data.shuffle=False
++    "${model_args[@]}"
++    "${turbo_args[@]}"
++    actor_rollout_ref.actor.optim.lr=1e-6
++    actor_rollout_ref.actor.optim.optimizer=AdamW
++    "actor_rollout_ref.actor.ppo_mini_batch_size=$PPO_MINI_BATCH_SIZE"
++    actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1
++    actor_rollout_ref.actor.use_dynamic_bsz=False
++    actor_rollout_ref.actor.use_kl_loss=False
++    actor_rollout_ref.actor.entropy_coeff=0
++    actor_rollout_ref.actor.fsdp_config.entropy_checkpointing=True
++    actor_rollout_ref.actor.fsdp_config.optimizer_offload=True
++    actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1
++    actor_rollout_ref.rollout.name=vllm
++    actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1
++    "actor_rollout_ref.rollout.tensor_model_parallel_size=$GEN_TP"
++    "actor_rollout_ref.rollout.pipeline_model_parallel_size=$GEN_PP"
++    "actor_rollout_ref.rollout.gpu_memory_utilization=$ROLLOUT_GPU_MEM_UTIL"
++    "actor_rollout_ref.rollout.n=$ROLLOUT_N"
++    actor_rollout_ref.rollout.ignore_eos=False
++    actor_rollout_ref.rollout.enable_chunked_prefill=True
++    actor_rollout_ref.rollout.max_num_batched_tokens=8192
++    actor_rollout_ref.rollout.free_cache_engine=True
++    actor_rollout_ref.rollout.enforce_eager=False
++    actor_rollout_ref.rollout.enable_prefix_caching=True
++    actor_rollout_ref.rollout.calculate_log_probs=True
++    actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=2048
++    +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_mode=FULL_DECODE_ONLY
++    '+actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes=[4,8,12,16,24,32,48,56,64]'
++    +actor_rollout_ref.rollout.engine_kwargs.vllm.mm_processor_cache_gb=0
++    trainer.device=npu
++    trainer.critic_warmup=0
++    "trainer.logger=['console']"
++    "trainer.project_name=$PROJECT_NAME"
++    "trainer.experiment_name=$EXPERIMENT_NAME"
++    "trainer.n_gpus_per_node=$NDEVICES_PER_NODE"
++    "trainer.nnodes=$NNODES"
++    trainer.balance_batch=False
++    trainer.resume_mode=disable
++    "trainer.val_before_train=$validate"
++    trainer.save_freq=-1
++    "trainer.test_freq=$test_freq"
++    "trainer.total_training_steps=$TOTAL_TRAINING_STEPS"
++    "++ray_kwargs.ray_init.runtime_env.env_vars.TORCH_EXTENSIONS_DIR=$TORCH_EXTENSIONS_DIR"
++    "trainer.default_local_dir=$root/checkpoints/$EXPERIMENT_NAME"
++
++    "actor_rollout_ref.rollout.max_model_len=$((MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH))"
++    '+actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.weight_nz_mode=0'
++    '+ray_kwargs.ray_init.runtime_env.env_vars.USE_HUB_KERNELS="0"'
++)
++if (( ${#profile_args[@]} )); then args+=("${profile_args[@]}"); fi
++args+=("$@")
++if (( dry_run )); then
++    printf '%s\n' "${args[@]}"
++    exit 0
++fi
++echo "Qwen4 Hook R3 $target: FSDP=$FSDP_SIZE EP=$EP_SIZE VP=$VP_SIZE rollout TP=$GEN_TP"
++echo "Log: $log_file"
++python3 -m verl.trainer.main_ppo "${args[@]}" 2>&1 | tee "$log_file"
+diff --git a/verl/experimental/agent_loop/agent_loop.py b/verl/experimental/agent_loop/agent_loop.py
+index 6d72e464549377a12e29706c0a7d2e283b2bb61e..c18fbff353f31b58457da3593272800455e9d6b1 100644
+--- a/verl/experimental/agent_loop/agent_loop.py
++++ b/verl/experimental/agent_loop/agent_loop.py
+@@ -1002,6 +1002,7 @@ class AgentLoopWorker:
+             # cannot be fed back as separate videos. Only rebuild media features:
+             # use one placeholder per media item and keep the trajectory IDs.
+             current_text = self.processor.image_token * len(images or []) + self.processor.video_token * len(videos)
++            sequence_input = {"text": [current_text]}
+         else:
+             # Collapse expanded vision placeholder runs back to a single placeholder
+             # per media item before decoding, so the processor re-expands cleanly.
+@@ -1017,11 +1018,15 @@ class AgentLoopWorker:
+                     continue
+                 collapsed_ids.append(token_id)
+                 prev_id = token_id
+-            current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=False)
++            if type(self.processor).__name__ == "Qwen4VLProcessor":
++                # Qwen4 expands visual placeholders directly from token IDs.
++                sequence_input = {"input_ids": collapsed_ids}
++            else:
++                sequence_input = {"text": [self.tokenizer.decode(collapsed_ids, skip_special_tokens=False)]}
+
+         multi_modal_inputs = build_multimodal_processor_inputs(
+             self.processor,
+-            text=[current_text],
++            **sequence_input,
+             images=images,
+             videos=videos,
+             audio=audios,
+diff --git a/verl/experimental/agent_loop/single_turn_agent_loop.py b/verl/experimental/agent_loop/single_turn_agent_loop.py
+index 288fd224537e49115d996d1569b4025c5410eaa7..73cb5d284693215f4eb9503bd33ecacf01486593 100644
+--- a/verl/experimental/agent_loop/single_turn_agent_loop.py
++++ b/verl/experimental/agent_loop/single_turn_agent_loop.py
+@@ -81,6 +81,7 @@ class SingleTurnAgentLoop(AgentLoopBase):
+         if metrics.get("num_preempted") is None:
+             metrics["num_preempted"] = output.num_preempted if output.num_preempted is not None else -1
+
++        request_ids = prompt_ids
+         merge_result, response_mask, response_logprobs = await self.ct_merge_assistant_token(
+             prompt_ids,
+             output.token_ids,
+@@ -91,6 +92,10 @@ class SingleTurnAgentLoop(AgentLoopBase):
+         response_ids = merge_result.token_ids[-len(response_mask) :] if response_mask else []
+         prompt_ids = merge_result.token_ids[: len(merge_result.token_ids) - len(response_mask)]
+
++        if output.routed_experts is not None and type(self.processor).__name__ == "Qwen4VLProcessor":
++            if prompt_ids != request_ids or response_ids != output.token_ids:
++                raise ValueError("Qwen4 R3 token positions changed during the single-turn merge")
++
+         output: AgentLoopOutput = AgentLoopOutput(
+             prompt_ids=prompt_ids,
+             response_ids=response_ids[: self.response_length],
+diff --git a/verl/experimental/reward_loop/reward_loop.py b/verl/experimental/reward_loop/reward_loop.py
+index 25d6dfcdde50ba45424741a39c72fce6102356e3..3b87e55295d652e01880602e519a4739a9f671a9 100644
+--- a/verl/experimental/reward_loop/reward_loop.py
++++ b/verl/experimental/reward_loop/reward_loop.py
+@@ -118,11 +118,14 @@ class RewardLoopWorker:
+         self.loop = get_event_loop()
+
+     def _init_reward_fn(self):
+-        input_tokenizer_path = self.config.actor_rollout_ref.model.tokenizer_path
++        model_config = self.config.actor_rollout_ref.model
++        input_tokenizer_path = model_config.tokenizer_path
+         if input_tokenizer_path is None:
+-            input_tokenizer_path = self.config.actor_rollout_ref.model.path
++            input_tokenizer_path = model_config.path
+         input_tokenizer_local_path = copy_to_local(input_tokenizer_path)
+-        self.input_tokenizer = hf_tokenizer(input_tokenizer_local_path, trust_remote_code=True)
++        self.input_tokenizer = hf_tokenizer(
++            input_tokenizer_local_path, trust_remote_code=getattr(model_config, "trust_remote_code", False)
++        )
+         self.reward_model_tokenizer = None
+         if self.config.reward.reward_model.enable:
+             reward_model_tokenizer_local_path = copy_to_local(self.config.reward.reward_model.model_path)
+diff --git a/verl/trainer/config/_generated_ppo_trainer.yaml b/verl/trainer/config/_generated_ppo_trainer.yaml
+index e03fdb63d8123de47ac2246d3c10afa6b8a9176b..02dbd75fcc33d0986f8451fc9d07abbcfa3b6bb3 100644
+--- a/verl/trainer/config/_generated_ppo_trainer.yaml
++++ b/verl/trainer/config/_generated_ppo_trainer.yaml
+@@ -50,6 +50,7 @@ actor_rollout_ref:
+       forward_only: false
+       strategy: fsdp
+       dtype: bfloat16
++      qwen4_ple_sharded_load: false
+       turbo_config:
+         distributed:
+           fully_shard_parallel_size: 16
+@@ -257,6 +258,7 @@ actor_rollout_ref:
+       forward_only: true
+       strategy: fsdp
+       dtype: bfloat16
++      qwen4_ple_sharded_load: false
+       turbo_config:
+         distributed:
+           fully_shard_parallel_size: 16
+@@ -584,6 +586,7 @@ critic:
+     forward_only: false
+     strategy: fsdp
+     dtype: bfloat16
++    qwen4_ple_sharded_load: false
+     turbo_config:
+       distributed:
+         fully_shard_parallel_size: 16
+diff --git a/verl/trainer/config/engine/fsdp.yaml b/verl/trainer/config/engine/fsdp.yaml
+index 92521e9a444034ccb2260bb1c71d4ed9baa62734..a71ff4fd3c516fd99c6e5bc506842b8d090ea04a 100644
+--- a/verl/trainer/config/engine/fsdp.yaml
++++ b/verl/trainer/config/engine/fsdp.yaml
+@@ -84,6 +84,9 @@ strategy: fsdp
+ # Mixed precision training param dtype
+ dtype: bfloat16 # ["bfloat16", "float16"]
+
++# Stream Qwen4 PLE initialization in bounded chunks; requires row-sharded VP.
++qwen4_ple_sharded_load: false
++
+ turbo_config:
+   distributed:
+     fully_shard_parallel_size: 16
+diff --git a/verl/utils/profiler/flops_counter.py b/verl/utils/profiler/flops_counter.py
+index c25f34ed5f9af9f5983c5b834873a663465c658b..24740297f075f54d0fa06481a0cd58c8885f320e 100644
+--- a/verl/utils/profiler/flops_counter.py
++++ b/verl/utils/profiler/flops_counter.py
+@@ -368,6 +368,74 @@ def _estimate_qwen3_5_flops(config, tokens_sum, batch_seqlens, delta_time, **kar
+     return flops_achieved
+
+
++def _qwen4_qsa_pairs(batch_seqlens, compress_ratio, token_budget):
++    """Count causal QSA token pairs and forward-only indexer block scores per sequence."""
++    if compress_ratio <= 0 or token_budget <= 0:
++        raise ValueError("QSA compression ratio and token budget must be positive")
++
++    def complete_blocks(length):
++        # Sum floor(prefix / compress_ratio) for prefix lengths 1 through length.
++        blocks = length // compress_ratio
++        return blocks * (length + 1) - compress_ratio * blocks * (blocks + 1) // 2
++
++    budget = token_budget // compress_ratio * compress_ratio
++    attention_pairs = indexer_pairs = 0
++    for length in batch_seqlens:
++        indexer_pairs += complete_blocks(length)
++        # Remove only excess complete blocks. The unfinished tail stays visible.
++        dropped = complete_blocks(max(0, length - budget))
++        attention_pairs += length * (length + 1) // 2 - compress_ratio * dropped
++    return attention_pairs, indexer_pairs
++
++
++def _estimate_qwen4_moe_flops(config, tokens_sum, batch_seqlens, delta_time, **kargs):
++    """Estimate Qwen4 MoE training TFLOP/s with GDN, indexed attention, gated residuals and PLE."""
++    text = getattr(config, "text_config", None) or config
++    hidden = text.hidden_size
++    layers = text.num_hidden_layers
++    linear_layers = text.layer_types.count("linear_attention")
++    qsa_layers = layers - linear_layers
++
++    # QSA projects queries and their gates, keys, values and the attention output.
++    heads = text.num_attention_heads
++    head_dim = getattr(text, "head_dim", hidden // heads)
++    qsa_params = hidden * head_dim * (3 * heads + 2 * text.num_key_value_heads)
++
++    # GDN applies a depthwise convolution to QKV, plus z, beta, decay and output projections.
++    key_dim = text.linear_num_key_heads * text.linear_key_head_dim
++    value_dim = text.linear_num_value_heads * text.linear_value_head_dim
++    qkv_dim = 2 * key_dim + value_dim
++    gdn_params = hidden * (qkv_dim + 2 * value_dim + 2 * text.linear_num_value_heads)
++    gdn_params += text.linear_conv_kernel_dim * qkv_dim
++    attn_params = qsa_layers * qsa_params + linear_layers * gdn_params
++
++    # Count the active routed experts, the shared expert and both gates.
++    expert_dim = text.num_experts_per_tok * text.moe_intermediate_size + text.shared_expert_intermediate_size
++    moe_params = layers * hidden * (3 * expert_dim + text.num_experts + 1)
++
++    # Two gated residual mappings per layer and one final mixer without block injection.
++    width = hidden * text.hc_count
++    mixer = 2 * width * text.hc_lowrank
++    residual_params = 2 * layers * (mixer + width * text.hc_count) + mixer
++
++    # PLE rows are lookups. Only the key/value projections and depthwise convolution are dense.
++    ple_params = len(text.ple_layer_ids) * (text.ple_embed_dim * (width + hidden) + width * text.ple_conv_kernel_size)
++    # Keep verl's Qwen3.5 convention for the token embedding and output head.
++    params = attn_params + moe_params + residual_params + ple_params + 2 * hidden * text.vocab_size
++    flops = 6 * tokens_sum * params
++    flops += _compute_qwen3_5_gdn_recurrence_flops(text, tokens_sum, linear_layers)
++
++    pairs, scores = _qwen4_qsa_pairs(batch_seqlens, text.indexer_compress_ratio, text.indexer_budget)
++    flops += 12 * pairs * head_dim * heads * qsa_layers
++    # The discrete top-k selection gives the QSA indexer no backward pass in GRPO.
++    indexer_proj = hidden * (text.indexer_n_heads + text.indexer_kv_heads) * text.indexer_head_dim
++    flops += 2 * qsa_layers * (tokens_sum * indexer_proj + scores * text.indexer_n_heads * text.indexer_head_dim)
++
++    if kargs.get("images_seqlens") is not None:
++        flops += _estimate_qwen3_vit_flop(kargs["images_seqlens"], getattr(config, "vision_config", None))
++    return flops / delta_time / 1e12
++
++
+ def _estimate_deepseek_v3_flops(config, tokens_sum, batch_seqlens, delta_time):
+     hidden_size = config.hidden_size
+     vocab_size = config.vocab_size
+@@ -697,6 +765,8 @@ ESTIMATE_FUNC = {
+     "qwen3_5_text": _estimate_qwen3_5_flops,
+     "qwen3_5_moe": _estimate_qwen3_5_flops,
+     "qwen3_5_moe_text": _estimate_qwen3_5_flops,
++    "qwen4_moe": _estimate_qwen4_moe_flops,
++    "qwen4_moe_text": _estimate_qwen4_moe_flops,
+     "deepseek_v3": _estimate_deepseek_v3_flops,
+     "minicpmv": _estimate_qwen2_flops,
+     "minicpmo": _estimate_qwen2_flops,
+diff --git a/verl/utils/tokenizer/tokenizer.py b/verl/utils/tokenizer/tokenizer.py
+index 65f528bb8a4cefa5f283f50e652dc3635cf31580..015788af8c08d19dd6dc7a146305d8de683c911d 100644
+--- a/verl/utils/tokenizer/tokenizer.py
++++ b/verl/utils/tokenizer/tokenizer.py
+@@ -102,7 +102,8 @@ def _split_videos_and_metadata(videos):
+ def build_multimodal_processor_inputs(
+     processor,
+     *,
+-    text,
++    text=None,
++    input_ids=None,
+     images=None,
+     videos=None,
+     audio=None,
+@@ -127,7 +128,8 @@ def build_multimodal_processor_inputs(
+         processor_kwargs.setdefault("video_metadata", video_metadata)
+         processor_kwargs.setdefault("do_sample_frames", False)
+
+-    processor_inputs = {"text": text, "images": images, "videos": videos, **processor_kwargs}
++    sequence_input = {"text": text} if input_ids is None else {"input_ids": input_ids}
++    processor_inputs = {**sequence_input, "images": images, "videos": videos, **processor_kwargs}
+     if audio is not None:
+         processor_inputs["audio"] = audio
+
+@@ -214,6 +216,10 @@ def hf_processor(name_or_path, **kwargs):
+                 from transformers.models.qwen2_5_vl import Qwen2_5_VLModel
+
+                 model_class = Qwen2_5_VLModel
++            case "Qwen4VLProcessor" if processor.config.model_type == "qwen4_moe":
++                from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeModel
++
++                model_class = Qwen4MoeModel
+             case "Qwen3VLProcessor":
+                 from transformers.models.qwen3_vl import Qwen3VLModel
+
+diff --git a/verl/workers/config/engine.py b/verl/workers/config/engine.py
+index b2c037628b5e365855e876db4e665e3f121f46a0..7d3a28aa2f2b5df0488107e9695d8c396a7a040c 100644
+--- a/verl/workers/config/engine.py
++++ b/verl/workers/config/engine.py
+@@ -328,6 +328,8 @@ class FSDPEngineConfig(EngineConfig):
+     pad_to_length: bool = False
+     pad_to_length_bucket: int = 1024
+     batch_invariant: bool = False
++    # Opt-in bounded-memory PLE initialization for Qwen4 FSDP Turbo.
++    qwen4_ple_sharded_load: bool = False
+     turbo_config: dict[str, Any] = field(default_factory=dict)
+
+     def __post_init__(self):
+diff --git a/verl/workers/engine/fsdp/fsdp_turbo_impl.py b/verl/workers/engine/fsdp/fsdp_turbo_impl.py
+index f2e9d13a9e28e72f9c6a119166ddcfe65ead75fe..d8bc9174c55a928a5916293eb2bb84f65008db83 100644
+--- a/verl/workers/engine/fsdp/fsdp_turbo_impl.py
++++ b/verl/workers/engine/fsdp/fsdp_turbo_impl.py
+@@ -12,6 +12,8 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+
++import logging
++
+ import torch
+
+ from verl.workers.engine.fsdp.models.monkey_patch import supports_packed_cu_seqlens
+@@ -20,6 +22,19 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
+ from ..base import EngineRegistry
+ from .transformer_impl import FSDPEngineWithLMHead
+
++logger = logging.getLogger(__name__)
++logger.setLevel(logging.INFO)
++
++
++class _Float32LMHead(torch.nn.Linear):
++    """Project the same BF16 parameters as vLLM without rounding the logits to BF16."""
++
++    def forward(self, hidden_states, loss_function=None, labels=None):
++        if loss_function is not None:
++            return loss_function(hidden_states, self.weight, self.bias, labels)
++        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
++            return torch.nn.functional.linear(hidden_states.float(), self.weight.float())
++
+
+ @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
+ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+@@ -42,6 +57,17 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+         if self._is_cp_enabled():
+             self._process_cp_config()
+
++    def _init_language_model(self, model_cls, torch_dtype):
++        config = self.model_config.hf_config
++        if getattr(self.engine_config, "qwen4_ple_sharded_load", False):
++            if config.model_type != "qwen4_moe" or self._is_lora:
++                raise ValueError("qwen4_ple_sharded_load requires a non-LoRA qwen4_moe model")
++            if self.rank != 0:
++                # Only rank zero needs the complete CPU table for the initial broadcast.
++                with torch.device("meta"):
++                    return model_cls._from_config(config, dtype=torch_dtype).eval()
++        return super()._init_language_model(model_cls, torch_dtype)
++
+     def _build_module(self):
+         from fsdp_turbo.models.utils import get_model_by_name
+         from fsdp_turbo.utils.model import set_fused_overrides
+@@ -68,8 +94,44 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+     def _build_fsdp_module(self, module):
+         from fsdp_turbo.fsdp_turbo import FSDPTurbo
+
++        config = self.model_config.hf_config
++        replay_config = getattr(self.engine_config, "router_replay", None) or {}
++        mode = replay_config.get("mode", "disabled") if hasattr(replay_config, "get") else replay_config.mode
++        replay = mode != "disabled" and not self.engine_config.forward_only
++        if replay:
++            if mode != "R3" or config.model_type != "qwen4_moe" or not self.model_config.use_remove_padding:
++                raise ValueError("FSDP-Turbo gate replay requires Qwen4 MoE with R3 and remove_padding")
++            if self._is_cp_enabled() or self.use_ulysses_sp:
++                raise ValueError("Qwen4 gate replay requires CP=SP=1")
++            plan = getattr(self.fsdp_turbo_config.distributed, "router_replay_plan", None)
++            if getattr(plan, "enabled", False):
++                raise ValueError("Cannot combine Qwen4 gate hooks with native Turbo router replay")
++
++        self._fp32_head = config.model_type == "qwen4_moe" and getattr(config, "head_dtype", None) == "float32"
++        if self._fp32_head:
++            if self.model_config.use_fused_kernels:
++                raise ValueError("Qwen4 FP32 projection requires model.use_fused_kernels=False")
++            head = module.lm_head
++            if (
++                not isinstance(head, torch.nn.Linear)
++                or type(head).__name__ not in ("Linear", "Qwen4MoeLMHead")
++                or head.bias is not None
++            ):
++                raise ValueError("The Qwen4 FP32 head requires an unquantized, bias-free Linear")
++            # Keep the parameter object, its state-dict key and optimizer state.
++            module.lm_head = _Float32LMHead(head.in_features, head.out_features, bias=False, device="meta")
++            module.lm_head.weight = head.weight
++            # FSDP wraps both the head and the root; preserve native output dtypes.
++            self.fsdp_turbo_config.distributed.fsdp_plan.output_dtype = None
++
+         full_state = module.state_dict()
+         module = FSDPTurbo(self.fsdp_turbo_config, module).model
++        self._routing = None
++        if replay:
++            from .qwen4_routing import Qwen4Routing
++
++            self._routing = Qwen4Routing(module)
++            self._logged_phases = set()
+         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
+             module
+         )
+@@ -79,10 +141,62 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+             self._is_offload_optimizer = False
+             offload_policy = True
+             self._uses_fsdp2_cpu_offload_policy = True
+-        fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
++        if getattr(self.engine_config, "qwen4_ple_sharded_load", False):
++            from .qwen4_ple import load_state_dict_with_sharded_ple, restore_ple_device
+
++            fsdp2_load_full_state_dict(
++                module, full_state, None, offload_policy, state_dict_loader=load_state_dict_with_sharded_ple
++            )
++            if offload_policy and not self.engine_config.forward_only:
++                restore_ple_device(module)
++        else:
++            fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+         return module
+
++    def _export_weight(self, name, param, device):
++        config = self.model_config.hf_config
++        if config.model_type == "qwen4_moe" and name.endswith(".ple.ple_embedding.ngram_embedding.weight"):
++            from .qwen4_ple import checkpoint_parts, iter_ple_shards
++
++            # The checkpoint layout determines the wire format independently of sharded initialization.
++            expected = getattr(getattr(config, "text_config", config), "split_ngram_parts", None)
++            parts = checkpoint_parts(self.model_config.local_path, name, *param.shape, expected_parts=expected)
++            if parts is not None:
++                yield from iter_ple_shards(name, param, parts, device)
++                return
++        yield from super()._export_weight(name, param, device)
++
++    def forward_backward_batch(self, data, loss_function, forward_only=False):
++        try:
++            return super().forward_backward_batch(data, loss_function, forward_only)
++        finally:
++            # FSDP runs backward before advancing to the next micro-batch.
++            if self._routing is not None:
++                self._routing.clear()
++
++    def prepare_model_inputs(self, micro_batch):
++        inputs, output_args = super().prepare_model_inputs(micro_batch)
++        if self._routing is not None:
++            self._routing.prepare(micro_batch, output_args["pad_size"])
++        return inputs, output_args
++
++    def prepare_model_outputs(self, output, output_args, micro_batch, logits_processor_func):
++        if self._fp32_head and output.logits.dtype != torch.float32:
++            raise RuntimeError("Qwen4 FP32 projection did not return FP32 logits")
++        if self._routing is not None:
++            self._routing.validate_replay()
++            phase = "update_actor" if torch.is_grad_enabled() else "old_log_prob"
++            if phase not in self._logged_phases:
++                logger.info(
++                    "[Q4_HOOK] rank=%s phase=%s gates=%s logits=%s",
++                    self.rank,
++                    phase,
++                    self._routing.layer_count,
++                    output.logits.dtype,
++                )
++                self._logged_phases.add(phase)
++        return super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
++
+     def _is_cp_enabled(self):
+         return self._parallel_state.get_cp_group_size() > 1
+
+diff --git a/verl/workers/engine/fsdp/qwen4_ple.py b/verl/workers/engine/fsdp/qwen4_ple.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbfb43fc8812342d8901a9f74aa46172a8a2b765
+--- /dev/null
++++ b/verl/workers/engine/fsdp/qwen4_ple.py
+@@ -0,0 +1,220 @@
++# Copyright 2024 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Stream the live Qwen4 PLE embedding under its checkpoint shard names."""
++
++import json
++from collections import defaultdict
++from functools import lru_cache
++from pathlib import Path
++
++import torch
++import torch.distributed as dist
++from safetensors import safe_open
++from torch.distributed.tensor import DTensor, Shard
++
++
++@lru_cache(maxsize=16)
++def checkpoint_parts(model_dir, name, rows, width, expected_parts=None):
++    """Return the HF shard layout, or None for a direct weight. Never read tensor data."""
++    root = Path(model_dir)
++    index_path = root / "model.safetensors.index.json"
++    if index_path.is_file():
++        weights = json.loads(index_path.read_text())["weight_map"]
++    else:
++        candidates = list(root.glob("*.safetensors"))
++        if len(candidates) != 1:
++            raise ValueError(f"Expected a safetensors index or a single weights file in {root}")
++        with safe_open(candidates[0], framework="pt", device="cpu") as checkpoint:
++            weights = dict.fromkeys(checkpoint.keys(), candidates[0].name)
++    prefix = name.removesuffix(".weight") + ".shard_"
++    files = defaultdict(list)
++    for key, filename in weights.items():
++        if key.startswith(prefix) and key.endswith(".weight"):
++            index = key[len(prefix) : -len(".weight")]
++            if not index.isdecimal():
++                raise ValueError(f"Invalid Qwen4 PLE shard name {key}")
++            files[filename].append((int(index), key))
++
++    if name in weights:
++        if files:
++            raise ValueError(f"Mixed direct and sharded Qwen4 PLE weights for {name}")
++        return None
++
++    parts = []
++    for filename, keys in files.items():
++        with safe_open(root / filename, framework="pt", device="cpu") as checkpoint:
++            for index, key in keys:
++                header = checkpoint.get_slice(key)
++                parts.append((index, key, tuple(header.get_shape()), header.get_dtype()))
++    parts.sort()
++    if not parts:
++        raise ValueError(f"Missing Qwen4 PLE checkpoint shards for {name} in {root}")
++    if expected_parts is not None and len(parts) != expected_parts:
++        raise ValueError(f"Expected {expected_parts} Qwen4 PLE shards for {name}, found {len(parts)}")
++    rows_per_part = (rows + len(parts) - 1) // len(parts)
++    layout = []
++    for expected, (index, key, shape, dtype) in enumerate(parts):
++        start = expected * rows_per_part
++        size = min(rows_per_part, rows - start)
++        if index != expected or shape != (size, width) or size <= 0 or dtype != "BF16":
++            raise ValueError(f"Invalid Qwen4 PLE checkpoint shard {key}: shape={shape}, dtype={dtype}")
++        layout.append((key, start, size))
++    return tuple(layout)
++
++
++def iter_ple_shards(name, param, parts, device):
++    """Broadcast only the actor rows needed for one vLLM checkpoint shard at a time."""
++    rows, width = param.shape
++    group = None
++    rank = 0
++    world = 1
++    local = param
++    if isinstance(param, DTensor):
++        axes = [i for i, p in enumerate(param.placements) if not p.is_replicate()]
++        if axes:
++            placement = param.placements[axes[0]]
++            if len(axes) != 1 or type(placement) is not Shard or placement.dim != 0:
++                raise ValueError(f"Unsupported Qwen4 PLE placements for {name}: {param.placements}")
++            group = param.device_mesh.get_group(axes[0])
++            rank, world = dist.get_rank(group), dist.get_world_size(group)
++        local = param.to_local()
++    local = local.detach()
++    rank_rows = (rows + world - 1) // world
++    expected_rows = max(0, min(rank_rows, rows - rank * rank_rows))
++    if tuple(local.shape) != (expected_rows, width):
++        raise ValueError(f"Unexpected Qwen4 PLE local shape on rank {rank}: {local.shape}")
++
++    for key, start, size in parts:
++        stop = start + size
++        chunk = torch.empty((size, width), dtype=torch.bfloat16, device=device)
++        for owner in range(start // rank_rows, (stop - 1) // rank_rows + 1):
++            base = owner * rank_rows
++            left, right = max(start, base), min(stop, base + rank_rows)
++            target = chunk.narrow(0, left - start, right - left)
++            if rank == owner:
++                target.copy_(local.narrow(0, left - base, right - left))
++            if world > 1:
++                dist.broadcast(target, src=dist.get_global_rank(group, owner), group=group)
++        yield key, chunk
++
++
++def restore_ple_device(model: torch.nn.Module) -> None:
++    """Restore non-FSDP PLE shards to their VP mesh after whole-model CPU offload."""
++    for name, embedding in model.named_modules():
++        if not name.endswith(".ple.ple_embedding.ngram_embedding"):
++            continue
++        weight = embedding.weight
++        # DTensor.to_local() sends gradients to the mesh device, even for a CPU shard.
++        if isinstance(weight, DTensor) and weight.device.type != weight.device_mesh.device_type:
++            embedding.to(weight.device_mesh.device_type)
++
++
++@torch.no_grad()
++def load_state_dict_with_sharded_ple(model, full_state, *, options, chunk_bytes=64 * 1024**2):
++    """Load ordinary weights normally and stream PLE into existing row shards.
++
++    Rank 0 retains the full CPU PLE source. Only one bounded chunk is staged on
++    the collective device at a time, in the destination parameter dtype.
++    Supports one Shard(0) mesh axis, optionally with replicated axes.
++    """
++    from dataclasses import replace
++
++    from torch.distributed.checkpoint.state_dict import set_model_state_dict
++
++    # Read live parameters without detach: Ascend DTensors moved from CPU to
++    # NPU can fail in detach() while reconstructing their storage wrapper.
++    # This loader already runs under no_grad; no autograd graph is retained.
++    state = model.state_dict(keep_vars=True)
++    names = sorted(name for name in state if name.endswith(".ple.ple_embedding.ngram_embedding.weight"))
++    plans = {}
++    error = None
++    try:
++        if not names:
++            raise ValueError("No Qwen4 PLE weights found for sharded initialization")
++        if chunk_bytes <= 0:
++            raise ValueError("chunk_bytes must be positive")
++        if not options.full_state_dict or not options.broadcast_from_rank0:
++            raise ValueError("PLE initialization requires full_state_dict and broadcast_from_rank0")
++        if dist.get_rank() == 0:
++            missing = set(state) - set(full_state)
++            unexpected = set(full_state) - set(state)
++            if missing or unexpected:
++                raise ValueError(f"State dict mismatch: missing={sorted(missing)}, unexpected={sorted(unexpected)}")
++        for name in names:
++            param = state[name]
++            if not isinstance(param, DTensor) or param.ndim != 2:
++                raise ValueError(f"{name} must be a row-sharded 2D DTensor")
++            axes = [i for i, placement in enumerate(param.placements) if not placement.is_replicate()]
++            if len(axes) != 1 or type(param.placements[axes[0]]) is not Shard:
++                raise ValueError(f"Unsupported PLE placements for {name}: {param.placements}")
++            axis = axes[0]
++            if param.placements[axis].dim != 0:
++                raise ValueError(f"{name} must be sharded along rows")
++            coordinate = param.device_mesh.get_coordinate()
++            if coordinate is None:
++                raise ValueError(f"Current rank is not in the PLE mesh for {name}")
++            rows, width = param.shape
++            world = param.device_mesh.size(axis)
++            rank_rows = (rows + world - 1) // world
++            start = min(rows, coordinate[axis] * rank_rows)
++            stop = min(rows, start + rank_rows)
++            local = param.to_local()
++            if local.is_meta or tuple(local.shape) != (stop - start, width):
++                raise ValueError(f"Invalid local PLE shard for {name}: {local.shape}")
++            row_bytes = width * param.element_size()
++            if chunk_bytes < row_bytes:
++                raise ValueError(f"chunk_bytes cannot hold one row of {name}")
++            if dist.get_rank() == 0:
++                source = full_state.get(name)
++                if (
++                    not isinstance(source, torch.Tensor)
++                    or source.is_meta
++                    or source.device.type != "cpu"
++                    or tuple(source.shape) != tuple(param.shape)
++                ):
++                    raise ValueError(f"Rank 0 requires a full CPU source for {name}")
++            plans[name] = (start, stop, chunk_bytes // row_bytes, local.device)
++    except ValueError as exc:
++        error = str(exc)
++    errors = [None] * dist.get_world_size()
++    dist.all_gather_object(errors, error)
++    if any(errors):
++        raise ValueError(f"Invalid sharded PLE initialization: {errors}")
++
++    # Keep ordinary keys strict: only the explicitly streamed PLE keys may be missing.
++    regular_state = {name: value for name, value in full_state.items() if name not in plans}
++    result = set_model_state_dict(model, regular_state, options=replace(options, strict=False))
++    missing = set(result.missing_keys) - set(names)
++    if missing or result.unexpected_keys:
++        raise RuntimeError(f"State dict mismatch: missing={sorted(missing)}, unexpected={result.unexpected_keys}")
++
++    # set_model_state_dict may replace storage; obtain the actual destination again.
++    state = model.state_dict(keep_vars=True)
++    for name in names:
++        param = state[name]
++        local = param.to_local()
++        start, stop, chunk_rows, device = plans[name]
++        rows, width = param.shape
++        for offset in range(0, rows, chunk_rows):
++            size = min(chunk_rows, rows - offset)
++            chunk = torch.empty((size, width), dtype=param.dtype, device=device)
++            if dist.get_rank() == 0:
++                chunk.copy_(full_state[name].narrow(0, offset, size))
++            dist.broadcast(chunk, src=0)
++            left, right = max(start, offset), min(stop, offset + size)
++            if left < right:
++                local.narrow(0, left - start, right - left).copy_(chunk.narrow(0, left - offset, right - left))
++            del chunk
++    return result
+diff --git a/verl/workers/engine/fsdp/qwen4_routing.py b/verl/workers/engine/fsdp/qwen4_routing.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..243ca76e182e56f9e61f186e8af08bbdc58d7924
+--- /dev/null
++++ b/verl/workers/engine/fsdp/qwen4_routing.py
+@@ -0,0 +1,81 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Qwen4 gate replay for packed FSDP-Turbo actors with CP=SP=1."""
++
++from functools import partial
++
++import torch
++
++
++class Qwen4Routing:
++    """Bind each gate to its decoder slot, independent of forward or recompute order."""
++
++    def __init__(self, model):
++        layers = model.model.language_model.layers
++        gates = [layer.mlp.gate for layer in layers]
++        if not gates or len(set(gates)) != len(gates):
++            raise ValueError("Qwen4 R3 requires a distinct gate per decoder layer")
++        self.layer_count = len(gates)
++        self.top_k = model.config.text_config.num_experts_per_tok
++        if self.top_k < 2:
++            raise ValueError("Qwen4 R3 requires top_k >= 2 to recognize zero-filled rows")
++        self.clear()
++        for index, gate in enumerate(gates):
++            gate.register_forward_hook(partial(self._select, index))
++
++    def clear(self):
++        self._routes = None
++        self._seen = set()
++
++    def prepare(self, micro_batch, pad_size):
++        """Keep the current packed routes alive through the matching backward."""
++        self.clear()
++        routes = micro_batch.get("routed_experts")
++        if routes is None:
++            raise RuntimeError("Missing rollout routes. Enable rollout.enable_rollout_routing_replay.")
++        ids = micro_batch["input_ids"]
++        if routes.is_nested:
++            if not torch.equal(routes.offsets(), ids.offsets()):
++                raise ValueError("Qwen4 R3 route offsets do not match packed input_ids")
++            routes = routes.values()
++        expected = (ids.values().numel(), self.layer_count, self.top_k)
++        if routes.shape != expected or routes.dtype not in (torch.uint8, torch.int16, torch.int32, torch.int64):
++            raise ValueError(f"Qwen4 R3 expected integer routes {expected}, got {routes.shape} {routes.dtype}")
++        # The agent zero-fills the final unobserved token. Static packing adds a suffix.
++        if pad_size:
++            routes = torch.nn.functional.pad(routes, (0, 0, 0, 0, 0, pad_size))
++        self._routes = routes.long()
++
++    def validate_replay(self):
++        if len(self._seen) != self.layer_count:
++            missing = sorted(set(range(self.layer_count)) - self._seen)
++            raise RuntimeError(f"Qwen4 R3 missed decoder gates {missing}")
++
++    def _select(self, index, gate, inputs, output):
++        if self._routes is None:
++            return None
++        logits, weights, native_ids = output
++        targets = self._routes[:, index]
++        if targets.shape != native_ids.shape:
++            raise ValueError(f"Qwen4 R3 gate {index} expected {targets.shape}, got {native_ids.shape}")
++        self._seen.add(index)
++        missing = (targets == 0).all(dim=-1, keepdim=True) | (targets < 0).any(dim=-1, keepdim=True)
++        ids = torch.where(missing, native_ids, targets)
++        if gate.norm_topk_prob:
++            # Gathering after a full softmax can underflow every replayed expert to zero.
++            selected = torch.softmax(logits.gather(-1, ids), dim=-1, dtype=torch.float32)
++        else:
++            selected = torch.softmax(logits, dim=-1, dtype=torch.float32).gather(-1, ids)
++        return logits, selected.to(weights.dtype), ids
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index c66b24140eca03ba88d03de1a3308d1c4d22e9fc..5bac2ba10fbf3c5b801788744b935fbbafb1827e 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -264,6 +264,14 @@ class FSDPEngine(BaseEngine):
+
+         self.use_ulysses_sp = self.ulysses_sequence_parallel_size > 1
+
++    def _init_language_model(self, model_cls, torch_dtype):
++        return model_cls.from_pretrained(
++            pretrained_model_name_or_path=self.model_config.local_path,
++            torch_dtype=torch_dtype,
++            config=self.model_config.hf_config,
++            trust_remote_code=self.model_config.trust_remote_code,
++        )
++
+     def _build_module(self):
+         from verl.utils.tensor.model import get_hf_auto_model_class
+         from verl.utils.tensor.torch_dtypes import PrecisionType
+@@ -286,12 +294,7 @@ class FSDPEngine(BaseEngine):
+             if self.model_config.model_type == "language_model":
+                 auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
+
+-                module = auto_class.from_pretrained(
+-                    pretrained_model_name_or_path=self.model_config.local_path,
+-                    torch_dtype=torch_dtype,
+-                    config=self.model_config.hf_config,
+-                    trust_remote_code=self.model_config.trust_remote_code,
+-                )
++                module = self._init_language_model(auto_class, torch_dtype)
+
+                 # Strip sub-modules listed in _verl_strip_modules (e.g.
+                 # talker / code2wav for Qwen3-Omni Thinker-only training).
+@@ -1027,18 +1030,21 @@ class FSDPEngine(BaseEngine):
+             per_tensor_param = params.items()
+         else:
+             device = get_device_id()  # used when fsdp2 set cpu_offload_policy
+-            per_tensor_param = (
+-                (
+-                    name,
+-                    param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param,
+-                )
+-                for name, param in params.items()
+-            )
++
++            def iter_weights():
++                for name, param in params.items():
++                    yield from self._export_weight(name, param, device)
++
++            per_tensor_param = iter_weights()
+             per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
+
+         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
+         return per_tensor_param, peft_config_dict
+
++    def _export_weight(self, name, param, device):
++        """Allow backends to stream oversized parameters before DTensor materialization."""
++        yield name, param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param
++
+     def _merged_lora_per_tensor_param(self):
+         """Stream merged (base + LoRA) weights for rollout weight sync.
+
+diff --git a/verl/workers/engine/fsdp/utils/fsdp_utils.py b/verl/workers/engine/fsdp/utils/fsdp_utils.py
+index 379a3993f000714cc3558f18bb7ee06df37aa7d7..32ac6ac19661f9388c70f79ee433b47c7aeaa7e7 100644
+--- a/verl/workers/engine/fsdp/utils/fsdp_utils.py
++++ b/verl/workers/engine/fsdp/utils/fsdp_utils.py
+@@ -477,7 +477,9 @@ def get_fsdp_full_state_dict(model: torch.nn.Module, offload_to_cpu: bool = True
+         raise NotImplementedError(f"Unknown FSDP version {fsdp_version}")
+
+
+-def fsdp2_load_full_state_dict(model: torch.nn.Module, full_state: dict, device_mesh=None, cpu_offload=None):
++def fsdp2_load_full_state_dict(
++    model: torch.nn.Module, full_state: dict, device_mesh=None, cpu_offload=None, *, state_dict_loader=None
++):
+     """
+     Loads the full state dict (could be only on rank 0) into the sharded model. This is done by broadcasting the
+     parameters from rank 0 to all other ranks. This function modifies the model in-place.
+@@ -485,6 +487,7 @@ def fsdp2_load_full_state_dict(model: torch.nn.Module, full_state: dict, device_
+     Args:
+         model (`torch.nn.Module`): The model to load the state dict into
+         full_state (`dict`): The full state dict to load, can only be on rank 0
++        state_dict_loader: Optional callable(model, full_state, options=options).
+     """
+
+     from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
+@@ -497,7 +500,10 @@ def fsdp2_load_full_state_dict(model: torch.nn.Module, full_state: dict, device_
+
+     cpu_offload = cpu_offload is not None
+     options = StateDictOptions(full_state_dict=True, cpu_offload=cpu_offload, broadcast_from_rank0=True)
+-    set_model_state_dict(model, full_state, options=options)
++    if state_dict_loader is None:
++        set_model_state_dict(model, full_state, options=options)
++    else:
++        state_dict_loader(model, full_state, options=options)
+
+     # rotary_emb is not in state_dict, so we need to broadcast it manually
+     # Sort by name to ensure deterministic order across ranks. FSDP2 can return
+diff --git a/verl/workers/rollout/qwen4_r3.py b/verl/workers/rollout/qwen4_r3.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b7bfef350995bea929ffb8182fd6949fc7b0e896
+--- /dev/null
++++ b/verl/workers/rollout/qwen4_r3.py
+@@ -0,0 +1,38 @@
++# Copyright 2024 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Qwen4 source-build compatibility and raw vLLM route validation."""
++
++import numpy as np
++
++
++def supports_qwen4_r3_build(version, hf_config, engine_args_cls):
++    """Older numbered development builds need the KV-group-aware AuxOutput API."""
++    if getattr(hf_config, "model_type", None) != "qwen4_moe" or not version.is_devrelease:
++        return False
++    fields = getattr(engine_args_cls, "__dataclass_fields__", {})
++    return "enable_return_routed_experts" in fields and "aux_output_config" in fields
++
++
++def validate_qwen4_routes(routes, text_config, prompt_ids, response_len):
++    """Check the expanded VLM input positions before the agent loop pads the final token."""
++    if prompt_ids is None or not isinstance(routes, np.ndarray) or routes.dtype.kind not in "iu":
++        raise ValueError("Qwen4 R3 needs expanded prompt IDs and integer routed_experts from vLLM")
++    expected = (len(prompt_ids) + response_len - 1, text_config.num_hidden_layers, text_config.num_experts_per_tok)
++    if routes.shape != expected or not routes.size:
++        raise ValueError(f"Qwen4 R3 expected {expected} routed_experts, received {routes.shape}")
++    if routes.min() < 0 or routes.max() >= text_config.num_experts:
++        raise ValueError("Qwen4 R3 expert IDs out of range")
++    ordered = np.sort(routes, axis=-1)
++    if np.any(ordered[..., 1:] == ordered[..., :-1]):
++        raise ValueError("Qwen4 R3 received duplicate or unrecorded experts in active token rows")
+diff --git a/verl/workers/rollout/utils.py b/verl/workers/rollout/utils.py
+index 34ee2d80ddae533f00358ec921eb4f60e55d86be..ef5d893f838a1f1f3e1f8cfa35394193da10eaff 100644
+--- a/verl/workers/rollout/utils.py
++++ b/verl/workers/rollout/utils.py
+@@ -113,7 +113,7 @@ def dedup_image_tokens(prompt_ids: list[int], processor, *, preserve_image_bound
+     ```
+     """
+     match processor.__class__.__name__:
+-        case "Qwen2VLProcessor" | "Qwen2_5_VLProcessor" | "Qwen3VLProcessor":
++        case "Qwen2VLProcessor" | "Qwen2_5_VLProcessor" | "Qwen3VLProcessor" | "Qwen4VLProcessor":
+             prompt_ids = np.array(prompt_ids)
+             mask = np.ones(len(prompt_ids), dtype=bool)
+             is_value = (prompt_ids == processor.image_token_id) | (prompt_ids == processor.video_token_id)
+diff --git a/verl/workers/rollout/vllm/patch/model_patch.py b/verl/workers/rollout/vllm/patch/model_patch.py
+index de85dc757f879220a9ab608c03c5793cb02be20b..593e799e6e3e05522b2241ac79dc301bbb2ebf05 100644
+--- a/verl/workers/rollout/vllm/patch/model_patch.py
++++ b/verl/workers/rollout/vllm/patch/model_patch.py
+@@ -178,7 +178,9 @@ def patch_vllm_moe_model_weight_loader(model):
+
+
+ # https://github.com/vllm-project/vllm/issues/13175
+-def monkey_patch_compute_logits(model, vocab_size: int, banned_token_ids: Optional[list[int]] = None):
++def monkey_patch_compute_logits(
++    model, vocab_size: int, banned_token_ids: Optional[list[int]] = None, *, check_fp32: bool = False
++):
+     """Mask the tokens the sampler must never pick.
+
+     Beyond the out-of-vocabulary tail, `banned_token_ids` covers tokens that live *inside* the
+@@ -198,6 +200,8 @@ def monkey_patch_compute_logits(model, vocab_size: int, banned_token_ids: Option
+         nonlocal banned_index
+
+         logits = original_compute_logits(*args, **kwargs)
++        if check_fp32 and logits.dtype != torch.float32:
++            raise RuntimeError(f"Qwen4 FP32 rollout returned {logits.dtype} logits")
+         logits[..., vocab_size:] = float("-inf")
+         if banned_index is not None:
+             if banned_index.device != logits.device:
+diff --git a/verl/workers/rollout/vllm/utils/vllm_utils.py b/verl/workers/rollout/vllm/utils/vllm_utils.py
+index e390b187dcf9fd98a3d064d07a9c0ab348ea7cc8..62f4d2d9e470326f97745ae637a7f058960a8a49 100644
+--- a/verl/workers/rollout/vllm/utils/vllm_utils.py
++++ b/verl/workers/rollout/vllm/utils/vllm_utils.py
+@@ -307,9 +307,16 @@ class vLLMColocateWorkerExtension:
+                 yield self._get_drafter_model(), draft_cfg
+
+     def monkey_patch_model(self, vocab_size: int, banned_token_ids: Optional[list[int]] = None):
++        config = self.model_runner.vllm_config.model_config
++        check_fp32 = (
++            getattr(config.hf_config, "model_type", None) == "qwen4_moe"
++            and getattr(config, "head_dtype", None) == torch.float32
++        )
+         for model in self._iter_all_models():
+-            # patch compute_logits to avoid sampling OOV and other illegal tokens
+-            monkey_patch_compute_logits(model, vocab_size, banned_token_ids)
++            # A draft model can have its own projection precision.
++            monkey_patch_compute_logits(
++                model, vocab_size, banned_token_ids, check_fp32=check_fp32 and model is self.model_runner.model
++            )
+             # patch weight loader to support MoE model
+             patch_vllm_moe_model_weight_loader(model)
+         if self._nvfp4_per_token_config is not None:
+diff --git a/verl/workers/rollout/vllm/vllm_async_server.py b/verl/workers/rollout/vllm/vllm_async_server.py
+index 541fb8169d4f35bbe04101e615ff8f9cb2f52ff2..1f99c5bce0947861f0ca10040901057758895b68 100644
+--- a/verl/workers/rollout/vllm/vllm_async_server.py
++++ b/verl/workers/rollout/vllm/vllm_async_server.py
+@@ -25,6 +25,7 @@ from pprint import pprint
+ from typing import Any, Callable, Optional
+
+ import ray
++import torch
+ import vllm.entrypoints.cli.serve
+ from packaging import version
+ from ray.actor import ActorHandle
+@@ -60,6 +61,7 @@ from verl.utils.profiler import (
+ )
+ from verl.utils.tokenizer import normalize_token_ids
+ from verl.workers.config import HFModelConfig, RolloutConfig
++from verl.workers.rollout.qwen4_r3 import supports_qwen4_r3_build, validate_qwen4_routes
+ from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
+ from verl.workers.rollout.utils import (
+     dedup_image_tokens,
+@@ -234,6 +236,7 @@ class vLLMHttpServer:
+         # vLLM's pause stops requests being scheduled but still accepts them, and a request
+         # admitted after the pause is invisible to the drain's liveness check.
+         self._submission_paused = False
++        self._qwen4_reload_incomplete = False
+         self._admitting = 0
+         self._resume_event = asyncio.Event()
+         self._resume_event.set()
+@@ -318,6 +321,16 @@ class vLLMHttpServer:
+         args: tuple = (),
+         kwargs: dict[str, Any] | None = None,
+     ):
++        # IPC applies PLE shards in place. An aborted base sync must block new
++        # requests until all workers finish a full reload. Adapter updates cannot repair it.
++        base_reload = (
++            method == "update_weights_from_ipc"
++            and getattr(self.model_config.hf_config, "model_type", None) == "qwen4_moe"
++            and not (kwargs and kwargs.get("peft_config") and kwargs.get("base_sync_done"))
++        )
++        if base_reload:
++            self._qwen4_reload_incomplete = True
++
+         engine_core = getattr(self.engine, "engine_core", None)
+         core_engines = getattr(engine_core, "core_engines", None)
+         if core_engines and len(core_engines) > 1 and hasattr(engine_core, "call_utility_all_async"):
+@@ -326,13 +339,12 @@ class vLLMHttpServer:
+             # Flatten every managed DP EngineCore's per-worker results in DP rank order so
+             # callers (e.g. ServerAdapter.get_weight_ownership) see all DP * TP * PP workers.
+             per_engine = await engine_core.call_utility_all_async("collective_rpc", method, timeout, args, kwargs)
+-            return [item for engine_results in per_engine for item in engine_results]
+-        return await self.engine.collective_rpc(
+-            method=method,
+-            timeout=timeout,
+-            args=args,
+-            kwargs=kwargs,
+-        )
++            results = [item for engine_results in per_engine for item in engine_results]
++        else:
++            results = await self.engine.collective_rpc(method=method, timeout=timeout, args=args, kwargs=kwargs)
++        if base_reload:
++            self._qwen4_reload_incomplete = False
++        return results
+
+     async def init_weight_transfer_engine(self, init_info: dict[str, Any]):
+         """Initialize vLLM's native weight transfer engine across all workers."""
+@@ -567,7 +579,9 @@ class vLLMHttpServer:
+             # releases either lack the feature or under-size the routed-experts host
+             # buffer and crash with an IndexError. Fail fast with an actionable message
+             # instead of surfacing an opaque runtime error deep inside vLLM.
+-            if _VLLM_VERSION < version.parse("0.22.0"):
++            if _VLLM_VERSION < version.parse("0.22.0") and not supports_qwen4_r3_build(
++                _VLLM_VERSION, self.model_config.hf_config, AsyncEngineArgs
++            ):
+                 raise RuntimeError(
+                     "rollout.enable_rollout_routing_replay=True requires vLLM >= 0.22.0 "
+                     f"(installed: {vllm.__version__}). Upgrade vLLM (e.g. `pip install -U "
+@@ -609,6 +623,13 @@ class vLLMHttpServer:
+         engine_args = AsyncEngineArgs.from_cli_args(args)
+         usage_context = UsageContext.OPENAI_API_SERVER
+         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
++        if (
++            getattr(self.model_config.hf_config, "model_type", None) == "qwen4_moe"
++            and self.config.enable_rollout_routing_replay
++            and self.model_config.override_config.get("head_dtype") == "float32"
++            and getattr(vllm_config.model_config, "head_dtype", None) != torch.float32
++        ):
++            raise RuntimeError("Qwen4 FP32 head requires rollout.engine_kwargs.vllm.hf_overrides.head_dtype=float32")
+         vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
+         if self._placement_group is not None and vllm_config.parallel_config.distributed_executor_backend == "ray":
+             vllm_config.parallel_config.placement_group = self._placement_group
+@@ -795,6 +816,7 @@ class vLLMHttpServer:
+             warned_signatures=budget_warnings,
+         )
+         self._topk_budget_warnings = budget_warnings
++        actor_prompt_ids = prompt_ids
+         prompt_ids = dedup_image_tokens(prompt_ids, self.model_config.processor)
+         multi_modal_data = {}
+         if image_data is not None:
+@@ -900,6 +922,16 @@ class vLLMHttpServer:
+         routed_experts = None
+         if self.config.enable_rollout_routing_replay:
+             routed_experts = final_res.outputs[0].routed_experts
++            if (
++                getattr(self.model_config.hf_config, "model_type", None) == "qwen4_moe"
++                and final_res.outputs[0].finish_reason != "abort"
++                and len(token_ids) > 0
++            ):
++                validate_qwen4_routes(
++                    routed_experts, self.model_config.hf_config.text_config, final_res.prompt_token_ids, len(token_ids)
++                )
++                if list(final_res.prompt_token_ids) != list(actor_prompt_ids):
++                    raise ValueError("Qwen4 R3 prompt IDs changed during vLLM multimodal expansion")
+
+         # Determine stop reason from finish_reason
+         finish_reason = final_res.outputs[0].finish_reason
+@@ -1406,6 +1438,8 @@ class vLLMHttpServer:
+                 )
+             logger.debug("parking request %s until weight sync completes", request_id)
+             await self._resume_event.wait()
++        if self._qwen4_reload_incomplete:
++            raise RuntimeError("Qwen4 weight sync incomplete. Reload all base weights before serving requests.")
+         # No await between the final gate check and the bump: on the actor's single event loop
+         # that keeps "gate closed and _admitting == 0" from being observed mid-admission.
+         self._admitting += 1
