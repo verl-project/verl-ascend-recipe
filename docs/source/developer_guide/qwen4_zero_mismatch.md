@@ -1,5 +1,44 @@
 # Qwen4-35B-A3B rollout on Ascend A5
 
+## Current rollout implementation
+
+[vLLM #75272](https://github.com/vllm-project/vllm/pull/75272) aligns
+[prefill chunks](https://github.com/vllm-project/vllm/blob/5d5b545ff0ab581cf44b87b397a02554b0aec88d/vllm/v1/core/sched/scheduler.py#L512)
+and separates graph capture for long and dense decode batches.
+[vLLM Ascend #26825](https://github.com/vllm-project/vllm-ascend/pull/26825)
+matches [sparse attention ordering](https://github.com/vllm-project/vllm-ascend/blob/0fbbc6d9b28dab06a07de16a6165c1acbf80421d/vllm_ascend/models/qwen4_exp/qsa.py#L1271-L1298)
+and [recurrent prefill](https://github.com/vllm-project/vllm-ascend/blob/0fbbc6d9b28dab06a07de16a6165c1acbf80421d/vllm_ascend/attention/gdn.py#L1217)
+to the actor. Use [verl #9332](https://github.com/verl-project/verl/pull/9332)
+and [FSDPTurbo !605](https://gitcode.com/Ascend/FSDPTurbo/merge_requests/605)
+for rescoring.
+
+The four main-based drafts use `QWEN4_RL_ALIGNMENT=1` in every worker.
+They still need joint validation. The measurements below come from the
+original experiments and do not certify the port. Keep all four revisions
+and the [recipe helpers](https://github.com/verl-project/verl-ascend-recipe/tree/24f700255fdc61dac729b933f7e6995882f0c140/Qwen4-35B-A3B/alignment) together.
+
+## Fixed-length rollout comparison
+
+BF16, tensor parallelism 4, 1,024 input tokens and 2,048 generated tokens
+per request, ignoring EOS. Each group of four cards ran both variants.
+The table averages three measured batches per group after warmup, six per
+variant. Change is elapsed time relative to native before rounding.
+Positive values mean slower generation.
+
+| Concurrent requests | Native (s/batch) | Aligned (s/batch) | Change |
+| ---: | ---: | ---: | ---: |
+| 32 | 30.189 | 30.355 | +0.55% |
+| 40 | 34.373 | 33.943 | -1.25% |
+| 64 | 36.830 | 37.209 | +1.03% |
+
+In a separate GSM8K run with a 128-token cap, generation averaged 4.695 s
+per step for native and 2.196 s for aligned across all 200 steps. Variable
+response lengths and different stack revisions prevent attributing this
+difference to a single kernel. The 8,192-token input results below belong
+to the earlier stack.
+
+## Historical 50-step rollout
+
 Qwen4 achieved bitwise agreement between rollout and old-policy recomputation
 over 50 training steps. All 6,357,616 valid response tokens had identical
 FP32 log probabilities.
@@ -24,7 +63,7 @@ Against snapshot `1ae6be46`, 4,393 of 4,393 vLLM files and 1,903 of 1,907
 vLLM Ascend files matched exactly. Four files replace private paths with
 placeholders. The four review revisions have not been retrained together.
 
-## Rollout throughput
+### Historical rollout throughput
 
 The fixed-length benchmark measures output tokens per second at each
 input length, output length and request concurrency. Change is relative
