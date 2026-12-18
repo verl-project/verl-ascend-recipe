@@ -2,7 +2,7 @@
 
 ## 构建镜像
 
-在仓库根目录执行。`BASE_IMAGE` 指向已有的 ARM64 openEuler 24.03 训练开发镜像，建议指定不可变摘要。需预装 Python 3.12、PyTorch 2.13.0+cpu、torch-npu 2.13.0.post1、Transformers 5.26.0、CANN、ATB、Git、编译工具链、四仓构建依赖和[运行时依赖](../scripts/check_environment.py)。本地输出标签仅用于本次构建。
+在仓库根目录执行。`BASE_IMAGE` 指向已有的 ARM64 openEuler 24.03 训练开发镜像，建议指定不可变摘要。需预装 Python 3.12、PyTorch 2.13.0+cpu、torch-npu 2.13.0.post1、Transformers 5.26.0、CANN、ATB、Git、编译工具链、四仓构建依赖和[运行时依赖](https://github.com/wangx700/Transmission-Transfer-Station/blob/de55b41d1870774f9a89194effb334d1b15c815e/模型档案/qwen4/train-inference-consistency/grpo-tools/check_environment.py)。本地输出标签仅用于本次构建。
 
 ```bash
 cd Qwen4-35B-A3B || exit 1
@@ -15,7 +15,7 @@ DOCKER_BUILDKIT=1 docker build \
     -t "$IMAGE" .
 ```
 
-[Dockerfile](Dockerfile.qwen4_35b_a3b.950.openeuler24.03.rl) 通过 [prepare.sh](../scripts/prepare.sh) 按[版本清单](../REQUIRED_VERL.txt) 从 GitHub 和 GitCode 获取基线，应用 [patch/](../patch/) 中的四份补丁。逐仓核对补丁后的 Git 树，通过后依次安装 vLLM、vLLM-Ascend、verl 和 FSDPTurbo，并编译 TextGR 分块扩展。MindSpeed-Ops 仅导入 Python 源码。
+[Dockerfile](Dockerfile.qwen4_35b_a3b.950.openeuler24.03.rl) 按[版本清单](../REQUIRED_VERL.txt) 从 GitHub 和 GitCode 获取基线，应用 [patch/](../patch/) 中的四份补丁。逐仓核对补丁后的 Git 树，通过后依次安装 vLLM、vLLM-Ascend、verl 和 FSDPTurbo，并编译 TextGR 分块扩展。MindSpeed-Ops 仅导入 Python 源码。
 
 ## 启动容器
 
@@ -64,7 +64,24 @@ cd /opt/qwen4/recipe
 source /usr/local/Ascend/cann/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
 source "$SRC/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer/bin/set_env.bash"
-python3 scripts/check_environment.py "$SRC"
+python3 - <<'PY'
+from importlib import import_module
+from pathlib import Path
+import os
+
+for name, project in (("verl", "verl"), ("fsdp_turbo", "FSDPTurbo"),
+                      ("vllm", "vllm"), ("vllm_ascend", "vllm-ascend")):
+    module = import_module(f"{name}.qwen4_alignment")
+    source = Path(module.__file__).resolve()
+    if not source.is_relative_to(Path(os.environ["SRC"]) / project):
+        raise RuntimeError(f"Unexpected source for {name} at {source}")
+    print(name, source)
+from vllm.qwen4_alignment import state
+from vllm_ascend.qwen4_alignment import state as backend
+assert state.scheduler_spans is backend.scheduler_spans
+for name in ("fsdp_turbo", "vllm_ascend"):
+    print(import_module(f"{name}.qwen4_alignment.q4_textgr_chunks").forward)
+PY
 ```
 
 检查通过后从 [准备 DAPO](../README.md#准备-dapo) 继续。请将 `OUT` 指向`/opt/qwen4/runs`下的新子目录，保留逐步日志和一致性证据。

@@ -1,12 +1,60 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export QWEN4_RL_ALIGNMENT=1
+if [[ ${1:-} == --prepare-data ]]; then
+    shift
+    exec python3 - "$@" <<'PY'
+"""Reserve the last 30 DAPO IDs for a final independent logprob probe."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+
+def train_rows(path):
+    import pyarrow.parquet as pq
+
+    unique = {}
+    for batch in pq.ParquetFile(path).iter_batches(batch_size=8192):
+        for row in batch.to_pylist():
+            key = row["extra_info"]["index"]
+            if row["data_source"] != "math_dapo" or not str(row["reward_model"]["ground_truth"]).strip():
+                raise ValueError(f"Invalid DAPO training example {key}")
+            row["extra_info"] = {"index": key, "question_id": key}
+            if unique.setdefault(key, row) != row:
+                raise ValueError(f"Conflicting training rows for ID {key}")
+    if len(unique) != 17917:
+        raise ValueError(f"Expected 17917 unique DAPO IDs but got {len(unique)}")
+    return list(unique.values())
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("dapo_parquet", type=Path)
+    parser.add_argument("out_dir", type=Path)
+    args = parser.parse_args()
+    train = train_rows(args.dapo_parquet)
+    train, probe = train[:-30], train[-30:]
+    args.out_dir.mkdir(parents=True, exist_ok=False)
+    for name, rows in [("dapo_train", train), ("dapo_probe", probe)]:
+        path = args.out_dir / f"{name}.jsonl"
+        with path.open("x", encoding="utf-8", newline="\n") as out:
+            for row in rows:
+                print(json.dumps(row, ensure_ascii=False), file=out)
+        print(path.name, len(rows), hashlib.sha256(path.read_bytes()).hexdigest())
+
+
+if __name__ == "__main__":
+    main()
+PY
+fi
+
 dry_run=0
 if [[ ${1:-} == --dry-run ]]; then
     dry_run=1
     shift
 fi
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
 : "${MODEL_PATH:?Set MODEL_PATH to the BF16 checkpoint directory}"
 : "${TRAIN_FILE:?Set TRAIN_FILE to the DAPO training file}"
 : "${PROBE_FILE:?Set PROBE_FILE to the held-out DAPO probe file}"
@@ -17,8 +65,6 @@ export HF_DEACTIVATE_ASYNC_LOAD=1 USE_HUB_KERNELS=0 VLLM_BATCH_INVARIANT=0
 export OMP_NUM_THREADS=1 PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
 export VLLM_ASCEND_ENABLE_NZ=0 VLLM_ASCEND_ENABLE_FLASHCOMM1=0 HCCL_BUFFSIZE=1024
 export RAY_DEDUP_LOGS=0 PYTHONUNBUFFERED=1
-(( dry_run )) || [[ -f "$ROOT/runtime/q4_textgr_chunks/q4_textgr_chunks.so" ]] || python3 "$ROOT/scripts/build_textgr_chunks.py" "$ROOT"
-export PYTHONPATH="$ROOT/alignment:$ROOT/runtime/q4_textgr_chunks:${PYTHONPATH:-}"
 OUT=${OUT:-"$PWD/runs/$(date +%Y%m%d-%H%M%S)-$$"}
 OUT=$(realpath -m "$OUT")
 export LOG_DIR="$OUT/logs" Q4_POLICY_STEPS="${TOTAL_TRAINING_STEPS:-80}" Q4_EXACT_EVIDENCE="$OUT/evidence"
@@ -263,7 +309,7 @@ cmd=(python3 -m verl.trainer.main_ppo \
     '+ray_kwargs.ray_init.runtime_env.env_vars.QWEN4_RL_ALIGNMENT="1"' \
     "+ray_kwargs.ray_init.runtime_env.env_vars.Q4_EXACT_EVIDENCE=$Q4_EXACT_EVIDENCE" \
     "+ray_kwargs.ray_init.runtime_env.env_vars.Q4_POLICY_STEPS=\"$Q4_POLICY_STEPS\"" \
-    "+ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH=\"$PYTHONPATH\"" \
+    "+ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH=\"${PYTHONPATH:-}\"" \
     "$@")
 if (( dry_run )); then
     printf '%q ' "${cmd[@]}"

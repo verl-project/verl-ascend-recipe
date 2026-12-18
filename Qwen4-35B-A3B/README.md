@@ -10,48 +10,23 @@
 
 | 组件与评审 | 文件数 | 上游基线 | 评审提交与补丁 | 负责的功能 |
 | --- | ---: | --- | --- | --- |
-| [vllm #75272](https://github.com/vllm-project/vllm/pull/75272) | 4 | `bc3fd8af` | [`5d5b545f`](patch/vllm.patch) | 预填充调度、图选择与四路归约 |
-| [vllm-ascend #26825](https://github.com/vllm-project/vllm-ascend/pull/26825) | 10 | `72a3fb8b` | [`0fbbc6d9`](patch/vllm_ascend.patch) | 稀疏注意力、门控递推与图元数据 |
-| [verl #9332](https://github.com/verl-project/verl/pull/9332) | 20 | `7335a578` | [`d41958e1`](patch/verl.patch) | PLE 分片加载、独立评分与权重发布审计 |
-| [FSDPTurbo #605](https://gitcode.com/Ascend/FSDPTurbo/merge_requests/605) | 4 | `76ae2375` | [`6fab45e8`](patch/fsdp_turbo.patch) | 专家分发与可求导前向 |
+| [vllm #75272](https://github.com/vllm-project/vllm/pull/75272) | 12 | `bc3fd8af` | [`ae533b49`](patch/vllm.patch) | 预填充调度、图选择与四路归约 |
+| [vllm-ascend #26825](https://github.com/vllm-project/vllm-ascend/pull/26825) | 32 | `72a3fb8b` | [`988d7dac`](patch/vllm_ascend.patch) | 稀疏注意力、门控递推与图元数据 |
+| [verl #9332](https://github.com/verl-project/verl/pull/9332) | 27 | `7335a578` | [`f65e2606`](patch/verl.patch) | PLE 分片加载、独立评分与权重发布审计 |
+| [FSDPTurbo #605](https://gitcode.com/Ascend/FSDPTurbo/merge_requests/605) | 39 | `76ae2375` | [`2d17840f`](patch/fsdp_turbo.patch) | 专家分发与可求导前向 |
 
-MindSpeed-Ops 固定为 `ad91dee6`，仅通过 Python 源码导入。训练入口在启动前为主进程和 Ray 工作进程设置 `QWEN4_RL_ALIGNMENT=1`。保留本目录的 `alignment/` 和本地编译的分块算子。
+MindSpeed-Ops 固定为 `ad91dee6`，仅通过 Python 源码导入。训练入口在启动前为主进程和 Ray 工作进程设置 `QWEN4_RL_ALIGNMENT=1`。四仓通过各自包中的 `qwen4_alignment` 导入实现。vLLM 负责调度和图选择，vLLM-Ascend 读取同一份调度状态，FSDPTurbo 独立维护训练侧状态，verl 负责评分与发布审计。FSDPTurbo 和 vLLM-Ascend 各自携带 TextGR 分块扩展源码。安装各评审分支时无需额外检出 Recipe 的 Python 模块。
 
 ## 准备环境
 
-可按 [镜像构建指南](docker/README.md) 准备环境，或直接执行本节的源码安装步骤。
-
-使用 Python 3.12、`torch==2.13.0+cpu`、`torch-npu==2.13.0.post1`、`transformers==5.26.0`，以及匹配的 CANN、fla_npu、cann_ops_transformer 与 Triton Ascend。先按相应版本的安装指南配置 CANN 和 ATB，再执行以下命令。两个 vLLM 仓库需要完成编译和安装，单独复制 Python 文件无法提供自定义算子。
-
-```bash
-cd Qwen4-35B-A3B
-export RECIPE="$PWD"
-export SRC="$PWD/../qwen4-sources"
-bash scripts/prepare.sh "$SRC"
-source /usr/local/Ascend/cann/set_env.sh
-source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
-# 使用已满足下述依赖的独立环境，保持固定的 torch 与 torch-npu 版本。
-export QWEN4_RL_ALIGNMENT=1
-export SOC_VERSION=ascend950dt_9582
-VLLM_TARGET_DEVICE=empty python3 -m pip install --no-deps --no-build-isolation -e "$SRC/vllm"
-VLLM_BATCH_INVARIANT=1 COMPILE_CUSTOM_KERNELS=1 python3 -m pip install --no-deps --no-build-isolation -e "$SRC/vllm-ascend"
-python3 -m pip install --no-deps --no-build-isolation -e "$SRC/verl" -e "$SRC/FSDPTurbo"
-source "$SRC/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer/bin/set_env.bash"
-export PYTHONPATH="$RECIPE/alignment:$RECIPE/runtime/q4_textgr_chunks:$SRC/verl:$SRC/FSDPTurbo:$SRC/vllm-ascend:$SRC/vllm:$SRC/MindSpeed-Ops:${PYTHONPATH:-}"
-python3 scripts/build_textgr_chunks.py "$RECIPE"
-python3 scripts/check_environment.py "$SRC"
-```
-
-`prepare.sh` 创建新的源码目录，核对完整基线提交，应用四份补丁并校验结果与评审的 Git 树一致，校验失败时退出。扩展 `q4_textgr_chunks` 在本地编译，训练入口将其和 [alignment](alignment) 加入工作进程的导入路径。扩展只负责按约定的分块调用文本门控残差算子。
-
-复验使用 CANN 9.3、已编译的 vLLM-Ascend 扩展及配套的自定义算子。上面的编辑安装命令适用于已具备编译依赖的环境。若已有同一源代码和二进制接口的扩展，可以复用。检查脚本列出验证时的库版本，包括 `flash-linear-attention-npu-a5`、`cann-ops-transformer`、`triton-ascend` 和 `TransferQueue`，并检查实际导入位置。MindSpeed-OPS 只需要 Python 源码。
+按[镜像构建与启动指南](docker/README.md) 准备环境，进入容器后从 `/opt/qwen4/recipe` 执行后续命令。镜像内已应用四份补丁并预编译两个 TextGR 扩展。直接安装已含改动的四个评审提交时请跳过补丁步骤，未预编译的扩展首次导入时使用 PyTorch 扩展缓存构建，需配套 CANN 头文件、编译器和 Ninja。
 
 ## 准备 DAPO
 
 训练集为 DAPO-Math-17k，使用数据快照 `65877096c24ffa7abc4e4fa5edb95cf3413a5674` 中含有 `data_source=math_dapo`、`prompt`、`reward_model.ground_truth` 和 `extra_info.index` 的训练 Parquet 文件。数据清单记录的源文件 SHA-256 为 `534375d6bb8630d22ab46a56e11f2ffec1d288d8f7d04099bc82d68948705941`。将 `DAPO_PARQUET` 设为本地文件路径。按题号去重后共 17,917 题。脚本保持原始顺序，将末尾 30 个题号单独留给末次策略的独立评分，其余 17,887 条用于构建训练集。分词后按 1,024 的提示上限过滤，关闭随机打乱。
 
 ```bash
-python3 scripts/prepare_data.py "$DAPO_PARQUET" "$PWD/data"
+bash examples/run_qwen4_35b_a3b_fsdp_turbo.sh --prepare-data "$DAPO_PARQUET" "$PWD/data"
 export TRAIN_FILE="$PWD/data/dapo_train.jsonl"
 export PROBE_FILE="$PWD/data/dapo_probe.jsonl"
 ```
@@ -64,17 +39,13 @@ export PROBE_FILE="$PWD/data/dapo_probe.jsonl"
 export MODEL_PATH=/path/to/Qwen4-35B-A3B
 # 仅检查文件、模型类型、并行参数并打印命令。正式运行前可先用独立输出目录跑两步。
 TOTAL_TRAINING_STEPS=2 bash examples/run_qwen4_35b_a3b_fsdp_turbo.sh --dry-run
-OUT="$PWD/runs/smoke" TOTAL_TRAINING_STEPS=2 bash examples/run_qwen4_35b_a3b_fsdp_turbo.sh
-export OUT="$PWD/runs/dapo-80"
+OUT="/opt/qwen4/runs/smoke" TOTAL_TRAINING_STEPS=2 bash examples/run_qwen4_35b_a3b_fsdp_turbo.sh
+export OUT="/opt/qwen4/runs/dapo-80"
 TOTAL_TRAINING_STEPS=80 \
     bash examples/run_qwen4_35b_a3b_fsdp_turbo.sh
-python3 scripts/metrics.py "$OUT"
-python3 scripts/audit_run.py "$OUT" 80 "$OUT/audit.json" --final-policy-probe
-python3 scripts/audit_policy.py "$OUT/evidence" "$OUT/policy.json" --steps 80
-python3 scripts/trend.py "$OUT"
 ```
 
-DAPO 使用 verl 内置奖励。默认关闭验证集评测和检查点保存。训练完成后对留出的 16 条提示做一次独立评分，仅检查最后发布的策略。保留原始证据需要额外存储空间。`audit_run.py` 检查双链路逐位一致性、覆盖率和每一步的梯度。`audit_policy.py` 检查权重发布。`trend.py` 按 10 步汇总训练奖励，改变步数时请同步修改三个脚本的步数参数。
+DAPO 使用 verl 内置奖励。默认关闭验证集评测和检查点保存。训练完成后对留出的 16 条提示做一次独立评分，仅检查最后发布的策略。保留原始证据需要额外存储空间。逐步指标、双链路审计、策略发布检查和训练奖励趋势的命令见[实验分析工具](https://github.com/wangx700/Transmission-Transfer-Station/tree/de55b41d1870774f9a89194effb334d1b15c815e/模型档案/qwen4/train-inference-consistency/grpo-tools)。训练入口独立生成证据，不依赖这些分析工具。
 
 ## 如何核对一致性
 
@@ -90,19 +61,7 @@ DAPO 使用 verl 内置奖励。默认关闭验证集评测和检查点保存。
 
 `timing_s/gen` 是采集生成批次的墙钟耗时。`timing_s/update_actor` 包含带梯度前向、反向和优化器更新。独立评分、参考模型、发布权重分别记录在 `timing_s/old_log_prob`、`timing_s/ref` 和 `timing_s/update_weights`。稳态汇总排除首步及验证步骤。自然生成的长度会变化，需要同时查看有效输出 token 数。
 
-固定负载对照使用 [bench_fixed.py](scripts/bench_fixed.py)。在各自独立的原生环境和配套分支环境运行，每次使用相同四卡。原生环境执行 `unset QWEN4_RL_ALIGNMENT`，候选环境执行 `export QWEN4_RL_ALIGNMENT=1`，还需将 `$RECIPE/alignment` 与 `$RECIPE/runtime/q4_textgr_chunks` 加入 `PYTHONPATH`。
-
-```bash
-# 在原生环境设置 ARM=native，一致性环境设置 ARM=aligned。
-# 第一轮原生用 0–3，一致性用 4–7。第二轮交换卡组，同时修改 GROUP。
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-export GROUP=0   # 4–7 设为 4
-python3 scripts/bench_fixed.py "$OUT/fixed/$ARM-$GROUP" --sizes 32 40 64 --repeat 3
-# 四组结果齐备后执行
-python3 scripts/compare_fixed.py "$OUT/fixed"
-```
-
-该测试固定每个请求输入 1,024、输出 2,048 个 token。仅固定负载测试忽略提前结束标记。每个并发点先预热一轮，核对输入摘要、完成数量和输出长度后比较耗时与吞吐。
+固定负载对照使用[中转站的性能脚本](https://github.com/wangx700/Transmission-Transfer-Station/tree/de55b41d1870774f9a89194effb334d1b15c815e/模型档案/qwen4/train-inference-consistency/grpo-tools)，在独立的原生和配套分支环境中交叉测试。该测试固定每个请求输入 1,024、输出 2,048 个 token。仅固定负载测试忽略提前结束标记。每个并发点先预热一轮，核对输入摘要、完成数量和输出长度后比较耗时与吞吐。
 
 ## 历史实验与新版验收范围
 

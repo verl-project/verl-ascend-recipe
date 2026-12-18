@@ -1,20 +1,32 @@
+diff --git a/setup.py b/setup.py
+index e0fe54de68196588a6cc2c6e52d484099cfd8c2d..c29e8c9b854339064a0be104141369e7c41983ad 100644
+--- a/setup.py
++++ b/setup.py
+@@ -496,6 +496,7 @@ setup(
+     ],
+     packages=find_packages(exclude=("docs", "examples", "tests*", "csrc")),
+     package_data={
++        "vllm_ascend.qwen4_alignment": ["textgr_chunks.cpp"],
+         "vllm_ascend.observability.ms_metrics": ["config/*.yaml"],
+     },
+     python_requires=">=3.10",
 diff --git a/vllm_ascend/attention/gdn.py b/vllm_ascend/attention/gdn.py
-index f5d1ecf711afe2f05b24fe9e7c8f3d16143497c0..5b3d527fd24be35b33e10cc45b7071a10d52e003 100644
+index f5d1ecf711afe2f05b24fe9e7c8f3d16143497c0..aef23e82fa9530dc93333f508ca5d8e66cb93ef6 100644
 --- a/vllm_ascend/attention/gdn.py
 +++ b/vllm_ascend/attention/gdn.py
 @@ -66,6 +66,9 @@ from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
  from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
  from vllm_ascend.utils import npu_stream_switch
- 
+
 +
 +_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
 +
  _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
  _GDN_BA_STREAM: torch.npu.Stream | None = None
- 
+
 @@ -1193,192 +1196,245 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
              core_attn_out_decode = None
- 
+
          # 2.3: Process the remaining part
 -        if attn_metadata.num_prefills > 0:
 -            prefill_query_start_loc = attn_metadata.prefill_query_start_loc
@@ -108,7 +120,7 @@ index f5d1ecf711afe2f05b24fe9e7c8f3d16143497c0..5b3d527fd24be35b33e10cc45b7071a1
 +                    a_non_spec = a_non_spec[num_decode_tokens:]
 +                    b_non_spec = b_non_spec[num_decode_tokens:]
 +
-+                from q4_phase_gdn import packet_forward
++                from vllm_ascend.qwen4_alignment.q4_phase_gdn import packet_forward
 +                core_attn_out_non_spec = packet_forward(
 +                    query_non_spec, key_non_spec, value_non_spec, a_non_spec, b_non_spec,
 +                    prefill_query_start_loc, prefill_state_indices, prefill_has_initial_state,
@@ -420,17 +432,17 @@ index f5d1ecf711afe2f05b24fe9e7c8f3d16143497c0..5b3d527fd24be35b33e10cc45b7071a1
 +                ).unsqueeze(0)
 +            else:
 +                core_attn_out_non_spec, last_recurrent_state = None, None
- 
+
          # 3. Merge core attention output
          if has_spec_decode and core_attn_out_non_spec is not None:
 diff --git a/vllm_ascend/attention/gdn_attn_builder.py b/vllm_ascend/attention/gdn_attn_builder.py
-index 590bf4a06e7b550cd88081e322b4bec3e10753ae..d3eb05db5fba9d0e8364363f4b5fd18c87a69c92 100644
+index 590bf4a06e7b550cd88081e322b4bec3e10753ae..68658f417da6293b4a79e007416cd910ef11b29f 100644
 --- a/vllm_ascend/attention/gdn_attn_builder.py
 +++ b/vllm_ascend/attention/gdn_attn_builder.py
 @@ -44,6 +44,9 @@ from vllm_ascend.ops.triton.fla.utils import (
  from vllm_ascend.ops.triton.mamba.gdn_prepare import prepare_gdn
  from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
- 
+
 +
 +_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
 +
@@ -444,9 +456,9 @@ index 590bf4a06e7b550cd88081e322b4bec3e10753ae..d3eb05db5fba9d0e8364363f4b5fd18c
 +        if _QWEN4_RL_ALIGNMENT:
 +            if (num_prefills and prefill_query_start_loc is not None and prefill_query_start_loc_cpu is not None
 +                    and self.vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")):
-+                from q4_recurrent import prefill_layout
++                from vllm_ascend.qwen4_alignment.q4_recurrent import prefill_layout
 +                attn_metadata.q4_recur_layout = prefill_layout(prefill_query_start_loc, int(prefill_query_start_loc_cpu[-1]))
-+                from q4_phase_gdn import make_plan, scheduler_spans
++                from vllm_ascend.qwen4_alignment.q4_phase_gdn import make_plan, scheduler_spans
 +                spans = scheduler_spans.get()
 +                if spans is not None:
 +                    attn_metadata.q4_phase_plan = make_plan(spans, prefill_query_start_loc_cpu.diff().tolist(),
@@ -455,7 +467,7 @@ index 590bf4a06e7b550cd88081e322b4bec3e10753ae..d3eb05db5fba9d0e8364363f4b5fd18c
              attn_metadata, non_spec_chunked_prefill_metadata, non_spec_conv1d_cache_indices
          )
 diff --git a/vllm_ascend/models/qwen4_exp/hc_fused.py b/vllm_ascend/models/qwen4_exp/hc_fused.py
-index 7889c077f2b8d20dd830b2997bea4e2613d27b5f..045443a34fff5f96d49c3764043fbf40e17ebf83 100644
+index 7889c077f2b8d20dd830b2997bea4e2613d27b5f..9efad0e7f5599e4cbefad8605f7865445677edc4 100644
 --- a/vllm_ascend/models/qwen4_exp/hc_fused.py
 +++ b/vllm_ascend/models/qwen4_exp/hc_fused.py
 @@ -13,6 +13,11 @@ import torch
@@ -466,7 +478,7 @@ index 7889c077f2b8d20dd830b2997bea4e2613d27b5f..045443a34fff5f96d49c3764043fbf40
 +_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
 +
 +if _QWEN4_RL_ALIGNMENT:
-+    import q4_capped_textgr
++    from vllm_ascend.qwen4_alignment import q4_capped_textgr
  from vllm.logger import logger
  from vllm.model_executor.utils import refill_derived
  from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
@@ -508,23 +520,23 @@ index 7889c077f2b8d20dd830b2997bea4e2613d27b5f..045443a34fff5f96d49c3764043fbf40
 +            mixed = outputs[0]
 +            injection = outputs[1].squeeze(0) if self.use_combine else None
 +            return hidden_states, mixed.squeeze(0), injection
- 
+
      def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
          if not getattr(self, "_textgr_enabled", True):
 diff --git a/vllm_ascend/models/qwen4_exp/input_adapter.py b/vllm_ascend/models/qwen4_exp/input_adapter.py
-index 3061532f33a30547401a5ba13c1941067c3db468..d21ba12e63e35e9633e248187e6e0e5e94992068 100644
+index 3061532f33a30547401a5ba13c1941067c3db468..325d360eb53a95640748b6dd3e140c2cf69d6903 100644
 --- a/vllm_ascend/models/qwen4_exp/input_adapter.py
 +++ b/vllm_ascend/models/qwen4_exp/input_adapter.py
 @@ -24,6 +24,9 @@ from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, resolve_qsa_kv_layout
  from .lightning_indexer import can_pair_mxfp4_indexer_pages, request_batched_decode_width
  from .qsa_quantization import INDEXER_HEAD_DIM, INDEXER_METADATA_FIELDS, indexer_quant_mode
- 
+
 +
 +_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
 +
  _QLI_READ64_MANAGER_TOKENS = 1792
- 
- 
+
+
 @@ -241,42 +244,89 @@ class Qwen4ExpPreparedInputAdapter:
      ) -> None:
          """Attach QSA schedules to model metadata before graph replay."""
@@ -553,7 +565,7 @@ index 3061532f33a30547401a5ba13c1941067c3db468..d21ba12e63e35e9633e248187e6e0e5e
 +                    continue
 +                # Skip replay preparation only when this exact graph and layer
 +                # were observed using the private geometry during capture.
-+                from q4_decode_classes import captured_geometry, replay_key, dense_replay_metadata
++                from vllm_ascend.qwen4_alignment.q4_decode_classes import captured_geometry, replay_key, dense_replay_metadata
 +                active = replay_key.get()
 +                private = active is not None and (active, id(layer)) in captured_geometry
 +                if private and dense_replay_metadata.get() and not _layer_indexer_quant_mode(layer):
@@ -643,17 +655,17 @@ index 3061532f33a30547401a5ba13c1941067c3db468..d21ba12e63e35e9633e248187e6e0e5e
 +                        kv_format=layer_kv_format(layer),
 +                        prepared_this_step=prepared_this_step,
 +                    )
- 
+
      def _prepare_qli_read_table(
          self, layer: Any, main: Any, compressed: Any, prepared_this_step: dict[tuple[object, ...], Any]
 diff --git a/vllm_ascend/models/qwen4_exp/lightning_indexer.py b/vllm_ascend/models/qwen4_exp/lightning_indexer.py
-index 7429e95a5fe4407d497ce34e72709ef4c9839619..83e4e8faeffeba72a485e01d93b35c88b1505636 100644
+index 7429e95a5fe4407d497ce34e72709ef4c9839619..d632429bb109a5726d796e7b695b9452df971528 100644
 --- a/vllm_ascend/models/qwen4_exp/lightning_indexer.py
 +++ b/vllm_ascend/models/qwen4_exp/lightning_indexer.py
 @@ -29,6 +29,9 @@ from .c8_formats import QSAIndexerFormat, qsa_int8_c8_indexer_cache_views
  from .qsa_quantization import INDEXER_HEAD_DIM as _HEAD_DIM
  from .qsa_quantization import INDEXER_METADATA_FIELDS, INDEXER_MXFP4_PACKET_BYTES, indexer_quant_mode
- 
+
 +
 +_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
 +
@@ -661,7 +673,7 @@ index 7429e95a5fe4407d497ce34e72709ef4c9839619..83e4e8faeffeba72a485e01d93b35c88
  QSAIndexerCache: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
  _QLI_METADATA_CACHE_KEY = "_qsa_int8_qli_v2_metadata_cache"
 @@ -410,56 +413,121 @@ def qsa_select_paged_tokens_lightning_v2(
- 
+
      requests = attn_metadata.seq_lens.shape[0]
      lengths = attn_metadata.seq_lens[:requests]
 -    block_table = attn_metadata.block_table
@@ -715,9 +727,9 @@ index 7429e95a5fe4407d497ce34e72709ef4c9839619..83e4e8faeffeba72a485e01d93b35c88
 -        **common,
 -    )
 +    if _QWEN4_RL_ALIGNMENT:
-+        from q4_decode_classes import dense_capture
++        from vllm_ascend.qwen4_alignment.q4_decode_classes import dense_capture
 +        if dense_capture.get() and compress_ratio == 4 and token_topk == 2048 and not quant_mode:
-+            from q4_dense_decode import decode_scope
++            from vllm_ascend.qwen4_alignment.q4_dense_decode import decode_scope
 +            bank = decode_scope.get()
 +            key = ("dense_groups", query.device)
 +            if bank is None or key not in bank:
@@ -833,13 +845,13 @@ index 7429e95a5fe4407d497ce34e72709ef4c9839619..83e4e8faeffeba72a485e01d93b35c88
          groups.squeeze(1),
          attn_metadata.logical_positions[:rows],
 diff --git a/vllm_ascend/models/qwen4_exp/qsa.py b/vllm_ascend/models/qwen4_exp/qsa.py
-index 546173213a4ef08dce7f532414254c1ee0b1c211..b2e137424c85953e3deaa177f6862160b3cb450f 100644
+index 546173213a4ef08dce7f532414254c1ee0b1c211..f7de1cff2a75b504809f18333e66f04cf67fd1b9 100644
 --- a/vllm_ascend/models/qwen4_exp/qsa.py
 +++ b/vllm_ascend/models/qwen4_exp/qsa.py
 @@ -68,6 +68,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
  from vllm_ascend.distributed.utils import all_gather_async
  from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
- 
+
 +
 +_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
 +
@@ -852,7 +864,7 @@ index 546173213a4ef08dce7f532414254c1ee0b1c211..b2e137424c85953e3deaa177f6862160
          value_cache = canonicalize_singleton_dim_strides(value_cache)
 +        if _QWEN4_RL_ALIGNMENT:
 +            if batches is None and key_cache.dtype == torch.bfloat16 and compact_indices.shape[1] == 515:
-+                from q4_gbsa import ordered_qsa
++                from vllm_ascend.qwen4_alignment.q4_gbsa import ordered_qsa
 +                assert not getattr(attn_metadata, "pcp_full_graph", False)
 +                is_fg = bool(
 +                    _qsa_full_graph_replay.get()
@@ -864,8 +876,8 @@ index 546173213a4ef08dce7f532414254c1ee0b1c211..b2e137424c85953e3deaa177f6862160
 +                        and not layer.indexer.skip_topk and cu is not None
 +                        and compact_indices.shape[1] == 515 and isinstance(bound, int) and bound > 0
 +                        and cu.numel() == seq_lens.numel() + 1 and attn_metadata.block_table.shape[0] == seq_lens.numel()):
-+                    from q4_gbsa import qsa_gbsa_attention as aligned_gbsa_attention
-+                    from q4_sparse_attention import sparse_rows
++                    from vllm_ascend.qwen4_alignment.q4_gbsa import qsa_gbsa_attention as aligned_gbsa_attention
++                    from vllm_ascend.qwen4_alignment.q4_sparse_attention import sparse_rows
 +                    if not getattr(self, "_q4_packed_prefill_reported", False):
 +                        self._q4_packed_prefill_reported = True
 +                        logger.info("Q4_PACKED_STABLE_PREFILL rows=%s requests=%s bound=%s", num_tokens, seq_lens.numel(), bound)
@@ -873,9 +885,9 @@ index 546173213a4ef08dce7f532414254c1ee0b1c211..b2e137424c85953e3deaa177f6862160
 +                    table = attn_metadata.block_table[:, :(bound + 127) // 128]
 +                    groups = getattr(attn_metadata, "q4_prefill_rows", None)
 +                    if groups is not None:
-+                        from q4_prefill_rows import run_groups
++                        from vllm_ascend.qwen4_alignment.q4_prefill_rows import run_groups
 +                        if num_tokens < 256 and groups[0] is not None:
-+                            from q4_gbsa import _ordered_qsa_gbsa
++                            from vllm_ascend.qwen4_alignment.q4_gbsa import _ordered_qsa_gbsa
 +                            _ordered_qsa_gbsa(q,key_cache,value_cache,compact_indices,table,r,p,seq_lens,out,dense_only=True)
 +                            groups=(None,groups[1],groups[2])
 +                        return run_groups(groups,q,key_cache,value_cache,compact_indices,table,p,out)
@@ -885,36 +897,36 @@ index 546173213a4ef08dce7f532414254c1ee0b1c211..b2e137424c85953e3deaa177f6862160
 +                    if bound > 2048:
 +                        sparse_rows(q, key_cache, value_cache, compact_indices, table, r, p, seq_lens, out)
 +                    return out
-+                from q4_dense_decode import decode_scope, dense_decode
++                from vllm_ascend.qwen4_alignment.q4_dense_decode import decode_scope, dense_decode
 +                bank = decode_scope.get()
 +                if (bank is not None and is_fg and num_tokens > 0 and not layer.indexer.skip_topk
 +                        and compact_indices.shape[1] == 515 and key_cache.shape[1] == 128):
-+                    from q4_sparse_attention import sparse_rows
++                    from vllm_ascend.qwen4_alignment.q4_sparse_attention import sparse_rows
 +                    q = query[:num_tokens]
 +                    r, p = token_to_req[:num_tokens], logical_positions[:num_tokens]
 +                    out = output[:num_tokens]
-+                    from q4_decode_classes import long_capture
-+                    from q4_decode_classes import capture_key, captured_geometry
++                    from vllm_ascend.qwen4_alignment.q4_decode_classes import long_capture
++                    from vllm_ascend.qwen4_alignment.q4_decode_classes import capture_key, captured_geometry
 +                    active = capture_key.get()
 +                    if active is not None and torch.npu.is_current_stream_capturing():
 +                        captured_geometry.add((active, id(layer)))
 +                    only_long = long_capture.get()
 +                    if not only_long:
 +                        dense_decode(q, key_cache, value_cache, attn_metadata.block_table, r, p, seq_lens, out, bank)
-+                    from q4_decode_classes import dense_capture
++                    from vllm_ascend.qwen4_alignment.q4_decode_classes import dense_capture
 +                    if not dense_capture.get():
 +                        sparse_rows(q, key_cache, value_cache, compact_indices, attn_metadata.block_table,
 +                                    r, p, seq_lens, out, compact=True, long_only=only_long)
 +                    return out
-+                from q4_decode_classes import dense_capture
-+                from q4_decode_classes import long_capture
++                from vllm_ascend.qwen4_alignment.q4_decode_classes import dense_capture
++                from vllm_ascend.qwen4_alignment.q4_decode_classes import long_capture
 +                if long_capture.get() and is_fg and not layer.indexer.skip_topk and compact_indices.shape[1] == 515:
-+                    from q4_sparse_attention import sparse_rows
++                    from vllm_ascend.qwen4_alignment.q4_sparse_attention import sparse_rows
 +                    out = output[:num_tokens]
 +                    return sparse_rows(query[:num_tokens], key_cache, value_cache, compact_indices, attn_metadata.block_table,
 +                                       token_to_req[:num_tokens], logical_positions[:num_tokens], seq_lens, out, compact=True, long_only=True)
 +                if dense_capture.get() and is_fg and not layer.indexer.skip_topk and compact_indices.shape[1] == 515:
-+                    from q4_gbsa import _ordered_qsa_gbsa
++                    from vllm_ascend.qwen4_alignment.q4_gbsa import _ordered_qsa_gbsa
 +                    return _ordered_qsa_gbsa(
 +                        query[:num_tokens], key_cache, value_cache, compact_indices,
 +                        attn_metadata.block_table, token_to_req[:num_tokens],
@@ -936,14 +948,14 @@ index 546173213a4ef08dce7f532414254c1ee0b1c211..b2e137424c85953e3deaa177f6862160
          metadata.qsa_request_plan = None
          metadata.qsa_qli_decode = for_capture
 +        if _QWEN4_RL_ALIGNMENT:
-+            from q4_decode_classes import eager_bound
++            from vllm_ascend.qwen4_alignment.q4_decode_classes import eager_bound
 +            metadata.q4_eager_length_bound = eager_bound.get() or common_attn_metadata.max_seq_len
 +            # A packed query segment is the causal suffix of its request. Graph
 +            # padding and PCP sharding can break that relationship.
 +            if not full_graph_mode and pcp_context is None and getattr(common_attn_metadata, "graph_pad_size", -1) < 0:
 +                n = common_attn_metadata.num_reqs
 +                starts = common_attn_metadata.query_start_loc_cpu[: n + 1].tolist()
-+                from q4_prefill_rows import prompt_spans as scheduler_spans
++                from vllm_ascend.qwen4_alignment.q4_prefill_rows import prompt_spans as scheduler_spans
 +                spans = scheduler_spans.get()
 +                sparse_prompt = spans is not None and any(start < cut and start+count > 2048
 +                                                            for start,count,cut in spans)
@@ -957,8 +969,8 @@ index 546173213a4ef08dce7f532414254c1ee0b1c211..b2e137424c85953e3deaa177f6862160
 +                    and all(end > start for start, end in zip(starts, starts[1:]))
 +                ):
 +                    metadata.qsa_request_cu_q = common_attn_metadata.query_start_loc[: n + 1].to(torch.int64)
-+                    from q4_prefill_rows import prompt_spans as scheduler_spans
-+                    from q4_prefill_rows import make_groups
++                    from vllm_ascend.qwen4_alignment.q4_prefill_rows import prompt_spans as scheduler_spans
++                    from vllm_ascend.qwen4_alignment.q4_prefill_rows import make_groups
 +                    metadata.q4_prefill_rows = make_groups(scheduler_spans.get(), metadata.num_actual_tokens,
 +                                                            metadata.qsa_request_cu_q.device)
          if pcp_context is None and (for_capture or full_graph_mode):
@@ -970,8 +982,8 @@ index 1bfd27227c1013b2aa05786f5548100d6814dd3d..3339f5cd5e718911554edc1143c43d99
 +++ b/vllm_ascend/ops/gbsa.py
 @@ -5,6 +5,9 @@ from enum import IntEnum
  import torch
- 
- 
+
+
 +
 +_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
 +
@@ -980,8 +992,8 @@ index 1bfd27227c1013b2aa05786f5548100d6814dd3d..3339f5cd5e718911554edc1143c43d99
          return torch.ops._C_ascend.npu_generic_block_sparse_attention_metadata
 @@ -87,78 +90,158 @@ def generic_block_sparse_attention_metadata(
      )
- 
- 
+
+
 -def generic_block_sparse_attention(
 -    q: torch.Tensor,
 -    k: torch.Tensor,
@@ -1060,7 +1072,7 @@ index 1bfd27227c1013b2aa05786f5548100d6814dd3d..3339f5cd5e718911554edc1143c43d99
 +        from cann_ops_transformer.ops.attention.generic_block_sparse_attention import (
 +            generic_block_sparse_attention as cann_gbsa,
 +        )
- 
+
 -    return cann_gbsa(
 -        q,
 -        k,
@@ -1205,8 +1217,8 @@ index 1bfd27227c1013b2aa05786f5548100d6814dd3d..3339f5cd5e718911554edc1143c43d99
 +            is_consistent_topk=is_consistent_topk,
 +            attention_out_dtype=attention_out_dtype,
 +        )
- 
- 
+
+
  __all__ = [
 diff --git a/vllm_ascend/ops/register_custom_ops.py b/vllm_ascend/ops/register_custom_ops.py
 index aef878d32263e3734c9602130cd9e864f2b3fa9e..a7fd221c47b22394731720e5f7d24036fcfff446 100644
@@ -1214,8 +1226,8 @@ index aef878d32263e3734c9602130cd9e864f2b3fa9e..a7fd221c47b22394731720e5f7d24036
 +++ b/vllm_ascend/ops/register_custom_ops.py
 @@ -15,6 +15,9 @@ from vllm_ascend.ops.rotary_embedding import rope_forward_oot
  from vllm_ascend.ops.triton.muls_add import muls_add_triton
- 
- 
+
+
 +
 +_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
 +
@@ -1235,16 +1247,2288 @@ index aef878d32263e3734c9602130cd9e864f2b3fa9e..a7fd221c47b22394731720e5f7d24036
 +                    torch.distributed.all_reduce(part, group=tp_group.device_group)
 +            return
      torch.distributed.all_reduce(tensor, group=tp_group.device_group)
- 
- 
+
+
+diff --git a/vllm_ascend/qwen4_alignment/__init__.py b/vllm_ascend/qwen4_alignment/__init__.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba761a417c35bcd84fc040398ce9e865b887b0aa
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/__init__.py
+@@ -0,0 +1 @@
++"""Opt-in Qwen4 train and rollout alignment helpers."""
+diff --git a/vllm_ascend/qwen4_alignment/q4_capped_textgr.py b/vllm_ascend/qwen4_alignment/q4_capped_textgr.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..80a4e55872ce06527a2a0a74202eb639cc8e7e67
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_capped_textgr.py
+@@ -0,0 +1,46 @@
++"""Shape-polymorphic inference registration for the bounded-row native CANN op."""
++
++from typing import Optional
++
++import torch
++
++
++@torch.library.custom_op("q4_a5::textgr_capped", mutates_args=(), device_types="npu")
++def textgr_capped(
++    x: torch.Tensor,
++    down: torch.Tensor,
++    up: torch.Tensor,
++    gate: Optional[torch.Tensor],
++    gamma: torch.Tensor,
++    channels: int,
++    eps: float,
++    cap: int,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    def evaluate(rows):
++        outputs = torch.ops.cann_ops_transformer.text_gated_residual(
++            rows.unsqueeze(0), down, up, w_gate=gate, channels=channels, gamma=gamma, eps=eps, need_backward=False
++        )
++        return outputs[0].squeeze(0), outputs[1].squeeze(0) if gate is not None else x.new_empty((0,))
++
++    if x.shape[0] == 0:
++        return _shapes(x, down, up, gate, gamma, channels, eps, cap)
++    from vllm_ascend.qwen4_alignment.q4_prompt_textgr import execute, plan, scheduled_rows
++
++    layout = plan(scheduled_rows.get(), x.shape[0])
++    if not layout and x.shape[0] <= cap:
++        return evaluate(x)
++    rows = x.contiguous().unsqueeze(0)
++    if layout:
++        mixed, inject, *_ = execute(rows, down, up, gate, gamma, channels, eps, False, layout)
++    else:
++        from vllm_ascend.qwen4_alignment.q4_textgr_chunks import forward
++
++        mixed, inject, *_ = forward(rows, down, up, gate, gamma, channels, eps, False)
++    return mixed[0], inject[0] if gate is not None else x.new_empty((0,))
++
++
++@textgr_capped.register_fake
++def _shapes(x, down, up, gate, gamma, channels, eps, cap):
++    return x.new_empty((x.shape[0], x.shape[1] // channels)), (
++        x.new_empty((x.shape[0], channels)) if gate is not None else x.new_empty((0,))
++    )
+diff --git a/vllm_ascend/qwen4_alignment/q4_decode_classes.py b/vllm_ascend/qwen4_alignment/q4_decode_classes.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..41b7b4904f995c941257946f8889c547b0884c18
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_decode_classes.py
+@@ -0,0 +1 @@
++from .state import (capture_key, captured_geometry, dense_capture, dense_replay_metadata, eager_bound, long_capture, replay_key)
+diff --git a/vllm_ascend/qwen4_alignment/q4_dense_decode.py b/vllm_ascend/qwen4_alignment/q4_dense_decode.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..23412c556904dc30f42ab8c1d15e55e453890fda
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_dense_decode.py
+@@ -0,0 +1,149 @@
++"""Reuse the layer-independent dense GBSA inputs within a single captured decode forward."""
++
++from contextvars import ContextVar
++
++import torch
++from vllm.triton_utils import tl, triton
++from vllm_ascend.ops.gbsa import generic_block_sparse_attention, generic_block_sparse_attention_metadata
++
++decode_scope = ContextVar("qwen4_dense_decode_scope", default=None)
++_reported_capture = set()
++
++
++@triton.jit
++def _geometry(
++    positions,
++    lengths,
++    requests,
++    table,
++    indices,
++    counts,
++    visible,
++    cu_q,
++    pages,
++    s_pos,
++    s_len,
++    s_req,
++    s_tr,
++    s_tc,
++    nreq,
++    real_rows,
++    rows,
++    COLUMNS: tl.constexpr,
++    TABLE_BLOCK: tl.constexpr,
++    KV_HEADS: tl.constexpr,
++):
++    row = tl.program_id(0)
++    src = row % real_rows
++    request = tl.load(requests + src * s_req)
++    request = tl.where(request < 0, request + nreq, request)
++    pos = tl.load(positions + src * s_pos)
++    n = tl.minimum(tl.maximum(pos + 1, 0), tl.load(lengths + request * s_len))
++    n = tl.where(pos < 2048, n, 0)
++    group = tl.arange(0, 512)
++    for h in tl.static_range(KV_HEADS):
++        tl.store(indices + (h * rows + row) * 512 + group, tl.where(group < n // 4, group, -1))
++        tl.store(counts + h * rows + row, n // 4)
++    tl.store(visible + row, n)
++    tl.store(cu_q + row, row)
++    if row == 0:
++        tl.store(cu_q + rows, rows)
++    col = tl.arange(0, TABLE_BLOCK)
++    page = tl.load(table + request * s_tr + col * s_tc, mask=col < COLUMNS, other=0)
++    tl.store(pages + row * COLUMNS + col, page, mask=col < COLUMNS)
++
++
++def build_geometry(query, key_cache, table, requests, positions, lengths, minimum_rows):
++    n, heads, dim = query.shape
++    kv = key_cache.shape[2]
++    rows = max(n, minimum_rows)
++    # The dense call sees at most 2,048 tokens. Sparse rows use the untouched full page table.
++    cols = min(table.shape[1], 16)
++    device = query.device
++    indices = torch.empty((kv, rows, 512), dtype=torch.int32, device=device)
++    counts = torch.empty((kv, rows), dtype=torch.int32, device=device)
++    visible = torch.empty(rows, dtype=torch.int32, device=device)
++    cu_q = torch.empty(rows + 1, dtype=torch.int64, device=device)
++    pages = torch.empty((rows, cols), dtype=table.dtype, device=device)
++    _geometry[(rows,)](
++        positions,
++        lengths,
++        requests,
++        table,
++        indices,
++        counts,
++        visible,
++        cu_q,
++        pages,
++        positions.stride(0),
++        lengths.stride(0),
++        requests.stride(0),
++        *table.stride(),
++        len(lengths),
++        n,
++        rows,
++        cols,
++        triton.next_power_of_2(cols),
++        kv,
++    )
++    args = dict(
++        cu_seqlens_q=cu_q,
++        seqused_kv=visible,
++        layout_q="TND",
++        layout_kv="PA_BBND",
++        layout_sparse_pattern=4,
++        mask_mode=1,
++        quant_mode=0,
++        softmax_precision=0,
++        residual_block_mode=1,
++        is_consistent_topk=False,
++    )
++    meta = generic_block_sparse_attention_metadata(
++        indices, counts, heads, kv, dim, [1, 4], max_seqlen_q=1, max_seqlen_kv=cols * 128, **args
++    )
++    return indices, counts, pages, meta, args
++
++
++def dense_decode(query, key_cache, value_cache, table, requests, positions, lengths, output, bank, minimum_rows=32):
++    n, heads, dim = query.shape
++    # Only reuse work when all layout inputs refer to the same live device buffers.
++    tensors = (table, requests, positions, lengths)
++    key = (
++        query.device,
++        n,
++        heads,
++        dim,
++        key_cache.shape[2],
++        minimum_rows,
++        tuple((t.data_ptr(), tuple(t.shape), t.stride()) for t in tensors),
++    )
++    reused = key in bank
++    if not reused:
++        bank[key] = build_geometry(query, key_cache, table, requests, positions, lengths, minimum_rows)
++    if torch.npu.is_current_stream_capturing() and (n, reused) not in _reported_capture:
++        print(f"Q4_DENSE_DECODE_CAPTURE rows={n} reuse={reused} table_columns={table.shape[1]}", flush=True)
++        _reported_capture.add((n, reused))
++    indices, counts, pages, meta, args = bank[key]
++    rows = counts.shape[1]
++    if n < rows:
++        q = query.repeat((rows + n - 1) // n, 1, 1)[:rows].contiguous()
++        dest = torch.empty_like(q)
++    else:
++        q = query.contiguous()
++        dest = output if output.is_contiguous() else torch.empty_like(q)
++    generic_block_sparse_attention(
++        q,
++        key_cache,
++        value_cache,
++        indices,
++        counts,
++        [1, 4],
++        metadata=meta,
++        block_table=pages,
++        softmax_scale=dim**-0.5,
++        out=dest,
++        **args,
++    )
++    if dest is not output:
++        output.copy_(dest[:n])
++    return output
+diff --git a/vllm_ascend/qwen4_alignment/q4_gbsa.py b/vllm_ascend/qwen4_alignment/q4_gbsa.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f351c87715ed9ae63558945a15b4726312ea6a0c
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_gbsa.py
+@@ -0,0 +1,292 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Adapt the generic CANN GBSA operator to Qwen4Exp QSA semantics."""
++
++import torch
++from vllm_ascend.qwen4_alignment.q4_gbsa_inputs import prepare_qsa_gbsa_inputs
++from vllm_ascend.ops.gbsa import (
++    generic_block_sparse_attention,
++    generic_block_sparse_attention_metadata,
++)
++
++GBSA_COMPRESS_RATIO = 4
++GBSA_RESIDUAL_TOKENS = GBSA_COMPRESS_RATIO - 1
++GBSA_PAGE_SIZE = 128
++
++
++def qsa_gbsa_attention(
++    query: torch.Tensor,
++    key_cache: torch.Tensor,
++    value_cache: torch.Tensor,
++    compact_indices: torch.Tensor,
++    block_table: torch.Tensor,
++    token_to_req: torch.Tensor,
++    logical_positions: torch.Tensor,
++    seq_lens: torch.Tensor,
++    output: torch.Tensor,
++    prepared_metadata: torch.Tensor | None = None,
++    *,
++    query_start_loc: torch.Tensor | None = None,
++    max_query_len: int | None = None,
++    dense_only: bool = False,
++    packed_stable: bool = False,
++) -> torch.Tensor:
++    if key_cache.ndim != 4 or value_cache.ndim != 4:
++        raise ValueError("QSA GBSA requires 4-D K/V caches")
++    if key_cache.shape != value_cache.shape:
++        raise ValueError("QSA GBSA requires matching K/V cache shapes")
++    # The table width counts logical kernel pages; pool rows also include
++    # packed gaps and therefore do not describe the sequence-length bound.
++    logical_max_seqlen_kv = block_table.shape[1] * GBSA_PAGE_SIZE
++    num_kv_heads = key_cache.shape[2]
++    if query.dtype not in (torch.float16, torch.bfloat16):
++        raise ValueError("QSA GBSA requires FP16/BF16 query")
++    if key_cache.dtype != query.dtype or value_cache.dtype != query.dtype:
++        raise ValueError("QSA GBSA requires matching Q/K/V dtypes")
++    if compact_indices.shape[1] <= GBSA_RESIDUAL_TOKENS:
++        raise ValueError("QSA GBSA requires compact LI-v2 indices")
++    if min(key_cache.shape[:3]) == 0 or min(block_table.shape) == 0:
++        raise ValueError("QSA GBSA requires nonempty KV cache and block table")
++    if key_cache.shape != value_cache.shape or key_cache.shape[-1] != query.shape[-1]:
++        raise ValueError("QSA GBSA requires matching KV shapes and Q/K head dimensions")
++    if key_cache.shape[1] != GBSA_PAGE_SIZE:
++        raise ValueError("QSA GBSA requires 128-token paged KV cache")
++    if query.shape[1] % num_kv_heads:
++        raise ValueError("QSA GBSA requires query heads divisible by KV heads")
++    if seq_lens.shape != (block_table.shape[0],):
++        raise ValueError("QSA GBSA sequence lengths must match block table rows")
++    if token_to_req.shape != (query.shape[0],):
++        raise ValueError("QSA GBSA request mapping must match query rows")
++    if logical_positions.shape != (query.shape[0],):
++        raise ValueError("QSA GBSA logical positions must match query rows")
++
++    if query_start_loc is not None:
++        if query_start_loc.shape != (block_table.shape[0] + 1,):
++            raise ValueError("QSA GBSA needs one query boundary per request plus the final offset")
++        if query_start_loc.dtype != torch.int64:
++            raise ValueError("QSA GBSA query boundaries must be int64")
++        if query_start_loc.device != query.device:
++            raise ValueError("QSA GBSA query boundaries must match query device")
++    if max_query_len is None:
++        if query_start_loc is not None and prepared_metadata is None:
++            raise ValueError("QSA GBSA packed query layout requires max_query_len")
++        effective_max_query_len = 1
++    elif max_query_len < 1:
++        raise ValueError("QSA GBSA max_query_len must be positive")
++    else:
++        effective_max_query_len = max_query_len
++
++    if (
++        prepared_metadata is None
++        and query_start_loc is not None
++        and max_query_len == 1
++        and query.shape[0] == block_table.shape[0]
++    ):
++        # Single-token draft graphs replay one query per row, including padded requests.
++        query_start_loc = torch.arange(query.shape[0] + 1, dtype=torch.int64, device=query.device)
++
++    sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
++        compact_indices,
++        logical_positions,
++        seq_lens,
++        token_to_req,
++        block_table,
++        num_kv_heads,
++        query_start_loc,
++        dense_only=dense_only,
++    )
++    common = dict(
++        cu_seqlens_q=cu_q,
++        seqused_kv=kv_lengths,
++        layout_q="TND",
++        layout_kv="PA_BBND",
++        layout_sparse_pattern=4,
++        mask_mode=1,
++        quant_mode=0,
++        softmax_precision=0,
++        residual_block_mode=1,
++        is_consistent_topk=False,
++    )
++    metadata = prepared_metadata
++    if metadata is None:
++        metadata = generic_block_sparse_attention_metadata(
++            sparse_idx,
++            sparse_count,
++            query.shape[1],
++            num_kv_heads,
++            query.shape[-1],
++            [1, GBSA_COMPRESS_RATIO],
++            max_seqlen_q=effective_max_query_len,
++            max_seqlen_kv=int(logical_max_seqlen_kv),
++            **common,
++        )
++    if packed_stable:
++        from vllm_ascend.qwen4_alignment.q4_gbsa_whole_rows import whole_rows
++
++        metadata = whole_rows(metadata)
++    use_direct_output = output.is_contiguous() and hasattr(
++        torch.ops._C_ascend, "npu_generic_block_sparse_attention_out"
++    )
++    output_args = {"out": output} if use_direct_output else {}
++    result, _ = generic_block_sparse_attention(
++        query.contiguous(),
++        key_cache,
++        value_cache,
++        sparse_idx,
++        sparse_count,
++        [1, GBSA_COMPRESS_RATIO],
++        metadata=metadata,
++        block_table=page_table,
++        softmax_scale=query.shape[-1] ** -0.5,
++        **output_args,
++        **common,
++    )
++    if not use_direct_output:
++        output.copy_(result)
++    return output
++
++
++__all__ = ["qsa_gbsa_attention"]
++
++
++def _ordered_qsa_exact(
++    query, key_cache, value_cache, compact_indices, block_table, token_to_req, logical_positions, seq_lens, output
++):
++    n, h, d = query.shape
++    if n == 0:
++        return output
++    kv = key_cache.shape[2]
++    m = h // kv
++    width = compact_indices.shape[1] - 3
++    offs = torch.arange(4, dtype=torch.int32, device=query.device)
++    for a in range(0, n, 128):
++        b = min(n, a + 128)
++        t = b - a
++        q_sl = query[a:b]
++        idx_sl = compact_indices[a:b]
++        r_sl = token_to_req[a:b]
++        lp_sl = logical_positions[a:b]
++        # Pad every tile with t < 16 (including tail tiles when n % 128 < 16, e.g. n = 129, 130)
++        # up to 16 rows so torch.bmm PV never enters Split-K on Ascend CANN (for any m=4/8/16).
++        if t < 16:
++            rep = (16 + t - 1) // t
++            q_sl = q_sl.repeat(rep, 1, 1)[:16].contiguous()
++            idx_sl = idx_sl.repeat(rep, 1)[:16].contiguous()
++            r_sl = r_sl.repeat(rep)[:16].contiguous()
++            lp_sl = lp_sl.repeat(rep)[:16].contiguous()
++            t_eff = 16
++        else:
++            t_eff = t
++        r = r_sl.long().clamp(0, len(seq_lens) - 1)
++        length = seq_lens.index_select(0, r).int()
++        end = torch.minimum(length, lp_sl.int() + 1).clamp(min=0)
++        idx = idx_sl.int()
++        groups = idx[:, :width]
++        tail_tok = idx[:, width:]
++        valid = (groups >= 0) & (groups < (end[:, None] // 4))
++        groups = torch.sort(torch.where(valid, groups, 2147483647), dim=-1).values
++        groups = groups.masked_fill(groups == 2147483647, -1)
++        ids = torch.cat(((groups.unsqueeze(-1) * 4 + offs).flatten(1), tail_tok), dim=-1)
++        mask = (ids >= 0) & (ids < end[:, None])
++        pos = ids.masked_fill(~mask, 0).long()
++        table = block_table.index_select(0, r)
++        page = table.gather(1, pos // 128).long().clamp(0, len(key_cache) - 1)
++        slot = pos % 128
++
++        def fetch(cache, page=page, slot=slot, mask=mask, t_eff=t_eff):
++            x = cache[page, slot].masked_fill(~mask[:, :, None, None], 0)
++            return x.transpose(1, 2).reshape(t_eff * kv, -1, d).float()
++
++        q = q_sl.reshape(t_eff * kv, m, d).float()
++        logits = torch.bmm(q, fetch(key_cache).transpose(1, 2)).view(t_eff, h, -1) * (d**-0.5)
++        logits = logits.masked_fill(~mask[:, None, :], -torch.inf)
++        probs = logits.softmax(-1).masked_fill(~mask[:, None, :], 0).view(t_eff * kv, m, -1)
++        out = torch.bmm(probs, fetch(value_cache)).reshape(t_eff, h, d)
++        output[a:b].copy_(out[:t].to(query.dtype))
++    return output
++
++
++def _ordered_qsa_gbsa(
++    query,
++    key_cache,
++    value_cache,
++    compact_indices,
++    block_table,
++    token_to_req,
++    logical_positions,
++    seq_lens,
++    output,
++    dense_only=False,
++):
++    n = query.shape[0]
++    if n == 0:
++        return output
++    # prepare_qsa_gbsa_inputs inside qsa_gbsa_attention already sorts complete groups in Triton.
++    # Repeat n < 32 up to 32 rows so CANN GBSA never enters Split-K, keeping 100% bitwise equality
++    # across all dense tokens (logical_positions < 2048) between prefill/actor and decode/vllm.
++    if n >= 32:
++        return qsa_gbsa_attention(
++            query,
++            key_cache,
++            value_cache,
++            compact_indices,
++            block_table,
++            token_to_req,
++            logical_positions,
++            seq_lens,
++            output,
++            dense_only=dense_only,
++        )
++    rep = (32 + n - 1) // n
++    q_p = query.repeat(rep, 1, 1)[:32].contiguous()
++    s_p = compact_indices.repeat(rep, 1)[:32].contiguous()
++    r_p = token_to_req.repeat(rep)[:32].contiguous()
++    p_p = logical_positions.repeat(rep)[:32].contiguous()
++    o_p = torch.empty_like(q_p)
++    qsa_gbsa_attention(q_p, key_cache, value_cache, s_p, block_table, r_p, p_p, seq_lens, o_p, dense_only=dense_only)
++    output.copy_(o_p[:n])
++    return output
++
++
++def ordered_qsa(
++    query,
++    key_cache,
++    value_cache,
++    compact_indices,
++    block_table,
++    token_to_req,
++    logical_positions,
++    seq_lens,
++    output,
++    max_seq_len=None,
++    is_full_graph=False,
++    **kwargs,
++):
++    from vllm_ascend.qwen4_alignment.q4_sparse_attention import sparse_rows
++
++    has_sparse = is_full_graph or max_seq_len is None or max_seq_len > 2048
++    _ordered_qsa_gbsa(
++        query,
++        key_cache,
++        value_cache,
++        compact_indices,
++        block_table,
++        token_to_req,
++        logical_positions,
++        seq_lens,
++        output,
++        dense_only=has_sparse,
++    )
++    if has_sparse:
++        sparse_rows(
++            query,
++            key_cache,
++            value_cache,
++            compact_indices,
++            block_table,
++            token_to_req,
++            logical_positions,
++            seq_lens,
++            output,
++            compact=is_full_graph,
++        )
++    return output
+diff --git a/vllm_ascend/qwen4_alignment/q4_gbsa_inputs.py b/vllm_ascend/qwen4_alignment/q4_gbsa_inputs.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b66ad6a34975fc1bee09545b7896dc1326d835d5
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_gbsa_inputs.py
+@@ -0,0 +1,180 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Integer-only preparation for the Qwen4Exp GBSA input contract."""
++
++import torch
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _prepare_qsa_gbsa_rows_kernel(
++    indices,
++    positions,
++    lengths,
++    requests,
++    table,
++    packed_indices,
++    counts,
++    visible_lengths,
++    cu_query,
++    row_table,
++    indices_row_stride,
++    indices_column_stride,
++    table_row_stride,
++    table_column_stride,
++    position_stride,
++    length_stride,
++    request_stride,
++    requests_count,
++    rows,
++    table_columns,
++    GROUPS: tl.constexpr,
++    GROUP_BLOCK: tl.constexpr,
++    KV_HEADS: tl.constexpr,
++    TABLE_BLOCK: tl.constexpr,
++    REQUEST_LAYOUT: tl.constexpr,
++    SORT_COMPLETE_GROUPS: tl.constexpr,
++    DENSE_ONLY: tl.constexpr,
++):
++    row = tl.program_id(0)
++    columns = tl.arange(0, GROUP_BLOCK)
++    request = tl.load(requests + row * request_stride).to(tl.int64)
++    # Match torch indexing for negative request IDs. Callers must provide in-range IDs.
++    request = tl.where(request < 0, request + requests_count, request)
++    position = tl.load(positions + row * position_stride).to(tl.int32)
++    length = tl.load(lengths + request * length_stride).to(tl.int32)
++    current_visible = tl.minimum(tl.maximum(position + 1, 0), length)
++    tail_offsets = tl.arange(0, 4)
++    tail_tokens = tl.load(
++        indices + row * indices_row_stride + (GROUPS + tail_offsets) * indices_column_stride,
++        tail_offsets < 3,
++        other=-1,
++    ).to(tl.int32)
++    valid_tail = (tail_offsets < 3) & (tail_tokens >= 0) & (tail_tokens < length)
++    tail_end = tl.max(tl.where(valid_tail, tail_tokens + 1, 0), 0)
++    # The compact LI-v2 buffer is the selection contract. In MTP skip-topk
++    # steps its three tail slots still describe step 0, while positions and
++    # sequence lengths advance. Keep that saved tail; when it is empty, keep
++    # only the complete-group boundary rather than synthesizing a new tail.
++    visible = tl.where(tl.sum(valid_tail.to(tl.int32), 0) > 0, tail_end, current_visible // 4 * 4)
++    if DENSE_ONLY:
++        visible = tl.where(position >= 2048, 0, visible)
++    group = tl.load(
++        indices + row * indices_row_stride + columns * indices_column_stride, columns < GROUPS, other=-1
++    ).to(tl.int32)
++    valid = (columns < GROUPS) & (group >= 0) & (group < visible // 4)
++    count = tl.sum(valid.to(tl.int32), 0)
++    if SORT_COMPLETE_GROUPS:
++        # Restore the locality contract from PR #23760. GBSA consumes the
++        # same selected set in either order, but monotonically increasing
++        # logical groups make its KV reads substantially more cache-friendly.
++        key_bits = tl.where(valid, group + 0x00800000, 0x7F000000)
++        keys = key_bits.to(tl.float32, bitcast=True)
++        ordered = tl.extra.cann.extension.sort(keys[None, :], dim=1, descending=False)
++        ordered = ordered.reshape((GROUP_BLOCK,)).to(tl.int32, bitcast=True) - 0x00800000
++        packed = tl.where(columns < count, ordered, -1)
++        for head in tl.static_range(KV_HEADS):
++            tl.store(packed_indices + (head * rows + row) * GROUPS + columns, packed, columns < GROUPS)
++    elif tl.sum(((columns < count) & (~valid)).to(tl.int32), 0) == 0:
++        # LI-v2 packing normally already has a valid prefix. Preserve its
++        # selected-group order when sorting is explicitly disabled.
++        packed = group
++        for head in tl.static_range(KV_HEADS):
++            tl.store(packed_indices + (head * rows + row) * GROUPS + columns, packed, columns < GROUPS)
++    else:
++        # Use the native scan: gather-based scans can miscompile on Triton-Ascend 3.6.
++        prefix = tl.cumsum(valid.to(tl.int32), 0)
++        destination = tl.where(valid, prefix - 1, count + columns - prefix)
++        packed = group
++        for head in tl.static_range(KV_HEADS):
++            tl.store(packed_indices + (head * rows + row) * GROUPS + destination, packed, columns < GROUPS)
++    # The operator adds the incomplete visible group implicitly. Counts and
++    # indices describe complete groups only, including all 512 selections.
++    for head in tl.static_range(KV_HEADS):
++        tl.store(counts + head * rows + row, count)
++    if not REQUEST_LAYOUT:
++        tl.store(visible_lengths + row, visible)
++        tl.store(cu_query + row, row.to(tl.int64))
++        if row == 0:
++            tl.store(cu_query + rows, rows)
++        page_columns = tl.arange(0, TABLE_BLOCK)
++        stored_page = tl.load(
++            table + request * table_row_stride + page_columns * table_column_stride,
++            page_columns < table_columns,
++            other=-1,
++        )
++        tl.store(row_table + row * table_columns + page_columns, stored_page, page_columns < table_columns)
++
++
++def prepare_qsa_gbsa_inputs(
++    compact_indices: torch.Tensor,
++    logical_positions: torch.Tensor,
++    seq_lens: torch.Tensor,
++    token_to_req: torch.Tensor,
++    block_table: torch.Tensor,
++    num_kv_heads: int,
++    query_start_loc: torch.Tensor | None = None,
++    *,
++    sort_complete_groups: bool = True,
++    dense_only: bool = False,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Prepare full-group indices for GBSA implicit residual mode.
++
++    The block table already addresses 128-token kernel pages. Residual blocks
++    are implicit (residual_block_mode=1); explicit indices contain full groups only.
++    The packed tail slots define the residual visibility so MTP skip-topk steps
++    reuse both parts of the step-0 selection.
++    Every output element is written before use. No device-to-host reads or
++    process-global tensor cache are introduced; inputs can change every call.
++    """
++    rows = compact_indices.shape[0]
++    groups = compact_indices.shape[1] - 3
++    columns = block_table.shape[1]
++    sparse_idx = torch.empty((num_kv_heads, rows, groups), dtype=torch.int32, device=compact_indices.device)
++    sparse_count = torch.empty((num_kv_heads, rows), dtype=torch.int32, device=compact_indices.device)
++    if query_start_loc is None:
++        visible = torch.empty((rows,), dtype=torch.int32, device=compact_indices.device)
++        cu_query = torch.empty((rows + 1,), dtype=torch.int64, device=compact_indices.device)
++        row_table = torch.empty((rows, columns), dtype=block_table.dtype, device=block_table.device)
++    else:
++        visible = seq_lens
++        cu_query = query_start_loc
++        row_table = block_table
++    if rows == 0:
++        if query_start_loc is None:
++            cu_query.zero_()
++        return sparse_idx, sparse_count, visible, cu_query, row_table
++    group_block = triton.next_power_of_2(groups)
++    # The native sorter operates on the padded tile; masked stores let partial
++    # logical widths share it. Tiny widths retain the compacting fallback.
++    sort_complete_groups = sort_complete_groups and group_block >= 32
++    _prepare_qsa_gbsa_rows_kernel[(rows,)](
++        compact_indices,
++        logical_positions,
++        seq_lens,
++        token_to_req,
++        block_table,
++        sparse_idx,
++        sparse_count,
++        visible,
++        cu_query,
++        row_table,
++        compact_indices.stride(0),
++        compact_indices.stride(1),
++        block_table.stride(0),
++        block_table.stride(1),
++        logical_positions.stride(0),
++        seq_lens.stride(0),
++        token_to_req.stride(0),
++        block_table.shape[0],
++        rows,
++        columns,
++        GROUPS=groups,
++        GROUP_BLOCK=group_block,
++        KV_HEADS=num_kv_heads,
++        TABLE_BLOCK=triton.next_power_of_2(columns),
++        REQUEST_LAYOUT=query_start_loc is not None,
++        SORT_COMPLETE_GROUPS=sort_complete_groups,
++        DENSE_ONLY=dense_only,
++        num_warps=1,
++    )
++    return sparse_idx, sparse_count, visible, cu_query, row_table
+diff --git a/vllm_ascend/qwen4_alignment/q4_gbsa_whole_rows.py b/vllm_ascend/qwen4_alignment/q4_gbsa_whole_rows.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..530f3830370e9d45d722d3899719b2937d77b23d
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_gbsa_whole_rows.py
+@@ -0,0 +1,22 @@
++"""Select the CANN v8 whole-query schedule without changing sparse indices or the model's arithmetic."""
++
++import torch
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _whole_rows(header):
++    i = tl.arange(0, 16)
++    known = (tl.load(header) == 0x5341534D) & (tl.load(header + 1) == 8) & (tl.load(header + 2) == 272)
++    flags = tl.load(header + 8)
++    # Under v8, the non-FD schedule uses the original SA task count at index 4.
++    # The regular kernel distributes those complete queries across the physical cores.
++    use = known & (flags == 3)
++    tl.store(header + i, tl.where(i == 8, 2, 0), mask=use & (i >= 5) & (i <= 10))
++
++
++def whole_rows(metadata):
++    if metadata.dtype != torch.int32 or not metadata.is_contiguous() or metadata.numel() != 1024:
++        raise ValueError("Expected Ascend 950 GBSA v8 int32[1024] metadata")
++    _whole_rows[(1,)](metadata)
++    return metadata
+diff --git a/vllm_ascend/qwen4_alignment/q4_logical_sparse.py b/vllm_ascend/qwen4_alignment/q4_logical_sparse.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0977681e407b1ead480ea40367d278d332b8854
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_logical_sparse.py
+@@ -0,0 +1,100 @@
++"""Run native explicit-token GBSA with the actual request page tables."""
++
++import torch
++from vllm_ascend.qwen4_alignment.q4_gbsa_whole_rows import whole_rows
++from vllm.triton_utils import tl, triton
++from vllm_ascend.ops.gbsa import generic_block_sparse_attention, generic_block_sparse_attention_metadata
++
++
++@triton.jit
++def _logical(ids, tab, req, pos, lens, out, counts, nreq, cols, ir, ic, tr, tc, rr, pr, lr):
++    row = tl.program_id(0)
++    r = tl.load(req + row * rr)
++    r = tl.where(r < 0, r + nreq, r)
++    p = tl.load(pos + row * pr)
++    limit = tl.minimum(p + 1, tl.load(lens + r * lr))
++    i = tl.arange(0, 512)
++    g = tl.load(ids + row * ir + i * ic, mask=p >= 2048, other=-1)
++    valid = (g >= 0) & (g < limit // 4)
++    bits = tl.where(valid, g + 0x00800000, 0x7F000000).to(tl.float32, bitcast=True)
++    s = tl.extra.cann.extension.sort(bits[None, :], dim=1, descending=False)
++    g = s.reshape((512,)).to(tl.int32, bitcast=True) - 0x00800000
++    pg = tl.load(tab + r * tr + g // 32 * tc, mask=(g >= 0) & (g < limit // 4) & (g // 32 < cols), other=-1)
++    valid = pg >= 0
++    dst = tl.cumsum(valid.to(tl.int32), 0) - 1
++    for j in tl.static_range(4):
++        tl.store(out + row * 2051 + dst * 4 + j, g * 4 + j, mask=valid)
++    offset = 4 * tl.sum(valid.to(tl.int32), 0)
++    j = tl.arange(0, 4)
++    tail = tl.load(ids + row * ir + (512 + j) * ic, mask=(p >= 2048) & (j < 3), other=-1)
++    pg = tl.load(tab + r * tr + tail // 128 * tc, mask=(tail >= 0) & (tail < limit) & (tail // 128 < cols), other=-1)
++    ok = pg >= 0
++    dst = tl.cumsum(ok.to(tl.int32), 0) - 1
++    tl.store(out + row * 2051 + offset + dst, tail, mask=ok)
++    total = offset + tl.sum(ok.to(tl.int32), 0)
++    z = tl.arange(0, 4096)
++    tl.store(out + row * 2051 + z, tl.where((total == 0) & (z == 0), 0, -1), mask=(z >= total) & (z < 2051))
++    tl.store(counts + row, tl.maximum(total, 1))
++
++
++def logical(q, k, v, ids, table, req, pos, lens, output, *, cu, max_query, all_sparse=True):
++    if (
++        len(q)
++        and q.dtype == torch.bfloat16
++        and q.shape[1:] == (4, 256)
++        and k.shape[1:3] == (128, 1)
++        and ids.shape[1] == 515
++    ):
++        from vllm_ascend.qwen4_alignment.q4_response_union import response
++
++        return response(q, k, v, ids, table, req, pos, lens, output, all_sparse=all_sparse)
++    n, heads, dim = q.shape
++    sel = torch.empty((1, n, 2051), device=q.device, dtype=torch.int32)
++    counts = torch.empty((1, n), device=q.device, dtype=torch.int32)
++    _logical[(n,)](
++        ids,
++        table,
++        req,
++        pos,
++        lens,
++        sel,
++        counts,
++        len(lens),
++        table.shape[1],
++        *ids.stride(),
++        *table.stride(),
++        req.stride(0),
++        pos.stride(0),
++        lens.stride(0),
++    )
++    common = dict(
++        cu_seqlens_q=cu,
++        seqused_kv=lens,
++        mask_mode=0,
++        softmax_precision=0,
++        layout_q="TND",
++        layout_kv="PA_BBND",
++        layout_sparse_pattern=4,
++        residual_block_mode=0,
++    )
++    meta = generic_block_sparse_attention_metadata(
++        sel, counts, heads, 1, dim, [1, 1], max_seqlen_q=max_query, max_seqlen_kv=128 * table.shape[1], **common
++    )
++    direct = all_sparse and output.is_contiguous()
++    tmp = output if direct else torch.empty_like(q)
++    generic_block_sparse_attention(
++        q.contiguous(),
++        k,
++        v,
++        sel,
++        counts,
++        [1, 1],
++        metadata=whole_rows(meta),
++        block_table=table.contiguous(),
++        softmax_scale=0.0625,
++        out=tmp,
++        **common,
++    )
++    if not direct:
++        output.copy_(tmp if all_sparse else torch.where(pos[:, None, None] >= 2048, tmp, output))
++    return output
+diff --git a/vllm_ascend/qwen4_alignment/q4_phase_gdn.py b/vllm_ascend/qwen4_alignment/q4_phase_gdn.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b08293ce1251a56f036ce87f689c826c43315c8
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_phase_gdn.py
+@@ -0,0 +1,196 @@
++"""Compute a canonical chunk-aligned prompt prefix with the Ascend inference operator."""
++
++from .state import scheduler_spans
++from functools import lru_cache
++
++import torch
++from fla_npu.ops.ascendc import chunk_gated_delta_rule_fwd
++from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
++
++
++
++def prefix_length(prompt_tokens):
++    # Leave the final prompt row on the recurrent path, including one-row prompts.
++    return max(0, (prompt_tokens - 1) // 32 * 32)
++
++
++@lru_cache(maxsize=64)
++def layout(lengths):
++    offsets, chunks = [0], []
++    for i, length in enumerate(lengths):
++        if length <= 0 or length % 32:
++            raise ValueError(f"Unaligned GDN prefix span: {length}")
++        offsets.append(offsets[-1] + length)
++        for j in range(length // 32):
++            chunks.extend((i, j))
++    return tuple(offsets), tuple(chunks)
++
++
++def prefix_forward(q, k, v, a, b, alog, bias, state, lengths):
++    from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
++
++    init_device_properties_triton()
++    offsets, chunks = layout(tuple(lengths))
++    gate, beta = fused_gdn_gating_patch(alog, a.contiguous(), b.contiguous(), bias, output_raw_beta=True)
++    out, end, *_ = chunk_gated_delta_rule_fwd(
++        q.contiguous().unsqueeze(0),
++        k.contiguous().unsqueeze(0),
++        v.contiguous().unsqueeze(0),
++        gate.reshape(1, len(q), -1).float().contiguous(),
++        beta.reshape(1, len(q), -1).to(v.dtype).contiguous(),
++        initial_state=state.contiguous(),
++        output_final_state=True,
++        chunk_size=32,
++        cu_seqlens=offsets,
++        chunk_indices=chunks,
++        scale=k.shape[-1] ** -0.5,
++        layout="BSND",
++        use_exp2=False,
++        use_qk_l2norm_in_kernel=True,
++        use_beta_sigmoid_in_kernel=True,
++        allow_neg_eigval=False,
++        disable_recompute=False,
++        state_v_first=True,
++    )
++    return out.reshape_as(v), end
++
++
++def actor_prompt_tokens(batch):
++    ids = batch["input_ids"]
++    if len(ids.unbind()) != 1:
++        raise ValueError("The phase-aware actor requires the configured single-sequence microbatch")
++    if "q4_prompt_tokens" in batch:
++        length = int(batch["q4_prompt_tokens"].reshape(-1)[0])
++    elif "prompts" in batch and batch["prompts"].is_nested:
++        length = batch["prompts"].unbind()[0].numel()
++    elif (
++        "attention_mask" in batch
++        and not batch["attention_mask"].is_nested
++        and "response_mask" in batch
++        and not batch["response_mask"].is_nested
++    ):
++        width = batch["attention_mask"].shape[-1] - batch["response_mask"].shape[-1]
++        length = int(batch["attention_mask"][0, :width].sum())
++    else:
++        # Response mask contains exactly the response positions (including EOS);
++        # masked loss elements are still physical input rows.
++        field = next(
++            (k for k in ("responses", "response_mask", "loss_mask") if k in batch and batch[k].is_nested), None
++        )
++        if field is None:
++            raise ValueError(f"Missing prompt boundary in actor fields {tuple(batch.keys())}")
++        length = ids.unbind()[0].numel() - batch[field].unbind()[0].numel()
++    if not 0 < length <= ids.unbind()[0].numel():
++        raise ValueError("Invalid unpadded prompt boundary")
++    return length
++
++
++def actor_prefix(batch):
++    return prefix_length(actor_prompt_tokens(batch))
++
++
++def make_plan(spans, lengths, num_decodes, starts):
++    if spans is None:
++        return None
++    bounds = [0]
++    for length in lengths:
++        bounds.append(bounds[-1] + length)
++    rows = spans[num_decodes : num_decodes + len(lengths)]
++    if len(rows) < len(lengths) and not any(lengths[len(rows) :]):
++        rows = (*rows, *((0, 0, 0),) * (len(lengths) - len(rows)))
++    if len(rows) != len(lengths) or any(count != length for (_, count, _), length in zip(rows, lengths, strict=True)):
++        raise ValueError(f"GDN scheduler and attention layouts differ: {rows}, {lengths}")
++    cuts = [max(0, min(count, end - start)) for start, count, end in rows]
++    if not any(cuts):
++        return None
++    if any(cut and (cut % 32 or start % 32) for cut, (start, _, _) in zip(cuts, rows, strict=True)):
++        raise ValueError(f"A scheduled chunk crosses the agreed 32-token boundary: {rows}")
++
++    def group(part):
++        indexes, tokens, sizes = [], [], []
++        for i, (begin, cut, length) in enumerate(zip(bounds[:-1], cuts, lengths, strict=True)):
++            lo, hi = (begin, begin + cut) if part == "prefix" else (begin + cut, begin + length)
++            if hi > lo:
++                indexes.append(i)
++                tokens.extend(range(lo, hi))
++                sizes.append(hi - lo)
++        size = len(tokens)
++        if size == 0:
++            return None
++        if size == bounds[-1]:
++            selection = None
++        elif tokens[-1] - tokens[0] + 1 == size:
++            selection = slice(tokens[0], tokens[-1] + 1)
++        else:
++            selection = torch.tensor(tokens, device=starts.device, dtype=torch.long)
++        states = None if len(indexes) == len(lengths) else torch.tensor(indexes, device=starts.device, dtype=torch.long)
++        head = (tuple(sizes), selection, states)
++        if part == "prefix":
++            return head
++        from vllm_ascend.qwen4_alignment.q4_recurrent import prefill_layout
++
++        offsets = torch.tensor([0, *sizes], device=starts.device, dtype=torch.int32).cumsum(0, dtype=torch.int32)
++        return (*head, prefill_layout(offsets, size))
++
++    return group("prefix"), group("tail")
++
++
++def packet_forward(query, key, value, a, b, starts, slots, has_state, state, params, layer, normal_layout, plan):
++    from vllm_ascend.qwen4_alignment.q4_recurrent import q4_recur_prefill
++
++    if plan is None:
++        return q4_recur_prefill(query, key, value, a, b, starts, slots, has_state, state, params, layer, normal_layout)
++    from fla_npu.ops.ascendc import recurrent_gated_delta_rule
++    from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
++
++    q, k, v = (t.squeeze(0) for t in (query, key, value))
++    buffers = (q, k, v, a, b)
++    initial = gather_ssm_states(state, slots, has_state).contiguous()
++    output = torch.empty_like(v)
++    for chunk, group in enumerate(plan):
++        if group is None:
++            continue
++        sizes, selection, states = group[:3]
++        if isinstance(selection, slice):
++            qq, kk, vv, aa, bb = (t[selection] for t in buffers)
++        else:
++            qq, kk, vv, aa, bb = (t.index_select(0, selection) if selection is not None else t for t in buffers)
++        h = initial.index_select(0, states) if states is not None else initial
++        if chunk == 0:
++            y, new = prefix_forward(qq, kk, vv, aa, bb, layer.A_log, layer.dt_bias, h, sizes)
++        else:
++            scratch = torch.cat((torch.zeros_like(h[:1]), h))
++            cu, ids = group[3]
++            # Both phase paths consume raw gate and beta, including mixed packets.
++            args = dict(
++                use_qk_l2norm_in_kernel=True,
++                use_gate_in_kernel=True,
++                use_beta_sigmoid_in_kernel=True,
++                A_log=layer.A_log.float().contiguous(),
++                dt_bias=layer.dt_bias.float().contiguous(),
++            )
++            y = recurrent_gated_delta_rule(
++                qq.contiguous(),
++                kk.contiguous(),
++                vv.contiguous(),
++                scratch,
++                g=aa.contiguous(),
++                beta=bb.contiguous(),
++                scale=kk.shape[-1] ** -0.5,
++                actual_seq_lengths=cu,
++                ssm_state_indices=ids,
++                **args,
++            )
++            new = scratch[1:]
++        if states is None:
++            initial = new
++        else:
++            initial.index_copy_(0, states, new)
++        if selection is None:
++            output = y.reshape_as(v)
++        elif isinstance(selection, slice):
++            output[selection].copy_(y.reshape_as(vv))
++        else:
++            output.index_copy_(0, selection, y.reshape_as(vv))
++    scatter_ssm_states_(state, slots, initial)
++    return output.unsqueeze(0)
+diff --git a/vllm_ascend/qwen4_alignment/q4_prefill_rows.py b/vllm_ascend/qwen4_alignment/q4_prefill_rows.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6a6bfe179348ce2fb2d206dbe944fd48480f6ec
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_prefill_rows.py
+@@ -0,0 +1,114 @@
++"""Run dense and sparse QSA only on their respective packed query rows."""
++
++from .state import prompt_spans
++from dataclasses import dataclass
++
++import torch
++
++
++
++@dataclass
++class Group:
++    rows: object
++    requests: object
++    token_request: torch.Tensor
++    starts: torch.Tensor
++    lengths: torch.Tensor
++    max_count: int
++    pages: int
++
++
++def make_groups(spans, rows, device):
++    if spans is None or sum(n for _, n, _ in spans) != rows:
++        return None
++    from vllm_ascend.qwen4_alignment.q4_prompt_qsa import MAX_CANONICAL_TOKENS
++
++    groups = [[], []]
++    prompt_intervals = []
++    offset = 0
++    for request, (start, count, prompt_prefix) in enumerate(spans):
++        dense = max(0, min(count, 2048 - start))
++        grouped = max(dense, min(count, min(prompt_prefix, MAX_CANONICAL_TOKENS) - start))
++        if dense:
++            groups[0].append((request, offset, dense, start + dense))
++        if grouped > dense:
++            prompt_intervals.append((request, offset + dense, grouped - dense, start + dense))
++        if count > grouped:
++            groups[1].append((request, offset + grouped, count - grouped, start + count))
++        offset += count
++    if all(start + count <= 2048 for start, count, _ in spans):
++        return None
++
++    def pack(records):
++        if not records:
++            return None
++        reqs, first, count, lens = zip(*records, strict=True)
++        limit = first[-1] + count[-1]
++        if sum(count) == limit - first[0]:
++            selection = slice(first[0], limit)
++        else:
++            selection = torch.tensor([j for _, s, n, _ in records for j in range(s, s + n)], device=device)
++        take = None if reqs == tuple(range(len(spans))) else torch.tensor(reqs, device=device)
++        offsets = [0]
++        for size in count:
++            offsets.append(offsets[-1] + size)
++        # Input segment boundaries are host-owned. Transfer once and share across layers.
++        tokens = torch.tensor([i for i, n in enumerate(count) for _ in range(n)], device=device, dtype=torch.int32)
++        starts = torch.tensor(offsets, device=device, dtype=torch.int64)
++        ends = torch.tensor(lens, device=device, dtype=torch.int32)
++        return Group(selection, take, tokens, starts, ends, max(count), (max(lens) + 127) // 128)
++
++    return (pack(groups[0]), pack(groups[1]), tuple(prompt_intervals))
++
++
++def run_groups(groups, q, k, v, ids, table, positions, output):
++    from vllm_ascend.qwen4_alignment.q4_gbsa import qsa_gbsa_attention
++    from vllm_ascend.qwen4_alignment.q4_logical_sparse import logical
++    from vllm_ascend.qwen4_alignment.q4_prompt_qsa import prompt_qsa
++
++    dense, response, intervals = groups
++    for request, offset, count, start in intervals:
++        rows = slice(offset, offset + count)
++        prompt_qsa(q[rows], k, v, ids[rows], table[request : request + 1], start, output[rows])
++    for grouped, group in zip((True, False), (dense, response), strict=True):
++        if group is None:
++            continue
++        idx = group.rows
++        pages = table[:, : group.pages]
++        if group.requests is not None:
++            pages = pages.index_select(0, group.requests)
++        selection = isinstance(idx, slice)
++        qq, ii, pp = (t[idx] if selection else t.index_select(0, idx) for t in (q, ids, positions))
++        dst = output[idx] if selection else torch.empty_like(qq)
++        if grouped:
++            qsa_gbsa_attention(
++                qq,
++                k,
++                v,
++                ii,
++                pages,
++                group.token_request,
++                pp,
++                group.lengths,
++                dst,
++                query_start_loc=group.starts,
++                max_query_len=group.max_count,
++                packed_stable=True,
++            )
++        else:
++            logical(
++                qq,
++                k,
++                v,
++                ii,
++                pages,
++                group.token_request,
++                pp,
++                group.lengths,
++                dst,
++                cu=group.starts,
++                max_query=group.max_count,
++            )
++        if not selection:
++            output.index_copy_(0, idx, dst)
++    return output
+diff --git a/vllm_ascend/qwen4_alignment/q4_prompt_qsa.py b/vllm_ascend/qwen4_alignment/q4_prompt_qsa.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3cbd10ae9aa8bbd87742ffbd5650aab1dadcbd4a
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_prompt_qsa.py
+@@ -0,0 +1,82 @@
++"""Give every long prompt position the same single-request GBSA tile on actor and rollout."""
++
++from functools import lru_cache
++
++import torch
++from vllm_ascend.qwen4_alignment.q4_gbsa import qsa_gbsa_attention
++
++WIDTH = 1024
++# At one 256-wide BF16 KV head, two 32K caches occupy 32 MiB per rank.
++MAX_CANONICAL_TOKENS = 32768
++
++
++@lru_cache(maxsize=8)
++def _coordinates(device, stream, base):
++    with torch.inference_mode(False), torch.no_grad():
++        opts = dict(device=device, dtype=torch.int32)
++        positions = torch.arange(base, base + WIDTH, **opts)
++        tail = ((positions[:, None] + 1) // 4) * 4 + torch.arange(3, **opts)
++        groups = torch.arange(512, **opts).expand(WIDTH, -1)
++        dummy = torch.cat([groups, torch.where(tail <= positions[:, None], tail, -1)], 1)
++        cu = torch.tensor([0, WIDTH], device=device, dtype=torch.int64)
++        end = torch.tensor([base + WIDTH], **opts)
++        return positions, torch.zeros_like(positions), cu, end, dummy
++
++
++def prompt_qsa(q, k, v, ids, table, start, output):
++    if start < 2048 or table.shape[0] != 1 or len(q) != len(ids):
++        raise ValueError("Expected a single sparse prompt interval")
++    if start < 8192 and len(q):
++        take = min(len(q), 8192 - start)
++        from vllm_ascend.qwen4_alignment.q4_prompt_union_lanes import logical_prompt
++
++        logical_prompt(q[:take], k, v, ids[:take], table, start, output[:take], full_prompt=8192)
++        if take < len(q):
++            prompt_qsa(q[take:], k, v, ids[take:], table, start + take, output[take:])
++        return output
++    stop = start + len(q)
++    live_pages = (stop + 127) // 128
++    if table.shape[1] < live_pages:
++        raise ValueError("Incomplete live prompt page table")
++    stream = torch.npu.current_stream(q.device).npu_stream
++    full_pages = ((stop + WIDTH - 1) // WIDTH) * WIDTH // 128
++    if 128 * full_pages > MAX_CANONICAL_TOKENS:
++        raise ValueError("Canonical attention exceeds its scratch bound")
++    real = table[0, :live_pages]
++    if full_pages > live_pages:
++        real = torch.cat((real, real[:1].expand(full_pages - live_pages)))
++    addresses = real.long()
++    local_k = k.index_select(0, addresses)
++    local_v = v.index_select(0, addresses)
++    local_table = torch.arange(full_pages, device=q.device, dtype=table.dtype)[None]
++    for base in range(start // WIDTH * WIDTH, stop, WIDTH):
++        left, right = max(start, base), min(stop, base + WIDTH)
++        src = slice(left - start, right - start)
++        dst = slice(left - base, right - base)
++        positions, requests, cu, end, dummy = _coordinates(q.device, stream, base)
++        npage = (base + WIDTH) // 128
++        pages = local_table[:, :npage]
++        if right - left == WIDTH:
++            query, selection = q[src].contiguous(), ids[src]
++        else:
++            query = q.new_zeros((WIDTH, *q.shape[1:]))
++            selection = dummy.clone()
++            query[dst].copy_(q[src])
++            selection[dst].copy_(ids[src])
++        result = torch.empty_like(query)
++        qsa_gbsa_attention(
++            query,
++            local_k[:npage],
++            local_v[:npage],
++            selection,
++            pages,
++            requests,
++            positions,
++            end,
++            result,
++            query_start_loc=cu,
++            max_query_len=WIDTH,
++            packed_stable=True,
++        )
++        output[src].copy_(result[dst])
++    return output
+diff --git a/vllm_ascend/qwen4_alignment/q4_prompt_textgr.py b/vllm_ascend/qwen4_alignment/q4_prompt_textgr.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..299519029c422f5404552fca5c1fde81bb712b5c
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_prompt_textgr.py
+@@ -0,0 +1,79 @@
++"""Schedule the native TextGatedResidual GEMMs by logical position within each prompt."""
++
++from .state import scheduled_rows
++from functools import lru_cache
++
++import torch
++import torch.nn.functional as F
++
++
++
++@lru_cache(maxsize=64)
++def plan(spans, rows):
++    """Return (packed row, real count, left padding, canonical width); width 0 uses 128-row caps."""
++    if spans is None:
++        return ()
++    parts = []
++    packed = 0
++    for start, count, cut in spans:
++        if min(start, count, cut) < 0:
++            raise ValueError("Invalid prompt span")
++        # Short prompts and all generated rows use the established 128-row kernel.
++        wide_end = cut // 512 * 512
++        left, end = start, min(start + count, wide_end)
++        while left < end:
++            # Pick the same tile from the complete prompt for both full and interrupted prefill.
++            block_start = left // 8192 * 8192
++            remaining = wide_end - block_start
++            tile = 8192
++            while tile >= 512:
++                if remaining >= tile:
++                    if left < block_start + tile:
++                        break
++                    block_start += tile
++                    remaining -= tile
++                tile //= 2
++            size = min(end, block_start + tile) - left
++            if tile < 512 or size <= 0:
++                raise ValueError("Invalid native prompt tile boundary")
++            parts.append((packed + left - start, size, left - block_start, tile))
++            left += size
++        packed += count
++    if packed > rows:
++        raise ValueError("Scheduled rows exceed the hidden state tensor")
++    if not parts:
++        return ()
++    layout = []
++    cursor = 0
++    for offset, count, pad, tile in parts:
++        if cursor < offset:
++            layout.append((cursor, offset - cursor, 0, 0))
++        layout.append((offset, count, pad, tile))
++        cursor = offset + count
++    if cursor < rows:
++        layout.append((cursor, rows - cursor, 0, 0))
++    from vllm_ascend.qwen4_alignment.q4_wide_prompt_layout import pack_wide
++
++    return pack_wide(tuple(layout))
++
++
++def execute(x, down, up, gate, gamma, channels, eps, save, layout):
++    from vllm_ascend.qwen4_alignment.q4_textgr_chunks import forward
++
++    parts = []
++    for offset, count, pad, width in layout:
++        block = x[:, offset : offset + count].contiguous()
++        if width:
++            if count != width:
++                block = F.pad(block, (0, 0, pad, width - count - pad))
++            values = torch.ops.cann_ops_transformer.text_gated_residual(
++                block, down, up, w_gate=gate, channels=channels, gamma=gamma, eps=eps, need_backward=save
++            )
++            if count != width:
++                values = tuple(v[:, pad : pad + count] if v.numel() else v for v in values)
++        else:
++            values = forward(block, down, up, gate, gamma, channels, eps, save)
++        parts.append(values)
++    if len(parts) == 1:
++        return parts[0]
++    return tuple(torch.cat(tensors, 1) if tensors[0].numel() else tensors[0] for tensors in zip(*parts, strict=True))
+diff --git a/vllm_ascend/qwen4_alignment/q4_prompt_union_lanes.py b/vllm_ascend/qwen4_alignment/q4_prompt_union_lanes.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..63141f9bf1a1f664271e06ac98186ee5f641f9ec
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_prompt_union_lanes.py
+@@ -0,0 +1,85 @@
++"""Evaluate native eight-query GBSA with a logical key order independent of adjacent queries."""
++
++import torch
++import torch.nn.functional as F
++from vllm.triton_utils import tl, triton
++from vllm_ascend.models.qwen4_exp.gbsa_union import _run_union_gbsa
++from vllm_ascend.ops import gbsa
++
++
++@triton.jit
++def _mark(ids, lookup, offset, start, width, sr, sc):
++    row = tl.program_id(0)
++    col = tl.arange(0, 512)
++    n = start + row + 1
++    groups = tl.load(ids + row * sr + col * sc)
++    valid = (groups >= 0) & (groups < n // 4) & (groups < width)
++    tl.store(lookup + (row + offset) * width + groups, 15, mask=valid)
++    lane = tl.arange(0, 4)
++    tail = tl.load(ids + row * sr + (512 + lane) * sc, mask=lane < 3, other=-1)
++    valid_tail = (tail >= 0) & (tail < n) & (tail // 4 == n // 4)
++    # The three residual indices always refer to distinct tokens in the last block.
++    mask = tl.sum(tl.where(valid_tail, 1 << (tail % 4), 0).to(tl.int32), 0)
++    tl.store(lookup + (row + offset) * width + n // 4, mask, mask=(mask != 0) & (n // 4 < width))
++
++
++@triton.jit
++def _masks(lookup, idx, cnt, out, start, width, BLOCK: tl.constexpr):
++    g = tl.program_id(0)
++    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
++    count = (start + (g + 1) * 8) // 4
++    tl.store(idx + g * width + col, tl.where(col < count, col, -1), mask=col < width)
++    if tl.program_id(1) == 0:
++        tl.store(cnt + g, count)
++    m0 = tl.full((BLOCK,), 0, tl.int32)
++    m1 = tl.full((BLOCK,), 0, tl.int32)
++    m2 = tl.full((BLOCK,), 0, tl.int32)
++    m3 = tl.full((BLOCK,), 0, tl.int32)
++    for r in tl.static_range(8):
++        v = tl.load(lookup + (g * 8 + r) * width + col, mask=col < width, other=0).to(tl.int32)
++        m0 = m0 | ((v & 1) << r)
++        m1 = m1 | (((v >> 1) & 1) << r)
++        m2 = m2 | (((v >> 2) & 1) << r)
++        m3 = m3 | (((v >> 3) & 1) << r)
++    adr = out + (g * width + col) * 4
++    tl.store(adr, m0, mask=col < width)
++    tl.store(adr + 1, m1, mask=col < width)
++    tl.store(adr + 2, m2, mask=col < width)
++    tl.store(adr + 3, m3, mask=col < width)
++
++
++def pack(ids, start, full_prompt):
++    first = start // 8 * 8
++    end = (start + len(ids) + 7) // 8 * 8
++    rows = end - first
++    width = (full_prompt + 7) // 8 * 2
++    opts = dict(device=ids.device, dtype=torch.int32)
++    lut = torch.zeros((rows, width), device=ids.device, dtype=torch.uint8)
++    idx = torch.empty((1, rows // 8, width), **opts)
++    cnt = torch.empty((1, rows // 8), **opts)
++    mask = torch.empty((1, rows // 8, width * 4), **opts)
++    _mark[(len(ids),)](ids, lut, start - first, start, width, *ids.stride())
++    _masks[(rows // 8, triton.cdiv(width, 128))](lut, idx, cnt, mask, first, width, 128)
++    return idx, cnt, mask
++
++
++def logical_prompt(q, k, v, ids, table, start, out, *, full_prompt):
++    if not (2048 <= start < start + len(q) <= full_prompt <= 8192):
++        raise ValueError("Logical union prompt requires a sparse interval within 8192 tokens")
++    first = start // 8 * 8
++    end = (start + len(q) + 7) // 8 * 8
++    left = start - first
++    right = end - start - len(q)
++    query = F.pad(q, (0, 0, 0, 0, left, right)) if left or right else q
++    mask = pack(ids, start, full_prompt)
++    cu = torch.tensor([0, len(query)], dtype=torch.int64, device=q.device)
++    lens = torch.tensor([end], dtype=torch.int32, device=q.device)
++    dst = (
++        out
++        if not left and not right and out.is_contiguous()
++        else torch.empty_like(query, memory_format=torch.contiguous_format)
++    )
++    _run_union_gbsa(gbsa, query, k, v, mask, cu, lens, table, dst, max_query_length=len(query))
++    if dst is not out:
++        out.copy_(dst[left : left + len(q)])
++    return out
+diff --git a/vllm_ascend/qwen4_alignment/q4_recurrent.py b/vllm_ascend/qwen4_alignment/q4_recurrent.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..254283d6b32db8c9561576004b6f3d9c00c83723
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_recurrent.py
+@@ -0,0 +1,50 @@
++"""Run the same A5 recurrent GDN across independent prefill requests in one FLA call."""
++
++import torch
++from fla_npu.ops.ascendc import recurrent_gated_delta_rule
++from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
++
++
++def prefill_layout(starts, rows):
++    if starts.numel() == 2:
++        lengths = starts.to(torch.int32).contiguous()
++        indices = torch.ones(rows, dtype=torch.int32, device=starts.device)
++    else:
++        lengths = torch.cat((starts[:1], starts[1:] - starts[:-1])).to(torch.int32).contiguous()
++        sequence = torch.arange(rows, dtype=starts.dtype, device=starts.device)
++        indices = torch.bucketize(sequence, starts[1:].contiguous(), right=True).int() + 1
++    return lengths, indices
++
++
++def q4_recur_prefill(query, key, value, raw_a, raw_b, starts, slots, has_state, state, params, layer, layout=None):
++    q, k, v = (x.squeeze(0).contiguous() for x in (query, key, value))
++    if q.shape[0] == 0:
++        return v.unsqueeze(0)
++    if params:
++        g, beta = raw_a.contiguous(), raw_b.contiguous()
++    else:
++        from vllm_ascend.attention.gdn import l2norm_fwd
++        from vllm_ascend.device.device_op import DeviceOperator
++
++        g, beta = DeviceOperator.fused_gdn_gating(layer.A_log, raw_a.contiguous(), raw_b.contiguous(), layer.dt_bias)
++        g, beta = g.squeeze(0).contiguous(), beta.squeeze(0).contiguous()
++        q, k = [l2norm_fwd(x.unsqueeze(0)).squeeze(0) for x in (q, k)]
++    initial = gather_ssm_states(state, slots, has_state).contiguous()
++    scratch = torch.cat((torch.zeros_like(initial[:1]), initial))
++    # The A5 FLA arch35 kernel reads the leading offset, then individual lengths.
++    # The caller provides cumulative token boundaries and persistent state slots.
++    lengths, indices = layout if layout is not None else prefill_layout(starts, len(q))
++    out = recurrent_gated_delta_rule(
++        q,
++        k,
++        v,
++        scratch,
++        g=g,
++        beta=beta,
++        scale=k.shape[-1] ** -0.5,
++        actual_seq_lengths=lengths,
++        ssm_state_indices=indices,
++        **params,
++    )
++    scatter_ssm_states_(state, slots, scratch[1:])
++    return out.unsqueeze(0)
+diff --git a/vllm_ascend/qwen4_alignment/q4_response_union.py b/vllm_ascend/qwen4_alignment/q4_response_union.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..71fc4d9d72d3625dad2e5753f958507bb45126c5
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_response_union.py
+@@ -0,0 +1,148 @@
++"""Use the same one-query native masked attention on actor and rollout response rows."""
++
++import torch
++from vllm.triton_utils import tl, triton
++from vllm_ascend.models.qwen4_exp.gbsa_union import _run_union_gbsa
++from vllm_ascend.ops import gbsa
++
++
++@triton.jit
++def _pack(ids, pages, visible, indices, counts, bits, rows, cols, sr, sc):
++    row = tl.program_id(0)
++    src = row % rows
++    limit = tl.load(visible + row)
++    lane = tl.arange(0, 512)
++    g = tl.load(ids + src * sr + lane * sc)
++    allowed = (g >= 0) & (g < limit // 4) & (g // 32 < cols)
++    page = tl.load(pages + row * cols + g // 32, mask=allowed, other=-1)
++    valid = allowed & (page >= 0)
++    count = tl.sum(valid.to(tl.int32), 0)
++    # Integer sort keys fit inside the exact FP32 encoding used by Ascend sort.
++    encoded = tl.where(valid, g + 0x00800000, 0x7F000000).to(tl.float32, bitcast=True)
++    sorted_keys = tl.extra.cann.extension.sort(encoded[None, :], dim=1, descending=False)
++    groups = sorted_keys.reshape((512,)).to(tl.int32, bitcast=True) - 0x00800000
++    j = tl.arange(0, 4)
++    tail = tl.load(ids + src * sr + (512 + j) * sc, mask=j < 3, other=-1)
++    allowed_tail = (tail >= 0) & (tail < limit) & (tail // 128 < cols)
++    tail_page = tl.load(pages + row * cols + tail // 128, mask=allowed_tail, other=-1)
++    valid_tail = allowed_tail & (tail_page >= 0)
++    tail_group = tl.max(tl.where(valid_tail, tail // 4, -1), 0)
++    has_tail = tail_group >= 0
++    tl.store(counts + row, count + has_tail.to(tl.int32))
++    tl.store(
++        indices + row * 513 + lane, tl.where(lane < count, groups, tl.where((lane == count) & has_tail, tail_group, -1))
++    )
++    tl.store(indices + row * 513 + 512, tl.where((count == 512) & has_tail, tail_group, -1))
++    # Write the mask in contiguous lanes. Each tail bit is a membership
++    # test in the three validated positions, including the last group.
++    sentinel = -8
++    t0 = tl.max(tl.where(valid_tail & (j == 0), tail, sentinel), 0)
++    t1 = tl.max(tl.where(valid_tail & (j == 1), tail, sentinel), 0)
++    t2 = tl.max(tl.where(valid_tail & (j == 2), tail, sentinel), 0)
++    col = tl.arange(0, 2048)
++    target = 4 * tail_group + col % 4
++    hit = (target == t0) | (target == t1) | (target == t2)
++    mask = (col // 4 < count) | ((col // 4 == count) & hit)
++    tl.store(bits + row * 2052 + col, mask.to(tl.int32))
++    last = 4 * tail_group + j
++    include = (last == t0) | (last == t1) | (last == t2)
++    tl.store(bits + row * 2052 + 2048 + j, ((count == 512) & include).to(tl.int32))
++
++
++@triton.jit
++def _short_table(
++    table, req, pos, lengths, take, pages, visible, cu, rows, nreq, st, sc, sr, sp, sl, capacity: tl.constexpr
++):
++    i = tl.program_id(0)
++    source = i % rows
++    request = tl.load(req + source * sr)
++    request = tl.where(request < 0, request + nreq, request)
++    loc = tl.load(pos + source * sp)
++    length = tl.load(lengths + request * sl)
++    cols = tl.arange(0, 32)
++    tl.store(pages + i * 32 + cols, tl.load(table + request * st + cols * sc))
++    tl.store(take + i, source)
++    tl.store(cu + i, i)
++    if i == 0:
++        tl.store(cu + capacity, capacity)
++    tl.store(visible + i, tl.maximum(0, tl.minimum(loc + 1, length)))
++
++
++def _geometry(table, req, pos, lengths, capacity):
++    from vllm_ascend.qwen4_alignment.q4_decode_classes import long_capture
++
++    if long_capture.get() and table.shape[1] >= 32:
++        # The router only uses this graph for 2049..4096 tokens.
++        take = torch.empty((capacity,), device=pos.device, dtype=torch.int64)
++        pages = table.new_empty((capacity, 32))
++        visible = pos.new_empty((capacity,), dtype=torch.int32)
++        cu = take.new_empty(capacity + 1)
++        _short_table[(capacity,)](
++            table,
++            req,
++            pos,
++            lengths,
++            take,
++            pages,
++            visible,
++            cu,
++            len(pos),
++            len(lengths),
++            *table.stride(),
++            req.stride(0),
++            pos.stride(0),
++            lengths.stride(0),
++            capacity,
++        )
++        return take, pages, visible, cu
++    take = torch.arange(capacity, device=pos.device) % len(pos)
++    requests = req.long()
++    if len(pos) != capacity:
++        requests = requests.index_select(0, take)
++        pos = pos.index_select(0, take)
++    requests = torch.where(requests < 0, requests + len(lengths), requests)
++    pages = table.index_select(0, requests).contiguous()
++    visible = (
++        torch.minimum(pos + 1, lengths.index_select(0, requests)).clamp(0, 128 * pages.shape[1]).int().contiguous()
++    )
++    cu = torch.arange(capacity + 1, dtype=torch.int64, device=pos.device)
++    return take, pages, visible, cu
++
++
++def _block(q, k, v, ids, table, req, pos, lengths, out, all_sparse, bank):
++    rows = len(q)
++    capacity = 32 if rows <= 32 else 64
++    if bank is None:
++        geometry = _geometry(table, req, pos, lengths, capacity)
++    else:
++        key = (
++            "q4_response_union",
++            q.device,
++            capacity,
++            tuple((x.data_ptr(), tuple(x.shape), x.stride(), x.dtype) for x in (table, req, pos, lengths)),
++        )
++        if key not in bank:
++            bank[key] = _geometry(table, req, pos, lengths, capacity)
++        geometry = bank[key]
++    take, pages, visible, cu = geometry
++    opts = dict(dtype=torch.int32, device=q.device)
++    idx = torch.empty((1, capacity, 513), **opts)
++    cnt = torch.empty((1, capacity), **opts)
++    mask = torch.empty((1, capacity, 2052), **opts)
++    _pack[(capacity,)](ids, pages, visible, idx, cnt, mask, rows, pages.shape[1], *ids.stride())
++    query = q if capacity == rows else q.index_select(0, take)
++    direct = capacity == rows and all_sparse and out.is_contiguous()
++    dst = out if direct else torch.empty_like(query, memory_format=torch.contiguous_format)
++    _run_union_gbsa(gbsa, query, k, v, (idx, cnt, mask), cu, visible, pages, dst, max_query_length=1)
++    if not direct:
++        out.copy_(dst[:rows] if all_sparse else torch.where(pos[:, None, None] >= 2048, dst[:rows], out))
++
++
++def response(q, k, v, ids, table, req, pos, lengths, out, *, all_sparse):
++    from vllm_ascend.qwen4_alignment.q4_dense_decode import decode_scope
++
++    bank = decode_scope.get()
++    for first in range(0, len(q), 64):
++        s = slice(first, first + 64)
++        _block(q[s], k, v, ids[s], table, req[s], pos[s], lengths, out[s], all_sparse, bank)
++    return out
+diff --git a/vllm_ascend/qwen4_alignment/q4_sparse_attention.py b/vllm_ascend/qwen4_alignment/q4_sparse_attention.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8f7ae9eccedfa4a4010c2f0ae89e07adcca26e99
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_sparse_attention.py
+@@ -0,0 +1,275 @@
++"""Packed sparse QSA with fixed FP32 reductions for individual long decode rows."""
++
++import torch
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _slots(
++    indices,
++    table,
++    requests,
++    positions,
++    lengths,
++    slots,
++    s_ir,
++    s_ic,
++    s_tr,
++    s_tc,
++    s_req,
++    s_pos,
++    s_len,
++    nreq,
++    pages,
++    GROUPS: tl.constexpr,
++    WIDTH: tl.constexpr,
++):
++    row = tl.program_id(0)
++    pos = tl.load(positions + row * s_pos)
++    if pos >= 2048:
++        req = tl.load(requests + row * s_req)
++        req = tl.where(req < 0, req + nreq, req)
++        visible = tl.minimum(pos + 1, tl.load(lengths + req * s_len))
++        g = tl.arange(0, GROUPS)
++        group = tl.load(indices + row * s_ir + g * s_ic)
++        valid = (group >= 0) & (group < visible // 4)
++        bits = tl.where(valid, group + 0x00800000, 0x7F000000)
++        ordered = tl.extra.cann.extension.sort(bits.to(tl.float32, bitcast=True)[None, :], dim=1, descending=False)
++        group = ordered.reshape((GROUPS,)).to(tl.int32, bitcast=True) - 0x00800000
++        valid = (group >= 0) & (group < visible // 4)
++        col = group // 32
++        physical = tl.load(table + req * s_tr + col * s_tc, mask=valid & (col < pages), other=-1)
++        tl.store(slots + row * WIDTH + g, tl.where(physical >= 0, physical * 128 + (group % 32) * 4, -1))
++        i = tl.arange(0, 4)
++        tail = tl.load(indices + row * s_ir + (GROUPS + i) * s_ic, mask=i < 3, other=-1)
++        valid = (tail >= 0) & (tail < visible)
++        col = tail // 128
++        physical = tl.load(table + req * s_tr + col * s_tc, mask=valid & (col < pages), other=-1)
++        tl.store(slots + row * WIDTH + GROUPS + i, tl.where(physical >= 0, physical * 128 + tail % 128, -1), mask=i < 3)
++
++
++@triton.jit
++def _partial(
++    q,
++    kc,
++    vc,
++    slots,
++    positions,
++    partial,
++    plan,
++    s_qr,
++    s_qh,
++    s_qd,
++    s_kp,
++    s_kt,
++    s_kh,
++    s_kd,
++    s_vp,
++    s_vt,
++    s_vh,
++    s_vd,
++    s_pos,
++    HEADS: tl.constexpr,
++    PER_KV: tl.constexpr,
++    D: tl.constexpr,
++    BLOCK: tl.constexpr,
++    CHUNKS: tl.constexpr,
++    WIDTH: tl.constexpr,
++    COMPACT: tl.constexpr,
++):
++    task = tl.program_id(0)
++    if COMPACT:
++        end = tl.load(plan) * HEADS * CHUNKS
++    else:
++        ri = tl.program_id(0)
++        end = task + (tl.load(positions + ri * s_pos) >= 2048).to(tl.int32)
++    while task < end:
++        if COMPACT:
++            row = tl.load(plan + 1 + task // (HEADS * CHUNKS))
++            h, tile = (task // CHUNKS) % HEADS, task % CHUNKS
++        else:
++            row, h, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
++        j = tile * BLOCK + tl.arange(0, BLOCK)
++        d = tl.arange(0, D)
++        col = tl.where(j < 2048, j // 4, 512 + j - 2048)
++        base = tl.load(slots + row * WIDTH + col, mask=j < 2051, other=-1)
++        valid = base >= 0
++        tok = tl.maximum(base, 0) + tl.where(j < 2048, j % 4, 0)
++        # A physical page can have stride gaps. Its base and token stride are independent.
++        pg = (tok // 128).to(tl.int64)
++        offset = (tok % 128).to(tl.int64)
++        k_base = pg * s_kp + offset * s_kt + (h // PER_KV) * s_kh
++        v_base = pg * s_vp + offset * s_vt + (h // PER_KV) * s_vh
++        query = tl.load(q + row * s_qr + h * s_qh + d * s_qd).to(tl.float32)
++        keys = tl.load(kc + k_base[:, None] + d[None, :] * s_kd, mask=valid[:, None], other=0).to(tl.float32)
++        scores = tl.where(valid, tl.sum(keys * query[None, :], axis=1) * 0.0625, -float("inf"))
++        peak = tl.max(scores, axis=0)
++        safe_peak = tl.where(peak == -float("inf"), 0.0, peak)
++        weights = tl.where(valid, tl.exp(scores - safe_peak), 0.0)
++        values = tl.load(vc + v_base[:, None] + d[None, :] * s_vd, mask=valid[:, None], other=0).to(tl.float32)
++        numer = tl.sum(weights[:, None] * values, axis=0)
++        ptr = partial + ((row * HEADS + h) * CHUNKS + tile) * (D + 2)
++        tl.store(ptr + d, numer)
++        tl.store(ptr + D, peak)
++        tl.store(ptr + D + 1, tl.sum(weights, axis=0))
++        task += tl.num_programs(0)
++
++
++@triton.jit
++def _finish(
++    partial,
++    positions,
++    output,
++    plan,
++    s_pos,
++    s_or,
++    s_oh,
++    s_od,
++    HEADS: tl.constexpr,
++    D: tl.constexpr,
++    CHUNKS: tl.constexpr,
++    TILES: tl.constexpr,
++    OUT_D: tl.constexpr,
++    COMPACT: tl.constexpr,
++):
++    task = tl.program_id(0)
++    splits: tl.constexpr = D // OUT_D
++    if COMPACT:
++        end = tl.load(plan) * HEADS * splits
++    else:
++        ri = tl.program_id(0)
++        end = task + (tl.load(positions + ri * s_pos) >= 2048).to(tl.int32)
++    while task < end:
++        if COMPACT:
++            row = tl.load(plan + 1 + task // (HEADS * splits))
++            head, split = (task // splits) % HEADS, task % splits
++        else:
++            row, head, split = tl.program_id(0), tl.program_id(1), tl.program_id(2)
++        t = tl.arange(0, TILES)
++        d = split * OUT_D + tl.arange(0, OUT_D)
++        base = partial + ((row * HEADS + head) * CHUNKS + t) * (D + 2)
++        peaks = tl.load(base + D, mask=t < CHUNKS, other=-float("inf"))
++        peak = tl.max(peaks, axis=0)
++        factors = tl.where(peaks == -float("inf"), 0.0, tl.exp(peaks - tl.where(peak == -float("inf"), 0.0, peak)))
++        den = tl.sum(tl.load(base + D + 1, mask=t < CHUNKS, other=0.0) * factors, axis=0)
++        chunks = tl.load(base[:, None] + d[None, :], mask=t[:, None] < CHUNKS, other=0.0)
++        acc = tl.sum(chunks * factors[:, None], axis=0) / tl.where(den > 0.0, den, 1.0)
++        tl.store(output + row * s_or + head * s_oh + d * s_od, acc)
++        task += tl.num_programs(0)
++
++
++@triton.jit
++def _row_plan(positions, plan, stride, rows, BLOCK: tl.constexpr):
++    r = tl.arange(0, BLOCK)
++    valid = (r < rows) & (tl.load(positions + r * stride, mask=r < rows, other=-1) >= 2048)
++    packed = tl.cumsum(valid.to(tl.int32), 0) - 1
++    tl.store(plan + 1 + packed, r, mask=valid)
++    tl.store(plan, tl.sum(valid.to(tl.int32), 0))
++
++
++def _vector_sparse_rows(
++    query, key_cache, value_cache, indices, table, requests, positions, lengths, output, compact=False
++):
++    rows, heads, dim = query.shape
++    assert dim == 256 and indices.shape == (rows, 515) and key_cache.shape[1] == 128
++    assert key_cache.shape == value_cache.shape and heads % key_cache.shape[2] == 0 and output.shape == query.shape
++    if not rows:
++        return output
++    block = 32
++    chunks = triton.cdiv(2051, block)
++    slots = torch.empty((rows, 515), dtype=torch.int32, device=query.device)
++    partial = torch.empty((rows, heads, chunks, dim + 2), dtype=torch.float32, device=query.device)
++    _slots[(rows,)](
++        indices,
++        table,
++        requests,
++        positions,
++        lengths,
++        slots,
++        *indices.stride(),
++        *table.stride(),
++        requests.stride(0),
++        positions.stride(0),
++        lengths.stride(0),
++        len(lengths),
++        table.shape[1],
++        512,
++        515,
++    )
++    plan = positions
++    if compact:
++        plan = torch.empty(rows + 1, dtype=torch.int32, device=query.device)
++        _row_plan[(1,)](positions, plan, positions.stride(0), rows, triton.next_power_of_2(rows))
++    partial_grid = (72,) if compact else (rows, heads, chunks)
++    final_grid = (72,) if compact else (rows, heads, dim // 32)
++    _partial[partial_grid](
++        query,
++        key_cache,
++        value_cache,
++        slots,
++        positions,
++        partial,
++        plan,
++        *query.stride(),
++        *key_cache.stride(),
++        *value_cache.stride(),
++        positions.stride(0),
++        heads,
++        heads // key_cache.shape[2],
++        dim,
++        block,
++        chunks,
++        515,
++        compact,
++    )
++    _finish[final_grid](
++        partial,
++        positions,
++        output,
++        plan,
++        positions.stride(0),
++        *output.stride(),
++        heads,
++        dim,
++        chunks,
++        triton.next_power_of_2(chunks),
++        32,
++        compact,
++    )
++    return output
++
++
++def sparse_rows(
++    query,
++    key_cache,
++    value_cache,
++    indices,
++    table,
++    requests,
++    positions,
++    lengths,
++    output,
++    compact=False,
++    *,
++    long_only=False,
++):
++    if query.dtype != torch.bfloat16 or query.shape[1] != 4 * key_cache.shape[2]:
++        if long_only:
++            output.zero_()
++        return _vector_sparse_rows(
++            query, key_cache, value_cache, indices, table, requests, positions, lengths, output, compact
++        )
++    if len(query) and query.shape[1:] == (4, 256) and key_cache.shape[1:3] == (128, 1) and indices.shape[1] == 515:
++        from vllm_ascend.qwen4_alignment.q4_response_union import response
++
++        return response(
++            query, key_cache, value_cache, indices, table, requests, positions, lengths, output, all_sparse=long_only
++        )
++    if long_only:
++        output.zero_()
++    from vllm_ascend.qwen4_alignment.q4_virtual_sparse import virtual_sparse
++
++    tile = 256 if len(query) >= 256 else 32
++    return virtual_sparse(
++        query, key_cache, value_cache, indices, table, requests, positions, lengths, output, batch=tile
++    )
+diff --git a/vllm_ascend/qwen4_alignment/q4_textgr_chunks.py b/vllm_ascend/qwen4_alignment/q4_textgr_chunks.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a810890c171b4a99467fb9de4813616b74dab16
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_textgr_chunks.py
+@@ -0,0 +1,35 @@
++"""Use the packaged TextGR operator or compile it into the PyTorch extension cache."""
++
++from functools import lru_cache
++from pathlib import Path
++
++
++@lru_cache(maxsize=1)
++def build():
++    import torch_npu  # noqa: F401
++    from cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual import text_gated_residual_op_builder
++    from torch.utils.cpp_extension import load
++
++    cfg = text_gated_residual_op_builder
++    cfg.ensure_initialized()
++    return load(
++        name="_vllm_ascend_textgr_chunks",
++        sources=[str(Path(__file__).with_name("textgr_chunks.cpp"))],
++        extra_include_paths=cfg.get_absolute_paths(cfg.include_paths()),
++        extra_cflags=cfg.cxx_args(),
++        extra_ldflags=cfg.extra_ldflags(),
++        verbose=True,
++    )
++
++
++if __name__ == "__main__":
++    import shutil
++
++    shutil.copy2(build().__file__, Path(__file__).with_name("_vllm_ascend_textgr_chunks.so"))
++else:
++    from importlib.util import find_spec
++
++    if find_spec(f"{__package__}._vllm_ascend_textgr_chunks") is not None:
++        from ._vllm_ascend_textgr_chunks import forward
++    else:
++        forward = build().forward
+diff --git a/vllm_ascend/qwen4_alignment/q4_virtual_sparse.py b/vllm_ascend/qwen4_alignment/q4_virtual_sparse.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..61d66a5564b62516332c2dd87ab46d1eedff2562
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_virtual_sparse.py
+@@ -0,0 +1,191 @@
++"""Run the inference GBSA on the original KV cache using a fixed virtual page layout."""
++
++import torch
++import torch.nn.functional as F
++from vllm_ascend.qwen4_alignment.q4_gbsa_whole_rows import whole_rows
++from vllm_ascend.qwen4_alignment.q4_sparse_attention import _slots
++from vllm.triton_utils import tl, triton
++from vllm_ascend.ops.gbsa import generic_block_sparse_attention, generic_block_sparse_attention_metadata
++
++
++@triton.jit
++def _virtual(
++    slots,
++    positions,
++    pages,
++    indices,
++    counts,
++    rows,
++    stride,
++    B: tl.constexpr,
++    TOKEN_IDS: tl.constexpr,
++    COLUMNS: tl.constexpr,
++    WIDTH: tl.constexpr,
++):
++    row = tl.program_id(0)
++    pos = tl.load(positions + row * stride, mask=row < rows, other=-1)
++    col = tl.arange(0, 1024)
++    addr = tl.load(slots + row * 515 + col, mask=(pos >= 2048) & (col < COLUMNS), other=-1)
++    tl.store(pages + row * COLUMNS + col, tl.maximum(addr, 0) // 128, mask=col < COLUMNS)
++    if TOKEN_IDS:
++        j = tl.arange(0, 4096)
++        g = tl.where(j < 2048, j // 4, 512 + j - 2048)
++        a = tl.load(slots + row * 515 + g, mask=(pos >= 2048) & (j < WIDTH), other=-1)
++        valid = (j < WIDTH) & (a >= 0)
++        # Each logical group has a virtual page pointing to its original physical page.
++        key = g * 128 + tl.maximum(a, 0) % 128 + tl.where(j < 2048, j % 4, 0)
++    else:
++        j = tl.arange(0, 512)
++        a = tl.load(slots + row * 515 + j, mask=pos >= 2048, other=-1)
++        valid = a >= 0
++        key = j * 32 + tl.maximum(a, 0) % 128 // 4
++    count = tl.sum(valid.to(tl.int32), 0)
++    prefix = tl.cumsum(valid.to(tl.int32), 0)
++    dest = tl.where(valid, prefix - 1, count + j - prefix)
++    value = tl.where(valid, key, tl.where((count == 0) & (j == 0), 0, -1))
++    tl.store(indices + row * WIDTH + dest, value, mask=j < WIDTH)
++    tl.store(counts + row, tl.maximum(count, 1))
++
++
++@triton.jit
++def _append_tail(
++    q,
++    k,
++    v,
++    slots,
++    prefix,
++    lse,
++    pos,
++    dest,
++    rows,
++    stride,
++    qr,
++    qh,
++    qd,
++    kp,
++    kt,
++    kh,
++    kd,
++    vp,
++    vt,
++    vh,
++    vd,
++    yr,
++    yh,
++    yd,
++    HEADS: tl.constexpr,
++    D: tl.constexpr,
++):
++    row, h = tl.program_id(0), tl.program_id(1)
++    p = tl.load(pos + row * stride)
++    if p >= 2048:
++        j = tl.arange(0, 4)
++        d = tl.arange(0, D)
++        a = tl.load(slots + row * 515 + 512 + j, mask=j < 3, other=-1)
++        valid = a >= 0
++        pg, off = (tl.maximum(a, 0) // 128).to(tl.int64), (tl.maximum(a, 0) % 128).to(tl.int64)
++        query = tl.load(q + row * qr + h * qh + d * qd).to(tl.float32)
++        keys = tl.load(k + (pg * kp + off * kt)[:, None] + d[None, :] * kd, mask=valid[:, None], other=0).to(tl.float32)
++        scores = tl.where(valid, tl.sum(keys * query[None, :], 1) * 0.0625, -float("inf"))
++        has_prefix = tl.load(slots + row * 515) >= 0
++        prefix_lse = tl.where(has_prefix, tl.load(lse + row * HEADS + h), -float("inf"))
++        peak = tl.maximum(prefix_lse, tl.max(scores, 0))
++        peak = tl.where(peak == -float("inf"), 0.0, peak)
++        w0 = tl.exp(prefix_lse - peak)
++        wt = tl.where(valid, tl.exp(scores - peak), 0.0)
++        values = tl.load(v + (pg * vp + off * vt)[:, None] + d[None, :] * vd, mask=valid[:, None], other=0).to(
++            tl.float32
++        )
++        py = tl.load(prefix + (row * HEADS + h) * D + d).to(tl.float32)
++        den = w0 + tl.sum(wt, 0)
++        y = (w0 * py + tl.sum(wt[:, None] * values, 0)) / tl.where(den > 0.0, den, 1.0)
++        tl.store(dest + row * yr + h * yh + d * yd, y)
++
++
++def virtual_sparse(query, k, v, ids, table, req, pos, lengths, output, compact=False, token_ids=True, batch=32):
++    n, heads, dim = query.shape
++    assert dim == 256 and heads == 4 and k.shape[1:3] == (128, 1)
++    assert batch in (32, 128, 256)
++    width, cols, block = (2051, 515, 1) if token_ids else (512, 512, 4)
++    device = query.device
++    cu = torch.arange(batch + 1, device=device, dtype=torch.int64)
++    visible = torch.full((batch,), cols * 128, device=device, dtype=torch.int32)
++    common = dict(
++        cu_seqlens_q=cu,
++        seqused_kv=visible,
++        mask_mode=0,
++        softmax_precision=0,
++        layout_q="TND",
++        layout_kv="PA_BBND",
++        layout_sparse_pattern=4,
++        residual_block_mode=0,
++    )
++    for start in range(0, n, batch):
++        cut = slice(start, min(start + batch, n))
++        q, idx, r, p, dst = (t[cut] for t in (query, ids, req, pos, output))
++        rows = len(q)
++        slots = torch.empty((batch, 515), device=device, dtype=torch.int32)
++        _slots[(rows,)](
++            idx,
++            table,
++            r,
++            p,
++            lengths,
++            slots,
++            *idx.stride(),
++            *table.stride(),
++            r.stride(0),
++            p.stride(0),
++            lengths.stride(0),
++            len(lengths),
++            table.shape[1],
++            512,
++            515,
++        )
++        page = torch.empty((batch, cols), device=device, dtype=torch.int32)
++        selected = torch.empty((1, batch, width), device=device, dtype=torch.int32)
++        count = torch.empty((1, batch), device=device, dtype=torch.int32)
++        _virtual[(batch,)](slots, p, page, selected, count, rows, p.stride(0), batch, token_ids, cols, width)
++        metadata = generic_block_sparse_attention_metadata(
++            selected, count, heads, 1, dim, [1, block], max_seqlen_q=1, max_seqlen_kv=cols * 128, **common
++        )
++        padded = F.pad(q, (0, 0, 0, 0, 0, batch - rows)).contiguous()
++        value = torch.empty_like(padded)
++        _, lse = generic_block_sparse_attention(
++            padded,
++            k,
++            v,
++            selected,
++            count,
++            [1, block],
++            metadata=whole_rows(metadata),
++            block_table=page,
++            softmax_scale=0.0625,
++            return_softmax_lse=not token_ids,
++            out=value,
++            **common,
++        )
++        if token_ids:
++            dst.copy_(torch.where(p[:, None, None] >= 2048, value[:rows], dst))
++        else:
++            if lse.numel() != batch * heads or lse.shape[:2] != (batch, heads):
++                raise ValueError(f"Unexpected native log-sum-exp layout: {lse.shape}")
++            _append_tail[(rows, heads)](
++                q,
++                k,
++                v,
++                slots,
++                value,
++                lse.contiguous(),
++                p,
++                dst,
++                rows,
++                p.stride(0),
++                *q.stride(),
++                *k.stride(),
++                *v.stride(),
++                *dst.stride(),
++                heads,
++                dim,
++            )
++    return output
+diff --git a/vllm_ascend/qwen4_alignment/q4_wide_prompt_layout.py b/vllm_ascend/qwen4_alignment/q4_wide_prompt_layout.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..874396c30aaa461523ee3da11586cbe3d6990405
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/q4_wide_prompt_layout.py
+@@ -0,0 +1,26 @@
++"""Pack consecutive wide prompt rows before invoking the native TextGatedResidual op."""
++
++from functools import lru_cache
++
++
++@lru_cache(maxsize=128)
++def pack_wide(layout):
++    """Preserve 128- and 512-row arithmetic and group only the 1K–8K prompt tiles."""
++    result = []
++    index = 0
++    while index < len(layout):
++        offset, count, pad, width = layout[index]
++        index += 1
++        if width < 1024:
++            result.append((offset, count, pad, width))
++            continue
++        end = offset + count
++        while index < len(layout) and layout[index][0] == end and layout[index][3] >= 1024:
++            end += layout[index][1]
++            index += 1
++        while offset < end:
++            real = min(8192, end - offset)
++            target = max(1024, 1 << (real - 1).bit_length())
++            result.append((offset, real, 0, target))
++            offset += real
++    return tuple(result)
+diff --git a/vllm_ascend/qwen4_alignment/state.py b/vllm_ascend/qwen4_alignment/state.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d18e89c67206d4e7b4bb8040f7ef96b8b0c194e1
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/state.py
+@@ -0,0 +1,19 @@
++"""Read graph and prompt metadata from the scheduler when available."""
++
++from importlib.util import find_spec
++
++if find_spec("vllm.qwen4_alignment") is not None:
++    from vllm.qwen4_alignment.state import (long_capture, dense_capture, dense_replay_metadata, capture_key, replay_key, captured_geometry, eager_bound, scheduler_spans, prompt_spans, scheduled_rows)
++else:
++    from contextvars import ContextVar
++
++    long_capture = ContextVar("q4_long_capture", default=False)
++    dense_capture = ContextVar("q4_dense_capture", default=False)
++    dense_replay_metadata = ContextVar("q4_dense_replay_metadata", default=False)
++    capture_key = ContextVar("q4_capture_key", default=None)
++    replay_key = ContextVar("q4_replay_key", default=None)
++    captured_geometry = set()
++    eager_bound = ContextVar("q4_eager_length_bound", default=None)
++    scheduler_spans = ContextVar("q4_scheduler_prompt_spans", default=None)
++    prompt_spans = ContextVar("q4_attention_prompt_spans", default=None)
++    scheduled_rows = ContextVar("q4_textgr_scheduled_rows", default=None)
+diff --git a/vllm_ascend/qwen4_alignment/textgr_chunks.cpp b/vllm_ascend/qwen4_alignment/textgr_chunks.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ad5ecd0b3c004dd51d9cf97e970197925c57eb9
+--- /dev/null
++++ b/vllm_ascend/qwen4_alignment/textgr_chunks.cpp
+@@ -0,0 +1,55 @@
++#include <algorithm>
++#include <torch/extension.h>
++#include "aclnn_common.h"
++
++namespace {
++using OptionalTensor = c10::optional<at::Tensor>;
++
++OptionalTensor output_slice(const at::Tensor& full, int64_t start, int64_t count)
++{
++    if (full.numel() == 0) {
++        return c10::nullopt;
++    }
++    return full.narrow(1, start, count);
++}
++
++std::vector<at::Tensor> textgr_chunks(
++    const at::Tensor& x, const at::Tensor& down, const at::Tensor& up,
++    const OptionalTensor& gate, const OptionalTensor& gamma, int64_t channels,
++    double eps, bool save_for_backward)
++{
++    TORCH_CHECK(x.dim() == 3 && x.size(0) == 1 && x.is_contiguous(),
++                "expected contiguous [1, sequence, features]");
++    TORCH_CHECK(x.device().type() == c10::DeviceType::PrivateUse1 && x.scalar_type() == at::kBFloat16,
++                "expected A5 BF16 input");
++    TORCH_CHECK(channels > 0 && x.size(2) % channels == 0 && down.dim() == 2,
++                "invalid gated residual shape");
++    const c10::OptionalDeviceGuard guard(x.device());
++    const auto tokens = x.size(1);
++    const auto options = x.options();
++    auto mixed = at::empty({1, tokens, x.size(2) / channels}, options);
++    auto inject = gate.has_value() ? at::empty({1, tokens, channels}, options) : at::empty({0}, options);
++    auto inv_rms = save_for_backward ? at::empty({1, tokens, channels}, options.dtype(at::kFloat))
++                                     : at::empty({0}, options.dtype(at::kFloat));
++    auto down_pre = save_for_backward ? at::empty({1, tokens, down.size(0)}, options) : at::empty({0}, options);
++    auto up_pre = save_for_backward ? at::empty(x.sizes(), options) : at::empty({0}, options);
++    constexpr int64_t cap = 128;
++    for (int64_t start = 0; start < tokens; start += cap) {
++        const int64_t count = std::min(cap, tokens - start);
++        auto input = x.narrow(1, start, count);
++        auto result = mixed.narrow(1, start, count);
++        auto inj = output_slice(inject, start, count);
++        auto inv = output_slice(inv_rms, start, count);
++        auto d = output_slice(down_pre, start, count);
++        auto u = output_slice(up_pre, start, count);
++        ACLNN_CMD(aclnnTextGatedResidual, input, down, up, gate, gamma, channels, eps,
++                  save_for_backward, result, inj, inv, d, u);
++    }
++    return {mixed, inject, inv_rms, down_pre, up_pre};
++}
++}
++
++PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
++{
++    m.def("forward", &textgr_chunks, "Execute the 128-row CANN forward directly into sequence outputs");
++}
 diff --git a/vllm_ascend/worker/v2/aclgraph_utils.py b/vllm_ascend/worker/v2/aclgraph_utils.py
-index 11bcc390e908c0ddeb0993347ae33ffe0a33840b..1650044e53dc12ae4ede9584141f346228ea2efa 100644
+index 11bcc390e908c0ddeb0993347ae33ffe0a33840b..39182f49a3c1fc44c33030018bae7e8216a8fce5 100644
 --- a/vllm_ascend/worker/v2/aclgraph_utils.py
 +++ b/vllm_ascend/worker/v2/aclgraph_utils.py
 @@ -51,6 +51,9 @@ from vllm_ascend.utils import vllm_version_is
  from vllm_ascend.worker.v2.utils import communicator_switch
- 
- 
+
+
 +
 +_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
 +
@@ -1254,7 +3538,7 @@ index 11bcc390e908c0ddeb0993347ae33ffe0a33840b..1650044e53dc12ae4ede9584141f3462
 @@ -237,18 +240,37 @@ class ModelWithContext(nn.Module):
          if self.is_draft_model_prefill:
              _EXTRA_CTX.is_draft_model_prefill = True
- 
+
 -        try:
 -            if self.device_metadata is not None:
 -                self.device_metadata.begin_forward()
@@ -1271,7 +3555,7 @@ index 11bcc390e908c0ddeb0993347ae33ffe0a33840b..1650044e53dc12ae4ede9584141f3462
 +            try:
 +                if self.device_metadata is not None:
 +                    self.device_metadata.begin_forward()
-+                from q4_dense_decode import decode_scope
++                from vllm_ascend.qwen4_alignment.q4_dense_decode import decode_scope
 +                token = decode_scope.set({})
 +                try:
 +                    return self.original_model(*args, **kwargs)
@@ -1298,7 +3582,7 @@ index 11bcc390e908c0ddeb0993347ae33ffe0a33840b..1650044e53dc12ae4ede9584141f3462
 +                    or not BreakableCUDAGraphCapture.is_active()
 +                ):
 +                    self.device_metadata.finish()
- 
+
      def get_original_model(self):
          return self.original_model
 diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
@@ -1308,7 +3592,7 @@ index 8efdb719ed5d5fc2b8bcf06b1bdfa315b0c4fb13..f94b5a9cdbb0a6bf98e246dc394ac735
 @@ -139,6 +139,9 @@ from vllm_ascend.utils import (
  )
  from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
- 
+
 +
 +_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
 +
