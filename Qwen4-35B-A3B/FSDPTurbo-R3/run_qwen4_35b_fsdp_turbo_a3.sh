@@ -59,8 +59,8 @@ export TORCH_NPU_DEVICE_CAPABILITY=${TORCH_NPU_DEVICE_CAPABILITY:-8.0}
 
 # 模型、数据与 batch 配置
 export MODEL_PATH="${MODEL_PATH:-$HOME/models/Qwen4-35B-A3B}"
-export TRAIN_FILE="${TRAIN_FILE:-$HOME/data/dapo-math-17k/dapo-math-17k.parquet}"
-export TEST_FILE="${TEST_FILE:-$HOME/data/AIME2025/test.parquet}"
+export TRAIN_FILE="${TRAIN_FILE:-$HOME/data/geo3k/train.parquet}"
+export TEST_FILE="${TEST_FILE:-$HOME/data/geo3k/test.parquet}"
 ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.5}
 TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-16}
 PPO_MINI_BATCH_SIZE=${PPO_MINI_BATCH_SIZE:-$TRAIN_BATCH_SIZE}

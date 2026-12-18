@@ -39,13 +39,23 @@ bash install.sh
 | [run_qwen4_35b_fsdp_turbo_a3.sh](run_qwen4_35b_fsdp_turbo_a3.sh) | 16 | 16 / 16 / 16 | 2 / 2 / 4 / 1 | 1000 | 第 5 步 rollout rank 0 |
 | [run_qwen4_35b_fsdp_turbo_a5.sh](run_qwen4_35b_fsdp_turbo_a5.sh) | 8 | 8 / 8 / 8 | 4 / 1 / 1 / 1 | 1 | 关闭 |
 
-两者默认均关闭评测和保存。使用 `MODEL_PATH`、`TRAIN_FILE` 和 `TEST_FILE` 覆盖下列路径。即使关闭评测也要提供验证集文件。
+### Geo3K 数据集
 
-| 变量 | A3 默认路径 | A5 默认路径 |
-| --- | --- | --- |
-| `MODEL_PATH` | `$HOME/models/Qwen4-35B-A3B` | 同 A3 |
-| `TRAIN_FILE` | `$HOME/data/dapo-math-17k/dapo-math-17k.parquet` | `$HOME/data/dapo-math-17k/train.jsonl` |
-| `TEST_FILE` | `$HOME/data/AIME2025/test.parquet` | 同 A3 |
+A3 和 A5 默认使用 Geo3K（`hiyouga/geometry3k`）。安装后，在本目录运行 verl 的预处理脚本生成训练集和验证集，保留 `images` 字段。
+
+```bash
+mkdir -p "$HOME/data/geo3k"
+python3 "${VERL_DIR:-${WORKSPACE_DIR:-$HOME/qwen4-r3}/verl}/examples/data_preprocess/geo3k.py" \
+    --local_save_dir "$HOME/data/geo3k"
+```
+
+两种配置都可用环境变量覆盖以下默认路径。默认关闭评测和保存，启动时仍需提供验证集文件。
+
+| 环境变量 | A3 / A5 默认路径 |
+| --- | --- |
+| `MODEL_PATH` | `$HOME/models/Qwen4-35B-A3B` |
+| `TRAIN_FILE` | `$HOME/data/geo3k/train.parquet` |
+| `TEST_FILE` | `$HOME/data/geo3k/test.parquet` |
 
 `TRUST_REMOTE_CODE` 默认为 `False`。实测权重依赖自定义 tokenizer 和 processor，请先审阅并确认信任 checkpoint 中的 Python 代码，再执行 `export TRUST_REMOTE_CODE=True`。
 
@@ -81,4 +91,4 @@ bash run_qwen4_35b_fsdp_turbo_a5.sh
 
 检查 `[Q4_HOOK]` 日志中 `old_log_prob` 和 `update_actor` 是否均报告 `gates=40` 和 `logits=torch.float32`。每步应有有效回答 token，`training/rollout_logprobs_diff_mean` 低于 0.01，`actor/old_logprobs_mismatch_count` 为 0。
 
-本补丁面向 `qwen4_moe`。A5 的原始入口已在八卡上完成单步验证，拆分后的脚本已进行参数对照。A3 仅验证启动参数。
+本补丁面向 `qwen4_moe`。A3 和 A5 的 Geo3K 配置均做过启动参数校验。此前 A5 八卡单步使用文本数据，Geo3K 图文训练尚未实测。

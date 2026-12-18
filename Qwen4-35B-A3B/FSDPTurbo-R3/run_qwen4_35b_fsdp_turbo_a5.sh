@@ -19,8 +19,8 @@ if (( !dry_run )); then
     root=$PWD
 fi
 export MODEL_PATH=${MODEL_PATH:-$HOME/models/Qwen4-35B-A3B}
-export TRAIN_FILE=${TRAIN_FILE:-$HOME/data/dapo-math-17k/train.jsonl}
-export TEST_FILE=${TEST_FILE:-$HOME/data/AIME2025/test.parquet}
+export TRAIN_FILE=${TRAIN_FILE:-$HOME/data/geo3k/train.parquet}
+export TEST_FILE=${TEST_FILE:-$HOME/data/geo3k/test.parquet}
 export VLLM_BATCH_INVARIANT=0
 export TORCH_NPU_DEVICE_CAPABILITY=${TORCH_NPU_DEVICE_CAPABILITY:-8.0}
 
