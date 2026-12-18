@@ -28,33 +28,37 @@
 ```bash
 export WORKSPACE_DIR="$HOME/qwen4-r3"
 bash install.sh
-cd "$WORKSPACE_DIR/verl"
-script=examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh
 ```
 
 ## 单机八卡 A5 文本验证
 
-继续使用同一终端，修改路径以匹配本地数据和算子目录。权重目录需包含原始模型配置、tokenizer、processor 和 PLE 权重。即使关闭评测也要提供验证集路径。仅在审阅并信任 checkpoint 中的 Python 文件后才启用 `TRUST_REMOTE_CODE`。实测模型需要该选项才能加载自定义 Qwen4 tokenizer 和 processor。
+在本目录运行 [run_qwen4_a5.sh](run_qwen4_a5.sh)。脚本调用补丁中的 A5 训练入口，默认跑 1 步，关闭评测、保存和 profiling。安装在其他位置时，设置 `VERL_DIR` 指向打好补丁的 verl 根目录。
+
+脚本默认从以下位置读取权重和数据。路径不同时请用对应环境变量指定绝对路径。即使关闭评测也要提供验证集文件。
+
+| 环境变量 | 默认路径 |
+| --- | --- |
+| `MODEL_PATH` | `$HOME/models/Qwen4-35B-A3B` |
+| `TRAIN_FILE` | `$HOME/data/dapo-math-17k/train.jsonl` |
+| `TEST_FILE` | `$HOME/data/AIME2025/test.parquet` |
+
+若当前环境未配置 MindSpeed-OPS 和自定义算子，请设置下列变量。脚本会保留已有环境变量，并将 FLA 算子目录放在 vLLM-Ascend 算子目录之前。
+
+- `MINDSPEED_OPS_DIR` 指向包含 `mindspeed_ops/` 的源码根目录。
+- `FLA_OPP_DIR` 指向 `fla_npu/opp/vendors/fla_npu_transformer`。
+- `VLLM_ASCEND_OPP_DIR` 指向 `vllm_ascend/_cann_ops_custom/vendors/custom_transformer`。
+
+`TRUST_REMOTE_CODE` 默认为 `False`。实测权重需要自定义 tokenizer 和 processor。请先审阅并确认信任该 checkpoint 的 Python 代码，再执行 `export TRUST_REMOTE_CODE=True`。
 
 ```bash
-export MODEL_PATH=/mnt/weight/Qwen4-35B-A3B
-export TRAIN_FILE=/inputs/dapo-math-17k/train.jsonl
-export TEST_FILE=/inputs/AIME2025/test.parquet
-export PYTHONPATH="/opt/qwen4/MindSpeed-OPS${PYTHONPATH:+:$PYTHONPATH}"
-fla=/usr/local/python3.12.13/lib/python3.12/site-packages/fla_npu/opp/vendors/fla_npu_transformer
-custom=/opt/qwen4/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer
-export ASCEND_CUSTOM_OPP_PATH="$fla:$custom${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
-export LD_LIBRARY_PATH="$custom/op_api/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export TRUST_REMOTE_CODE=True VLLM_BATCH_INVARIANT=0 TORCH_NPU_DEVICE_CAPABILITY=8.0
-unset PROFILE_STEP
-args=(trainer.val_before_train=False trainer.test_freq=-1 trainer.save_freq=-1
-      '+ray_kwargs.ray_init.runtime_env.env_vars.TORCH_NPU_DEVICE_CAPABILITY="8.0"')
-bash "$script" a5 --dry-run "${args[@]}"
-TOTAL_TRAINING_STEPS=10 bash "$script" a5 "${args[@]}"
+bash run_qwen4_a5.sh --dry-run
+bash run_qwen4_a5.sh
 ```
+
+如需跑 10 步，执行 `TOTAL_TRAINING_STEPS=10 bash run_qwen4_a5.sh`。
 
 使用 FSDP/EP/VP 8、推理 TP 4，每步 16 个 prompt，每个生成 5 条回答，输入和输出上限分别为 1024 和 2048 tokens。保持 CP=SP=1，关闭 Turbo 原生 `router_replay_plan`。PLE 分片权重按训练中的实时值逐片同步。
 
 检查 `[Q4_HOOK]` 日志中 `old_log_prob` 和 `update_actor` 是否均报告 `gates=40` 和 `logits=torch.float32`。每步应有有效回答 token，`training/rollout_logprobs_diff_mean` 低于 0.01，`actor/old_logprobs_mismatch_count` 为 0。前者比较 rollout 与旧策略，后者比较 Actor 更新前与旧策略的打分。
 
-A3 启动参数可通过 `bash "$script" a3 --dry-run` 查看，默认 16 卡、推理 TP 8。A3 仅检查了参数，未验证多模态训练或断点续训。
+A3 启动参数可通过 `bash "$WORKSPACE_DIR/verl/examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh" a3 --dry-run` 查看，默认 16 卡、推理 TP 8。A3 仅检查了参数，未验证多模态训练或断点续训。
