@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Awaitable, Callable, Literal, Sequence
 
@@ -203,6 +203,18 @@ def _classify_error(member: SyncMember, error: BaseException) -> StageFailure:
     return _failure(member, "remote_error", error, retryable=False)
 
 
+def _isolated_replica_failures(failures: tuple[StageFailure, ...]) -> tuple[StageFailure, ...]:
+    """Allow recovery from remote errors confined to one identified rollout replica."""
+    if not failures:
+        return failures
+    replica_id = failures[0].member.replica_id
+    if replica_id is None or any(f.member.side != "rollout" or f.member.replica_id != replica_id for f in failures):
+        return failures
+    return tuple(
+        replace(f, kind="isolated_replica_error", retryable=True) if f.kind == "remote_error" else f for f in failures
+    )
+
+
 async def wait_ray_stage(
     refs: Sequence[StageRef],
     *,
@@ -221,13 +233,13 @@ async def wait_ray_stage(
     its result can be used by the caller.
     """
 
-    del stage  # The stage is part of the caller's context; failures carry member identity.
     entries = list(refs)
     if not entries:
         return StageResult((), ())
 
     successes: dict[int, Any] = {}
     failures: dict[int, StageFailure] = {}
+    wait_failed = False
     unresolved: dict[int, StageRef] = {id(entry.ref): entry for entry in entries}
     deadline = time.monotonic() + max(0.0, timeout_s)
 
@@ -254,7 +266,8 @@ async def wait_ray_stage(
                 num_returns=len(pending_refs),
                 timeout=min(remaining, 1.0),
             )
-        except BaseException as error:
+        except Exception as error:
+            wait_failed = True
             for ref_id, entry in unresolved.items():
                 failures[ref_id] = _classify_error(entry.member, error)
             break
@@ -268,7 +281,7 @@ async def wait_ray_stage(
             progressed = True
             try:
                 successes[ref_id] = await asyncio.to_thread(ray_get_fn, ref)
-            except BaseException as error:
+            except Exception as error:
                 failures[ref_id] = _classify_error(entry.member, error)
 
         if not unresolved:
@@ -285,6 +298,8 @@ async def wait_ray_stage(
 
     values = tuple(successes[id(entry.ref)] for entry in entries if id(entry.ref) in successes)
     ordered_failures = tuple(failures[id(entry.ref)] for entry in entries if id(entry.ref) in failures)
+    if not wait_failed:
+        ordered_failures = _isolated_replica_failures(ordered_failures)
     return StageResult(values, ordered_failures)
 
 
@@ -331,7 +346,7 @@ async def wait_replica_stage(
                 index = task_to_index[task]
                 try:
                     successes[index] = task.result()
-                except BaseException as error:
+                except Exception as error:
                     failures[index] = _classify_error(entries[index][0], error)
 
         if not attempt_valid():
@@ -339,7 +354,7 @@ async def wait_replica_stage(
 
         values = tuple(successes[index] for index in range(len(entries)) if index in successes)
         ordered_failures = tuple(failures[index] for index in sorted(failures))
-        return StageResult(values, ordered_failures)
+        return StageResult(values, _isolated_replica_failures(ordered_failures))
     finally:
         for task in pending:
             task.cancel()

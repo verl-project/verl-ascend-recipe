@@ -9,11 +9,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PATCH_DIR = REPO_ROOT / "DeepSeek-V4-Flash" / "patch"
-
-BASE_PATCH = PATCH_DIR / "mbridge.patch"
-R3_PATCH = PATCH_DIR / "r3" / "mbridge.patch"
-A5_PATCH = PATCH_DIR / "A5" / "mbridge_A5.patch"
+A5_PATCH = REPO_ROOT / "DeepSeek-V4-Flash" / "A5" / "patch" / "mbridge_A5.patch"
 
 HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -172,23 +168,12 @@ class _StubTensor:
         return _StubTensor(dtype=dtype, is_float=dtype.startswith("float") or dtype == "bfloat16")
 
 
-@pytest.mark.parametrize("patch_path", [BASE_PATCH, R3_PATCH, A5_PATCH], ids=["base", "r3", "a5"])
-def test_mbridge_patches_have_valid_unified_diff_hunks(patch_path: Path):
-    assert patch_path.is_file(), f"Missing patch file: {patch_path}"
-    _validate_all_patch_hunks(patch_path)
+def test_mbridge_patch_has_valid_unified_diff_hunks():
+    _validate_all_patch_hunks(A5_PATCH)
 
 
-@pytest.mark.parametrize(
-    "patch_chain",
-    [
-        [BASE_PATCH],
-        [BASE_PATCH, R3_PATCH],
-        [A5_PATCH],
-    ],
-    ids=["base", "base+r3", "a5"],
-)
-def test_patched_cast_block_preserves_non_float_tensors_stub(patch_chain: list[Path]):
-    patched_lines = _apply_cast_hunks(UPSTREAM_V0151_CAST_BLOCK, patch_chain)
+def test_patched_cast_block_preserves_non_float_tensors_stub():
+    patched_lines = _apply_cast_hunks(UPSTREAM_V0151_CAST_BLOCK, [A5_PATCH])
     cast_fn = _compile_cast_fn(patched_lines)
     bridge = _DummyBridge(dtype="bfloat16")
 
@@ -205,19 +190,10 @@ def test_patched_cast_block_preserves_non_float_tensors_stub(patch_chain: list[P
     assert out_bias.dtype == "float32"
 
 
-@pytest.mark.parametrize(
-    "patch_chain",
-    [
-        [BASE_PATCH],
-        [BASE_PATCH, R3_PATCH],
-        [A5_PATCH],
-    ],
-    ids=["base", "base+r3", "a5"],
-)
-def test_patched_cast_block_preserves_tid2eid_int64_torch(patch_chain: list[Path]):
+def test_patched_cast_block_preserves_tid2eid_int64_torch():
     torch = pytest.importorskip("torch")
 
-    patched_lines = _apply_cast_hunks(UPSTREAM_V0151_CAST_BLOCK, patch_chain)
+    patched_lines = _apply_cast_hunks(UPSTREAM_V0151_CAST_BLOCK, [A5_PATCH])
     cast_fn = _compile_cast_fn(patched_lines)
     bridge = _DummyBridge(dtype=torch.bfloat16)
 

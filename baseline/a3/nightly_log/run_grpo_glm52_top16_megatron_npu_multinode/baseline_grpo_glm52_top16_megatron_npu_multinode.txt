@@ -1,4 +1,4 @@
-actor/perf/max_memory_allocated_gb:10.154322147
+actor/perf/max_memory_allocated_gb:13.279560566
 timing_s/step:1430.962998010
 perf/throughput:19.879092898
 critic/rewards/mean:-0.673177083

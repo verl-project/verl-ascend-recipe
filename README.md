@@ -1,6 +1,6 @@
 # verl-ascend-recipe
 
-`verl--ascend-recipe` hosts ascend specified recipes based on [verl](https://github.com/verl-project/verl) contributed by the community.
+`verl-ascend-recipe` hosts ascend specified recipes based on [verl](https://github.com/verl-project/verl) contributed by the community.
 
 ## Usage
 
@@ -57,6 +57,7 @@ The script requires only `bash`, `git`, `awk`, and `pip`/`pip3` on `PATH`. It do
 | dapo | [`recipe/dapo/REQUIRED_VERL.txt`](dapo/REQUIRED_VERL.txt) |
 | [DAPO predictor + EWS](dapo_predictor/README.md) | [`recipe/dapo_predictor/REQUIRED_VERL.txt`](dapo_predictor/REQUIRED_VERL.txt) |
 | dppo | [`recipe/dppo/REQUIRED_VERL.txt`](dppo/REQUIRED_VERL.txt) |
+| [Qwen3-8B LoRA merge](verl_ascend_practice/reports/lora_rl_merge/README.md) | [grpo/lora_rl_merge/REQUIRED_VERL.txt](grpo/lora_rl_merge/REQUIRED_VERL.txt) |
 | deepeyes | [`recipe/deepeyes/REQUIRED_VERL.txt`](deepeyes/REQUIRED_VERL.txt) |
 | flash_rl_ascend | [`recipe/flash_rl_ascend/REQUIRED_VERL.txt`](flash_rl_ascend/REQUIRED_VERL.txt) |
 | grpo/lora | [`grpo/lora/REQUIRED_VERL.txt`](grpo/lora/REQUIRED_VERL.txt) |
@@ -82,7 +83,7 @@ verl@git+https://github.com/verl-project/verl.git@313dfdb2199124a37189e32e6d4a6c
 
 ### Code Linting and Formatting
 
-To maximize flexiblility but minimize meaningless changes, we apply `pre-commit` but only force code linting and formatting with `ruff`. Use it as follows:
+To maximize flexibility but minimize meaningless changes, we apply `pre-commit` but only force code linting and formatting with `ruff`. Use it as follows:
 
 ```bash
 pip install pre-commit
