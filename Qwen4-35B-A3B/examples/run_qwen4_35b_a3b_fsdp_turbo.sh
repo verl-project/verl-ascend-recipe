@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export QWEN4_RL_ALIGNMENT=1
+dry_run=0
+if [[ ${1:-} == --dry-run ]]; then
+    dry_run=1
+    shift
+fi
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 : "${MODEL_PATH:?Set MODEL_PATH to the BF16 checkpoint directory}"
 : "${TRAIN_FILE:?Set TRAIN_FILE to the DAPO training file}"
@@ -11,16 +17,18 @@ export HF_DEACTIVATE_ASYNC_LOAD=1 USE_HUB_KERNELS=0 VLLM_BATCH_INVARIANT=0
 export OMP_NUM_THREADS=1 PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
 export VLLM_ASCEND_ENABLE_NZ=0 VLLM_ASCEND_ENABLE_FLASHCOMM1=0 HCCL_BUFFSIZE=1024
 export RAY_DEDUP_LOGS=0 PYTHONUNBUFFERED=1
-[[ -f "$ROOT/runtime/q4_textgr_chunks/q4_textgr_chunks.so" ]] || python3 "$ROOT/scripts/build_textgr_chunks.py" "$ROOT"
+(( dry_run )) || [[ -f "$ROOT/runtime/q4_textgr_chunks/q4_textgr_chunks.so" ]] || python3 "$ROOT/scripts/build_textgr_chunks.py" "$ROOT"
 export PYTHONPATH="$ROOT/alignment:$ROOT/runtime/q4_textgr_chunks:${PYTHONPATH:-}"
 OUT=${OUT:-"$PWD/runs/$(date +%Y%m%d-%H%M%S)-$$"}
-mkdir -p "$OUT"
-OUT=$(realpath "$OUT")
+OUT=$(realpath -m "$OUT")
 export LOG_DIR="$OUT/logs" Q4_POLICY_STEPS="${TOTAL_TRAINING_STEPS:-80}" Q4_EXACT_EVIDENCE="$OUT/evidence"
-mkdir "$Q4_EXACT_EVIDENCE"
-touch "$Q4_EXACT_EVIDENCE/FAIL_ON_NONZERO"
-trap 'echo $? > "$OUT/exit"' EXIT
-exec > >(tee "$OUT/stdout.log") 2>&1
+if (( ! dry_run )); then
+    mkdir -p "$OUT"
+    mkdir "$Q4_EXACT_EVIDENCE"
+    touch "$Q4_EXACT_EVIDENCE/FAIL_ON_NONZERO"
+    trap 'echo $? > "$OUT/exit"' EXIT
+    exec > >(tee "$OUT/stdout.log") 2>&1
+fi
 
 NDEVICES_PER_NODE=${NDEVICES_PER_NODE:-8}
 NNODES=${NNODES:-1}
@@ -90,8 +98,10 @@ if (( VP_SIZE > 1 && !has_ple )); then
 fi
 
 # Ray workers import the checkpoint's tokenizer and processor when unpickling them.
-hf_modules_cache=$(python3 -c 'from transformers.utils import HF_MODULES_CACHE; print(HF_MODULES_CACHE)')
-export PYTHONPATH="$hf_modules_cache${PYTHONPATH:+:$PYTHONPATH}"
+if (( ! dry_run )); then
+    hf_modules_cache=$(python3 -c 'from transformers.utils import HF_MODULES_CACHE; print(HF_MODULES_CACHE)')
+    export PYTHONPATH="$hf_modules_cache${PYTHONPATH:+:$PYTHONPATH}"
+fi
 
 export HCCL_CONNECT_TIMEOUT=1500
 export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
@@ -173,13 +183,13 @@ for role in actor ref; do
     fi
 done
 
-mkdir -p "$LOG_DIR"
+(( dry_run )) || mkdir -p "$LOG_DIR"
 log_file="$LOG_DIR/${EXPERIMENT_NAME}-$(date +%Y%m%d_%H%M%S).log"
 
 echo "Model=$MODEL_PATH ($model_type), NPU=$NNODES x $NDEVICES_PER_NODE, FSDP=$FSDP_SIZE EP=$EP_SIZE VP=$VP_SIZE, rollout TP=$GEN_TP PP=$GEN_PP"
 echo "Log: $log_file"
 
-python3 -m verl.trainer.main_ppo \
+cmd=(python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=grpo \
     algorithm.use_kl_in_reward=False \
     "data.train_files=$TRAIN_FILE" \
@@ -250,7 +260,14 @@ python3 -m verl.trainer.main_ppo \
     +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.weight_nz_mode=0 \
     trainer.total_epochs=30 "trainer.default_local_dir=$OUT/ckpt" "trainer.validation_data_dir=$OUT/val" \
     "hydra.run.dir=$OUT/hydra" ++ray_kwargs.ray_init.address=local \
+    '+ray_kwargs.ray_init.runtime_env.env_vars.QWEN4_RL_ALIGNMENT="1"' \
     "+ray_kwargs.ray_init.runtime_env.env_vars.Q4_EXACT_EVIDENCE=$Q4_EXACT_EVIDENCE" \
     "+ray_kwargs.ray_init.runtime_env.env_vars.Q4_POLICY_STEPS=\"$Q4_POLICY_STEPS\"" \
     "+ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH=\"$PYTHONPATH\"" \
-    "$@" 2>&1 | tee "$log_file"
+    "$@")
+if (( dry_run )); then
+    printf '%q ' "${cmd[@]}"
+    printf '\n'
+    exit 0
+fi
+"${cmd[@]}" 2>&1 | tee "$log_file"
