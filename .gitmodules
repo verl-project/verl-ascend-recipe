@@ -1,0 +1,8 @@
+[submodule "Zero-Mismatch-RL-Training/rl_zero_mismatch_vllm_ascend"]
+	path = Zero-Mismatch-RL-Training/rl_zero_mismatch_vllm_ascend
+	url = https://github.com/verl-project/verl-ascend-recipe.git
+	branch = rl_zero_mismatch_vllm_ascend
+[submodule "Zero-Mismatch-RL-Training/rl-zero-mismatch-verl"]
+	path = Zero-Mismatch-RL-Training/rl-zero-mismatch-verl
+	url = https://github.com/verl-project/verl-ascend-recipe.git
+	branch = rl-zero-mismatch-verl
