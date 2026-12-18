@@ -1,0 +1,4192 @@
+diff --git a/fsdp_turbo/distributed/expert_parallel/dispatcher.py b/fsdp_turbo/distributed/expert_parallel/dispatcher.py
+index ed5c21e712a4cf1388142a35b45e6bdd7d87ef35..224ab8db330b68a5cf0973cddc6811553168e3e5 100644
+--- a/fsdp_turbo/distributed/expert_parallel/dispatcher.py
++++ b/fsdp_turbo/distributed/expert_parallel/dispatcher.py
+@@ -31,6 +31,9 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
+ from fsdp_turbo.distributed.expert_parallel.ep_balance import EPBalanceWeights
+
+
++
++_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
++
+ def dispatch_preprocess(
+     ep_group: torch.distributed.ProcessGroup,
+     top_k_index: torch.Tensor,
+@@ -53,14 +56,32 @@ def dispatch_preprocess(
+     # Recompute reuses the forward-cached splits; all EP ranks skip the
+     # collective symmetrically, so there is no deadlock risk.
+     cached_splits = pop_dispatch_splits(expert_module)
+-    if cached_splits is not None and int(cached_splits[1].sum()) == top_k_index.numel():
+-        num_global_tokens_per_expert, input_split, output_splits = cached_splits
+-        num_global_tokens_per_local_expert = num_global_tokens_per_expert.reshape(ep_size, num_global_experts)[
+-            :, local_experts_start_id:local_experts_end_id
+-        ]
+-        num_tokens_per_local_expert = num_global_tokens_per_local_expert.sum(axis=0)
+-        global_indices = torch.repeat_interleave(expert_ids_per_ep_rank, num_global_tokens_per_local_expert.ravel())
+-        return (num_tokens_per_local_expert, global_indices), (input_split, output_splits)
++    if _QWEN4_RL_ALIGNMENT:
++        if cached_splits is not None and int(cached_splits[1].sum()) == top_k_index.numel():
++            num_global_tokens_per_expert, input_split, output_splits = cached_splits
++            num_global_tokens_per_local_expert = num_global_tokens_per_expert.reshape(ep_size, num_global_experts)[
++                :, local_experts_start_id:local_experts_end_id
++            ]
++            num_tokens_per_local_expert = num_global_tokens_per_local_expert.sum(axis=0)
++            received_tokens = sum(output_splits.tolist())
++            if received_tokens:
++                global_indices = torch.repeat_interleave(
++                    expert_ids_per_ep_rank,
++                    num_global_tokens_per_local_expert.ravel(),
++                    output_size=received_tokens,
++                )
++            else:
++                global_indices = expert_ids_per_ep_rank.new_empty((0,))
++            return (num_tokens_per_local_expert, global_indices), (input_split, output_splits)
++    else:
++        if cached_splits is not None and int(cached_splits[1].sum()) == top_k_index.numel():
++            num_global_tokens_per_expert, input_split, output_splits = cached_splits
++            num_global_tokens_per_local_expert = num_global_tokens_per_expert.reshape(ep_size, num_global_experts)[
++                :, local_experts_start_id:local_experts_end_id
++            ]
++            num_tokens_per_local_expert = num_global_tokens_per_local_expert.sum(axis=0)
++            global_indices = torch.repeat_interleave(expert_ids_per_ep_rank, num_global_tokens_per_local_expert.ravel())
++            return (num_tokens_per_local_expert, global_indices), (input_split, output_splits)
+
+     # [B*S, K] --> [E]
+     num_local_tokens_per_expert = get_num_global_tokens_per_local_expert(top_k_index, num_global_experts)
+@@ -231,21 +252,33 @@ def all2all_experts_forward_fn(
+     if ep_balance_strategy is not None:
+         gate_up_weights = ep_balance.prepare_gate_up(gate_up_weights, down_weights)
+
+-    hidden_states = experts_computation(
+-        hidden_states,
+-        permute_indices[0],
+-        gate_up_weights,
+-        down_weights,
+-        fused,
+-        act_fn=act_fn,
+-        act_limit=act_limit,
+-        act_alpha=act_alpha,
+-        ep_balance=ep_balance if ep_balance_strategy is not None else None,
+-        quant_config=quant_config,
+-        weight_owner=expert_module,
+-    )
++    if _QWEN4_RL_ALIGNMENT:
++        assert ep_balance_strategy is None and quant_config is None
++        split=permute_indices[0]
++        if hidden_states.shape[0]:
++            gu=grouped_matmul(hidden_states,split,gate_up_weights,use_eager=not fused)
++            z=swiglu(gu,dim=-1,fused=fused)
++            pieces=[grouped_matmul(t.contiguous(),split,weight.contiguous(),use_eager=not fused) for t,weight in zip(z.chunk(4,-1),down_weights.chunk(4,-1))]
++        else:
++            g,u=torch.nn.functional.linear(hidden_states,gate_up_weights[0]).chunk(2,-1)
++            pieces=[torch.nn.functional.linear(t,v) for t,v in zip((g*u).chunk(4,-1),down_weights[0].chunk(4,-1))]
++        hidden_states=alltoall_combine(ep_group,torch.cat(pieces,dim=-1),top_k_weights,unpermute_indices,split_sizes,fused)
++    else:
++        hidden_states = experts_computation(
++            hidden_states,
++            permute_indices[0],
++            gate_up_weights,
++            down_weights,
++            fused,
++            act_fn=act_fn,
++            act_limit=act_limit,
++            act_alpha=act_alpha,
++            ep_balance=ep_balance if ep_balance_strategy is not None else None,
++            quant_config=quant_config,
++            weight_owner=expert_module,
++        )
+
+-    hidden_states = alltoall_combine(ep_group, hidden_states, top_k_weights, unpermute_indices, split_sizes, fused)
++        hidden_states = alltoall_combine(ep_group, hidden_states, top_k_weights, unpermute_indices, split_sizes, fused)
+
+     if expert_module is not None:
+         record_last_expert_a2a_event(expert_module, torch.accelerator.current_stream().record_event())
+diff --git a/fsdp_turbo/distributed/expert_parallel/expert_parallel.py b/fsdp_turbo/distributed/expert_parallel/expert_parallel.py
+index c839d5c1cde19596ff25f7a5e020194e1854bca0..fb20e9742b5ec1411f954aeca4de3e19e9dca125 100644
+--- a/fsdp_turbo/distributed/expert_parallel/expert_parallel.py
++++ b/fsdp_turbo/distributed/expert_parallel/expert_parallel.py
+@@ -51,6 +51,9 @@ from fsdp_turbo.utils.log import print_rank
+ from fsdp_turbo.utils.str_match import module_name_match
+ from fsdp_turbo.utils.env import get_skip_moe_pad_tokens
+
++
++_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
++
+ if TYPE_CHECKING:
+     from fsdp_turbo.distributed.expert_parallel.mega_moe.runtime import SharedExpertCallback
+     from fsdp_turbo.fsdp_turbo_config import EPPlanConfig
+@@ -282,6 +285,10 @@ def get_experts_forward_fn(
+             result[nonpad_indices, :] = hidden_states
+             result[pad_indices, :] = pad_hidden_states
+             hidden_states = result
++        if _QWEN4_RL_ALIGNMENT:
++            if hidden_states.shape[-1]==4*hidden_dim:
++                assert not skip_pad_tokens
++                return hidden_states.view(*hidden_states_shape[:-1],4*hidden_dim)
+         return hidden_states.view(*hidden_states_shape)
+
+     def get_dispatch_experts_forward_fn(dispatch_fn):
+diff --git a/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py b/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py
+index 5c7a9ce1b06a18f446cee2e88bdc328ed8c1e562..10e1b21be9b751c8942f0b9b60e8f0d0a6ba5ef4 100644
+--- a/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py
++++ b/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py
+@@ -30,6 +30,9 @@ from fsdp_turbo.utils.str_match import module_name_match
+ from fsdp_turbo.utils.dtype import get_dtype
+
+
++
++_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
++
+ logger = logging.getLogger(__name__)
+
+
+@@ -52,21 +55,42 @@ def fully_shard_parallel_modules(
+     strategy = get_fsdp_strategy(fsdp_plan.fsdp_implementation)
+     fully_shard_fn = strategy.get_unified_fully_shard_fn()
+
+-    for module, plan in fsdp_modules.items():
+-        module_config = config.copy()
+-        module_config.update(plan)
+-        if getattr(module, "_fsdp_turbo_chunk_loss_head", False):
+-            # This head returns an FP32 loss sum rather than BF16 logits.
+-            # Keep the scalar in FP32 until normalization outside the head.
+-            policy = module_config['mp_policy']
+-            module_config['mp_policy'] = MixedPrecisionPolicy(
+-                param_dtype=policy.param_dtype,
+-                reduce_dtype=policy.reduce_dtype,
+-                output_dtype=None,
+-                cast_forward_inputs=policy.cast_forward_inputs,
+-            )
+-        hook_module = find_hook_module(module, hook_modules)
+-        fully_shard_fn(module, hook_module=hook_module, **module_config)
++    if _QWEN4_RL_ALIGNMENT:
++        for module, plan in fsdp_modules.items():
++            module_config = config.copy()
++            module_config.update(plan)
++            if module is getattr(model,"lm_head",None) or getattr(module, "_fsdp_turbo_chunk_loss_head", False):
++                # This head returns an FP32 loss sum rather than BF16 logits.
++                # Keep the scalar in FP32 until normalization outside the head.
++                policy = module_config['mp_policy']
++                module_config['mp_policy'] = MixedPrecisionPolicy(
++                    param_dtype=policy.param_dtype,
++                    reduce_dtype=policy.reduce_dtype,
++                    output_dtype=None,
++                    cast_forward_inputs=policy.cast_forward_inputs,
++                )
++            hook_module = find_hook_module(module, hook_modules)
++            fully_shard_fn(module, hook_module=hook_module, **module_config)
++        if hasattr(model,'lm_head'):
++            from dataclasses import replace
++            config['mp_policy']=replace(config['mp_policy'],output_dtype=None)
++            print('Q4_KEEP_SCORES',type(model),config['mp_policy'],flush=True)
++    else:
++        for module, plan in fsdp_modules.items():
++            module_config = config.copy()
++            module_config.update(plan)
++            if getattr(module, "_fsdp_turbo_chunk_loss_head", False):
++                # This head returns an FP32 loss sum rather than BF16 logits.
++                # Keep the scalar in FP32 until normalization outside the head.
++                policy = module_config['mp_policy']
++                module_config['mp_policy'] = MixedPrecisionPolicy(
++                    param_dtype=policy.param_dtype,
++                    reduce_dtype=policy.reduce_dtype,
++                    output_dtype=None,
++                    cast_forward_inputs=policy.cast_forward_inputs,
++                )
++            hook_module = find_hook_module(module, hook_modules)
++            fully_shard_fn(module, hook_module=hook_module, **module_config)
+     fully_shard_fn(model, **config)
+     if ignored_modules and fsdp_mesh.device_type != "cpu":
+         device = torch.device(f"{fsdp_mesh.device_type}:{torch.accelerator.current_device_index()}")
+diff --git a/fsdp_turbo/models/qwen/qwen4_moe/modeling_qwen4_moe.py b/fsdp_turbo/models/qwen/qwen4_moe/modeling_qwen4_moe.py
+index 5cd3dc22f72545d52aacf9f6b1c5e1b02f7d5122..ac6be67a81a4512557b072d91648236a43082a13 100644
+--- a/fsdp_turbo/models/qwen/qwen4_moe/modeling_qwen4_moe.py
++++ b/fsdp_turbo/models/qwen/qwen4_moe/modeling_qwen4_moe.py
+@@ -83,6 +83,9 @@ from fsdp_turbo.distributed.context_parallel.communication import (
+ )
+
+
++
++_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
++
+ logger = logging.get_logger(__name__)
+
+
+@@ -598,169 +601,178 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
+
+         b = self.in_proj_b(hidden_states)
+         a = self.in_proj_a(hidden_states)
+-        key_dim, value_dim = self.key_dim, self.value_dim
+-        num_k, num_v = self.num_k_heads, self.num_v_heads
+-        conv_weight, conv_bias = self.conv1d.weight, self.conv1d.bias
+-        if group is not None:
+-            mixed_qkv, b, a, shard = ulysses_gdn_all_to_all_heads(
+-                self,
+-                mixed_qkv,
+-                b,
+-                a,
+-                batch_size,
+-                seq_len,
+-                group,
+-                group.size(),
+-            )
+-            key_dim, value_dim = shard["local_key_dim"], shard["local_value_dim"]
+-            num_k, num_v = shard["local_num_k_heads"], shard["local_num_v_heads"]
+-            conv_weight, conv_bias = ulysses_gdn_get_conv_params(self, group.rank(), key_dim, value_dim)
+-            mixed_qkv, b, a = mixed_qkv[:, :full_len].contiguous(), b[:, :full_len], a[:, :full_len]
+-
+-        if cache is None and self.causal_conv1d_implementation == "ascendc":
+-            from fsdp_turbo.ops.causal_conv1d import causal_conv1d
++        if _QWEN4_RL_ALIGNMENT:
++            assert group is None
++            from fsdp_turbo.qwen4_alignment.q4_gdn27 import gdn
++            assert batch_size==1 and cache is None
++            core=gdn(mixed_qkv[0].contiguous(),self.conv1d.weight.squeeze(1).t().contiguous(),a,b,z,self.A_log,self.dt_bias,self.norm.weight,self.layer_norm_epsilon,self.num_k_heads,self.num_v_heads,self.layer_idx,kwargs.get("q4_phase_prefix",0))
++            parts = [F.linear(u.contiguous(), v.contiguous())
++                     for u, v in zip(core.chunk(4, -1), self.out_proj.weight.chunk(4, 1), strict=True)]
++            return (parts[0] + parts[2]) + (parts[1] + parts[3])
++        else:
++            key_dim, value_dim = self.key_dim, self.value_dim
++            num_k, num_v = self.num_k_heads, self.num_v_heads
++            conv_weight, conv_bias = self.conv1d.weight, self.conv1d.bias
++            if group is not None:
++                mixed_qkv, b, a, shard = ulysses_gdn_all_to_all_heads(
++                    self,
++                    mixed_qkv,
++                    b,
++                    a,
++                    batch_size,
++                    seq_len,
++                    group,
++                    group.size(),
++                )
++                key_dim, value_dim = shard["local_key_dim"], shard["local_value_dim"]
++                num_k, num_v = shard["local_num_k_heads"], shard["local_num_v_heads"]
++                conv_weight, conv_bias = ulysses_gdn_get_conv_params(self, group.rank(), key_dim, value_dim)
++                mixed_qkv, b, a = mixed_qkv[:, :full_len].contiguous(), b[:, :full_len], a[:, :full_len]
++
++            if cache is None and self.causal_conv1d_implementation == "ascendc":
++                from fsdp_turbo.ops.causal_conv1d import causal_conv1d
++
++                mixed_qkv, _ = causal_conv1d(
++                    mixed_qkv,
++                    conv_weight.squeeze(1).T,
++                    conv_bias,
++                    activation=self.activation,
++                    cu_seqlens=kwargs.get("cu_seq_lens_q"),
++                    head_num=2 * num_k + num_v,
++                    implementation="ascendc",
++                )
++            else:
++                mixed_qkv = causal_conv1d_forward(
++                    self.conv1d, mixed_qkv.transpose(1, 2), cache, self.layer_idx, activation=self.activation, **kwargs
++                ).transpose(1, 2)
+
+-            mixed_qkv, _ = causal_conv1d(
++            query, key, value = torch.split(
+                 mixed_qkv,
+-                conv_weight.squeeze(1).T,
+-                conv_bias,
+-                activation=self.activation,
+-                cu_seqlens=kwargs.get("cu_seq_lens_q"),
+-                head_num=2 * num_k + num_v,
+-                implementation="ascendc",
++                [
++                    key_dim,
++                    key_dim,
++                    value_dim,
++                ],
++                dim=-1,
+             )
+-        else:
+-            mixed_qkv = causal_conv1d_forward(
+-                self.conv1d, mixed_qkv.transpose(1, 2), cache, self.layer_idx, activation=self.activation, **kwargs
+-            ).transpose(1, 2)
+-
+-        query, key, value = torch.split(
+-            mixed_qkv,
+-            [
+-                key_dim,
+-                key_dim,
+-                value_dim,
+-            ],
+-            dim=-1,
+-        )
+
+-        query = query.reshape(batch_size, -1, num_k, self.head_k_dim)
+-        key = key.reshape(batch_size, -1, num_k, self.head_k_dim)
+-        value = value.reshape(batch_size, -1, num_v, self.head_v_dim)
++            query = query.reshape(batch_size, -1, num_k, self.head_k_dim)
++            key = key.reshape(batch_size, -1, num_k, self.head_k_dim)
++            value = value.reshape(batch_size, -1, num_v, self.head_v_dim)
+
+-        beta = b.sigmoid()
+-        # If the model is loaded in fp16, without the .float() here, A might be -inf
+-        if group is not None:
+-            g = ulysses_gdn_slice_a_log_dt_bias(self, a, group.rank(), num_v)
+-        else:
+-            g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+-
+-        if cache is None and self.gdn_implementation == "ascendc":
+-            from fsdp_turbo.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
+-
+-            if self.num_v_heads != self.num_k_heads:
+-                groups = self.num_v_heads // self.num_k_heads
+-                query = query.repeat_interleave(groups, dim=2)
+-                key = key.repeat_interleave(groups, dim=2)
+-            core_attn_out, _ = chunk_gated_delta_rule(
+-                query,
+-                key,
+-                value,
+-                g,
+-                beta,
+-                use_qk_l2norm_in_kernel=True,
+-                cu_seqlens=kwargs.get("cu_seq_lens_q"),
+-            )
+-        elif recurrent_state is not None and seq_len == 1:
+-            core_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
+-                query,
+-                key,
+-                value,
+-                g=g,
+-                beta=beta,
+-                initial_state=recurrent_state,
+-                output_final_state=cache is not None,
+-                use_qk_l2norm_in_kernel=True,
+-                cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
+-                **kwargs,
+-            )
+-        else:
+-            num_intermediate_recurrent_states = (
+-                cache.get_recurrent_states_to_keep(self.layer_idx) if cache is not None else 0
+-            )
+-            # Cannot be more than the number of tokens
+-            num_intermediate_recurrent_states = min(num_intermediate_recurrent_states, seq_len)
+-            # Split the inputs to retain the last num_intermediate_recurrent_states.
+-            effective_sequence_length = seq_len - num_intermediate_recurrent_states
+-            chunked_query, sequential_query = torch.tensor_split(query, [effective_sequence_length], dim=1)
+-            chunked_key, sequential_key = torch.tensor_split(key, [effective_sequence_length], dim=1)
+-            chunked_value, sequential_value = torch.tensor_split(value, [effective_sequence_length], dim=1)
+-            chunked_beta, sequential_beta = torch.tensor_split(beta, [effective_sequence_length], dim=1)
+-            chunked_g, sequential_g = torch.tensor_split(g, [effective_sequence_length], dim=1)
+-
+-            all_outputs = []
+-            # First, perform the fast chunked computation
+-            chunked_attn_out, chunked_last_recurrent_state = torch_chunk_gated_delta_rule(
+-                chunked_query,
+-                chunked_key,
+-                chunked_value,
+-                g=chunked_g,
+-                beta=chunked_beta,
+-                initial_state=recurrent_state,
+-                output_final_state=cache is not None,
+-                use_qk_l2norm_in_kernel=True,
+-                cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
+-                **kwargs,
+-            )
+-            all_outputs.append(chunked_attn_out)
+-            # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
+-            intermediate_recurrent_states = []
+-            # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
+-            if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
+-                intermediate_recurrent_states.append(chunked_last_recurrent_state)
+-            last_recurrent_state = chunked_last_recurrent_state
+-            for i in range(num_intermediate_recurrent_states):
+-                local_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
+-                    sequential_query[:, i : i + 1, ...],
+-                    sequential_key[:, i : i + 1, ...],
+-                    sequential_value[:, i : i + 1, ...],
+-                    g=sequential_g[:, i : i + 1, ...],
+-                    beta=sequential_beta[:, i : i + 1, ...],
+-                    initial_state=last_recurrent_state,
+-                    output_final_state=True,
++            beta = b.sigmoid()
++            # If the model is loaded in fp16, without the .float() here, A might be -inf
++            if group is not None:
++                g = ulysses_gdn_slice_a_log_dt_bias(self, a, group.rank(), num_v)
++            else:
++                g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
++
++            if cache is None and self.gdn_implementation == "ascendc":
++                from fsdp_turbo.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
++
++                if self.num_v_heads != self.num_k_heads:
++                    groups = self.num_v_heads // self.num_k_heads
++                    query = query.repeat_interleave(groups, dim=2)
++                    key = key.repeat_interleave(groups, dim=2)
++                core_attn_out, _ = chunk_gated_delta_rule(
++                    query,
++                    key,
++                    value,
++                    g,
++                    beta,
+                     use_qk_l2norm_in_kernel=True,
++                    cu_seqlens=kwargs.get("cu_seq_lens_q"),
++                )
++            elif recurrent_state is not None and seq_len == 1:
++                core_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
++                    query,
++                    key,
++                    value,
++                    g=g,
++                    beta=beta,
++                    initial_state=recurrent_state,
++                    output_final_state=cache is not None,
++                    use_qk_l2norm_in_kernel=True,
++                    cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
+                     **kwargs,
+                 )
+-                # Combine them
+-                all_outputs.append(local_attn_out)
+-                intermediate_recurrent_states.append(last_recurrent_state)
+-
+-            # Cat all outputs
+-            core_attn_out = torch.cat(all_outputs, dim=1)
+-
+-            # In case we needed intermediate states, we return them, otherwise the last one is the chunked one
+-            last_recurrent_state = (
+-                intermediate_recurrent_states
+-                if len(intermediate_recurrent_states) > 0
+-                else chunked_last_recurrent_state
+-            )
++            else:
++                num_intermediate_recurrent_states = (
++                    cache.get_recurrent_states_to_keep(self.layer_idx) if cache is not None else 0
++                )
++                # Cannot be more than the number of tokens
++                num_intermediate_recurrent_states = min(num_intermediate_recurrent_states, seq_len)
++                # Split the inputs to retain the last num_intermediate_recurrent_states.
++                effective_sequence_length = seq_len - num_intermediate_recurrent_states
++                chunked_query, sequential_query = torch.tensor_split(query, [effective_sequence_length], dim=1)
++                chunked_key, sequential_key = torch.tensor_split(key, [effective_sequence_length], dim=1)
++                chunked_value, sequential_value = torch.tensor_split(value, [effective_sequence_length], dim=1)
++                chunked_beta, sequential_beta = torch.tensor_split(beta, [effective_sequence_length], dim=1)
++                chunked_g, sequential_g = torch.tensor_split(g, [effective_sequence_length], dim=1)
++
++                all_outputs = []
++                # First, perform the fast chunked computation
++                chunked_attn_out, chunked_last_recurrent_state = torch_chunk_gated_delta_rule(
++                    chunked_query,
++                    chunked_key,
++                    chunked_value,
++                    g=chunked_g,
++                    beta=chunked_beta,
++                    initial_state=recurrent_state,
++                    output_final_state=cache is not None,
++                    use_qk_l2norm_in_kernel=True,
++                    cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
++                    **kwargs,
++                )
++                all_outputs.append(chunked_attn_out)
++                # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
++                intermediate_recurrent_states = []
++                # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
++                if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
++                    intermediate_recurrent_states.append(chunked_last_recurrent_state)
++                last_recurrent_state = chunked_last_recurrent_state
++                for i in range(num_intermediate_recurrent_states):
++                    local_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
++                        sequential_query[:, i : i + 1, ...],
++                        sequential_key[:, i : i + 1, ...],
++                        sequential_value[:, i : i + 1, ...],
++                        g=sequential_g[:, i : i + 1, ...],
++                        beta=sequential_beta[:, i : i + 1, ...],
++                        initial_state=last_recurrent_state,
++                        output_final_state=True,
++                        use_qk_l2norm_in_kernel=True,
++                        **kwargs,
++                    )
++                    # Combine them
++                    all_outputs.append(local_attn_out)
++                    intermediate_recurrent_states.append(last_recurrent_state)
++
++                # Cat all outputs
++                core_attn_out = torch.cat(all_outputs, dim=1)
++
++                # In case we needed intermediate states, we return them, otherwise the last one is the chunked one
++                last_recurrent_state = (
++                    intermediate_recurrent_states
++                    if len(intermediate_recurrent_states) > 0
++                    else chunked_last_recurrent_state
++                )
+
+-        # Update cache
+-        if cache is not None:
+-            cache.update_recurrent_state(last_recurrent_state, self.layer_idx)
++            # Update cache
++            if cache is not None:
++                cache.update_recurrent_state(last_recurrent_state, self.layer_idx)
+
+-        # reshape input data into 2D tensor
+-        if group is not None:
+-            core_attn_out = ulysses_gdn_all_to_all_output(pad_tensor_to_group(core_attn_out, group, dim=1), group)
+-        core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
+-        z = z.reshape(-1, self.head_v_dim)
+-        core_attn_out = self.norm(core_attn_out, z)
+-        core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
++            # reshape input data into 2D tensor
++            if group is not None:
++                core_attn_out = ulysses_gdn_all_to_all_output(pad_tensor_to_group(core_attn_out, group, dim=1), group)
++            core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
++            z = z.reshape(-1, self.head_v_dim)
++            core_attn_out = self.norm(core_attn_out, z)
++            core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
+
+-        output = self.out_proj(core_attn_out)
+-        if group is not None:
+-            output = gather_forward_split_backward(output, group, dim=1)[:, :full_len]
+-        return output
++            output = self.out_proj(core_attn_out)
++            if group is not None:
++                output = gather_forward_split_backward(output, group, dim=1)[:, :full_len]
++            return output
+
+
+ class Qwen4MoeTextMLP(nn.Module):
+@@ -848,13 +860,19 @@ class Qwen4MoeTextTopKRouter(nn.Module):
+
+     def forward(self, hidden_states):
+         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
+-        router_logits = F.linear(hidden_states, self.weight)  # (seq_len, num_experts)
+-        router_probs = torch.nn.functional.softmax(router_logits, dtype=torch.float, dim=-1)
+-        router_top_value, router_indices = torch.topk(router_probs, self.top_k, dim=-1)  # (seq_len, top_k)
+-        if self.norm_topk_prob:
+-            router_top_value /= router_top_value.sum(dim=-1, keepdim=True)
+-        router_top_value = router_top_value.to(router_logits.dtype)
+-        router_scores = router_top_value
++        if _QWEN4_RL_ALIGNMENT:
++            from fsdp_turbo.qwen4_alignment.q4_grad27 import Router
++            assert self.norm_topk_prob
++            with torch.autocast('npu',enabled=False):
++                router_logits,router_scores,router_indices=Router.apply(hidden_states.bfloat16(),self.weight.bfloat16(),self.top_k)
++        else:
++            router_logits = F.linear(hidden_states, self.weight)  # (seq_len, num_experts)
++            router_probs = torch.nn.functional.softmax(router_logits, dtype=torch.float, dim=-1)
++            router_top_value, router_indices = torch.topk(router_probs, self.top_k, dim=-1)  # (seq_len, top_k)
++            if self.norm_topk_prob:
++                router_top_value /= router_top_value.sum(dim=-1, keepdim=True)
++            router_top_value = router_top_value.to(router_logits.dtype)
++            router_scores = router_top_value
+         return router_logits, router_scores, router_indices
+
+
+@@ -869,14 +887,27 @@ class Qwen4MoeTextSparseMoeBlock(nn.Module):
+     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+         batch_size, sequence_length, hidden_dim = hidden_states.shape
+         hidden_states_reshaped = hidden_states.view(-1, hidden_dim)
+-        shared_expert_output = self.shared_expert(hidden_states_reshaped)
+-        _, routing_weights, selected_experts = self.gate(hidden_states_reshaped)
+-        expert_output = self.experts(hidden_states_reshaped, selected_experts, routing_weights)
++        if _QWEN4_RL_ALIGNMENT:
++            import torch_npu
++            x=hidden_states_reshaped.bfloat16();shared=self.shared_expert
++            sg=shared.gate_proj(x);su=shared.up_proj(x)
++            sz=torch_npu.npu_swiglu(torch.cat([sg,su],dim=-1),dim=-1)
++            scale=self.shared_expert_gate(x).sigmoid()
++            sp=[F.linear(t.contiguous(),w.contiguous())*scale for t,w in zip(sz.chunk(4,-1),shared.down_proj.weight.chunk(4,1))]
++            logits,routing_weights,selected_experts=self.gate(x)
++            ep=self.experts(x,selected_experts,routing_weights).chunk(4,-1)
++            assert len(ep)==4 and ep[0].shape==sp[0].shape
++            pieces=[a+b for a,b in zip(ep,sp)]
++            expert_output=((pieces[0]+pieces[2])+(pieces[1]+pieces[3])).view(batch_size,sequence_length,hidden_dim)
++        else:
++            shared_expert_output = self.shared_expert(hidden_states_reshaped)
++            _, routing_weights, selected_experts = self.gate(hidden_states_reshaped)
++            expert_output = self.experts(hidden_states_reshaped, selected_experts, routing_weights)
+
+-        shared_expert_output = F.sigmoid(self.shared_expert_gate(hidden_states_reshaped)) * shared_expert_output
++            shared_expert_output = F.sigmoid(self.shared_expert_gate(hidden_states_reshaped)) * shared_expert_output
+
+-        expert_output = expert_output + shared_expert_output
+-        expert_output = expert_output.reshape(batch_size, sequence_length, hidden_dim)
++            expert_output = expert_output + shared_expert_output
++            expert_output = expert_output.reshape(batch_size, sequence_length, hidden_dim)
+         return expert_output
+
+
+@@ -1122,29 +1153,43 @@ class Qwen4MoeTextPLELayer(nn.Module):
+         conv_mask: torch.Tensor | None = None,
+         **kwargs: Unpack[TransformersKwargs],
+     ) -> torch.Tensor:
+-        embeddings = kwargs.pop("prefetched_ple_rows", None)
+-        if embeddings is None:
+-            embeddings = self.ple_embedding(input_ids, cache, **kwargs)
+-        key_normed = self.norm_key(self.key_proj(embeddings)).unflatten(-1, (self.hc_count, self.hidden_size))
+-        value = self.value_proj(embeddings)
+-        query_normed = self.norm_query(hidden_states).unflatten(-1, (self.hc_count, self.hidden_size))
+-        gate = (key_normed * query_normed).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
+-        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+-        gated_value = torch.sigmoid(gate) * value.unsqueeze(-2)
+-        gated_value_normed = self.norm_conv(gated_value.flatten(-2))
+-        gated_value = gated_value.flatten(-2)
+-        if conv_mask is not None:
+-            gated_value = apply_mask_to_padding_states(gated_value, conv_mask)
+-            gated_value_normed = apply_mask_to_padding_states(gated_value_normed, conv_mask)
+-        lengths = kwargs.get("packed_lengths")
+-        if lengths is None:
+-            conv_out = self._short_conv(gated_value_normed, cache, **kwargs)
++        if _QWEN4_RL_ALIGNMENT:
++            from fsdp_turbo.qwen4_alignment.q4_ple27 import ple
++            assert cache is None and hidden_states.shape[0]==1
++            if conv_mask is not None:assert bool(conv_mask.bool().all())
++            emb = kwargs.pop("prefetched_ple_rows", None)
++            if emb is None:
++                emb = self.ple_embedding(input_ids, cache, **kwargs)
++            emb = emb.reshape(input_ids.numel(), -1).bfloat16()
++            x=hidden_states.reshape(emb.shape[0],-1).bfloat16().contiguous()
++            kv=F.linear(emb,torch.cat([self.key_proj.weight,self.value_proj.weight],0).bfloat16())
++            key,val=kv.split([x.shape[1],self.hidden_size],-1)
++            y=ple(key,val,x,self.norm_key.weight.bfloat16(),self.norm_query.weight.bfloat16(),self.norm_conv.weight.bfloat16(),self.conv1d.weight.squeeze(1).bfloat16().contiguous(),self.conv1d.dilation[0],self.norm_key.eps)
++            return y.view_as(hidden_states)
+         else:
+-            conv_out = torch.cat(
+-                [self._short_conv(doc, None) for doc in gated_value_normed.split(lengths, dim=1)], dim=1
+-            )
+-        output = gated_value + conv_out
+-        return output
++            embeddings = kwargs.pop("prefetched_ple_rows", None)
++            if embeddings is None:
++                embeddings = self.ple_embedding(input_ids, cache, **kwargs)
++            key_normed = self.norm_key(self.key_proj(embeddings)).unflatten(-1, (self.hc_count, self.hidden_size))
++            value = self.value_proj(embeddings)
++            query_normed = self.norm_query(hidden_states).unflatten(-1, (self.hc_count, self.hidden_size))
++            gate = (key_normed * query_normed).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
++            gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
++            gated_value = torch.sigmoid(gate) * value.unsqueeze(-2)
++            gated_value_normed = self.norm_conv(gated_value.flatten(-2))
++            gated_value = gated_value.flatten(-2)
++            if conv_mask is not None:
++                gated_value = apply_mask_to_padding_states(gated_value, conv_mask)
++                gated_value_normed = apply_mask_to_padding_states(gated_value_normed, conv_mask)
++            lengths = kwargs.get("packed_lengths")
++            if lengths is None:
++                conv_out = self._short_conv(gated_value_normed, cache, **kwargs)
++            else:
++                conv_out = torch.cat(
++                    [self._short_conv(doc, None) for doc in gated_value_normed.split(lengths, dim=1)], dim=1
++                )
++            output = gated_value + conv_out
++            return output
+
+
+ @auto_docstring
+@@ -1238,7 +1283,14 @@ class Qwen4MoeTextRotaryEmbedding(nn.Module):
+         # In contrast to other models, Qwen4MoeText has different position ids for the grids
+         # So position_ids is broadcast to (3, bs, positions) and freqs has shape (3, bs, positions, dim // 2)
+         position_ids = position_ids.expand(3, -1, -1)
+-        freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
++        if _QWEN4_RL_ALIGNMENT:
++            assert self.rope_type=='default' and self.inv_freq.numel()==32
++            base=float(self.config.rope_parameters['rope_theta'])
++            with torch.autocast('npu',enabled=False):
++                inv=1.0/(base**(torch.arange(0,self.inv_freq.numel()*2,2,dtype=torch.float32,device=x.device)/(self.inv_freq.numel()*2)))
++                freqs=position_ids[...,None].float()*inv
++        else:
++            freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
+         cos = freqs.cos() * self.attention_scaling
+         sin = freqs.sin() * self.attention_scaling
+
+@@ -1707,110 +1759,150 @@ class Qwen4MoeTextAttention(nn.Module):
+         cache: Cache | None = None,
+         **kwargs: Unpack[TransformersKwargs],
+     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+-        lengths = kwargs.pop("packed_lengths", None)
+-        if lengths is not None:
+-            # Compression groups and causal token indices are document-local.
+-            parts = []
+-            start = 0
+-            for length in lengths:
+-                end = start + length
+-                doc_kwargs = {
+-                    k: v for k, v in kwargs.items() if k not in ("cu_seq_lens_q", "seq_idx", "qsa_prefix_mask")
+-                }
+-                if kwargs.get("qsa_prefix_mask") is not None:
+-                    doc_kwargs["qsa_prefix_mask"] = kwargs["qsa_prefix_mask"][..., start:end, start:end].contiguous()
+-                mask = attention_mask[:, start : end + 1] - attention_mask[:, start : start + 1]
+-                part, _ = self.forward(
+-                    hidden_states[:, start:end],
+-                    tuple(x[:, start:end] for x in position_embeddings),
+-                    attention_mask=mask,
+-                    **doc_kwargs,
+-                )
+-                parts.append(part)
+-                start = end
+-            return torch.cat(parts, dim=1), None
+-        input_shape = hidden_states.shape[:-1]
+-        hidden_shape = (*input_shape, -1, self.head_dim)
+-
+-        query_states, gate = torch.chunk(
+-            self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1
+-        )
+-        gate = gate.reshape(*input_shape, -1)
++        if _QWEN4_RL_ALIGNMENT:
++            from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton,get_vectorcore_num
++            if self.layer_idx==3:
++                init_device_properties_triton()
++            assert cache is None and hidden_states.shape[0]==1
++            t=hidden_states.size(1);dev=hidden_states.device
++            assert self.head_dim==256 and self.config.num_attention_heads==16 and self.config.num_key_value_heads==2
++            x=hidden_states[0].bfloat16()
++        else:
++            lengths = kwargs.pop("packed_lengths", None)
++            if lengths is not None:
++                # Compression groups and causal token indices are document-local.
++                parts = []
++                start = 0
++                for length in lengths:
++                    end = start + length
++                    doc_kwargs = {
++                        k: v for k, v in kwargs.items() if k not in ("cu_seq_lens_q", "seq_idx", "qsa_prefix_mask")
++                    }
++                    if kwargs.get("qsa_prefix_mask") is not None:
++                        doc_kwargs["qsa_prefix_mask"] = kwargs["qsa_prefix_mask"][..., start:end, start:end].contiguous()
++                    mask = attention_mask[:, start : end + 1] - attention_mask[:, start : start + 1]
++                    part, _ = self.forward(
++                        hidden_states[:, start:end],
++                        tuple(x[:, start:end] for x in position_embeddings),
++                        attention_mask=mask,
++                        **doc_kwargs,
++                    )
++                    parts.append(part)
++                    start = end
++                return torch.cat(parts, dim=1), None
++            input_shape = hidden_states.shape[:-1]
++            hidden_shape = (*input_shape, -1, self.head_dim)
++
++            query_states, gate = torch.chunk(
++                self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1
++            )
++            gate = gate.reshape(*input_shape, -1)
+
+-        query_states = self.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
+-        key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+-        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
++            query_states = self.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
++            key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
++            value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+
+         cos, sin = position_embeddings
+-        query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
++        if _QWEN4_RL_ALIGNMENT:
++            rotary=torch.cat([cos.reshape(t,-1)[:,:32],sin.reshape(t,-1)[:,:32]],-1).bfloat16().contiguous()
++            from fsdp_turbo.qwen4_alignment.q4_sparse29 import select
++            pos=torch.arange(t,device=dev,dtype=torch.int32)
++            index = select(self.indexer, x, rotary, kwargs.get("q4_hc_prompt_tokens", 0))
++            qg=self.q_proj(x).chunk(4,-1);ks=self.k_proj(x).chunk(2,-1);vs=self.v_proj(x).chunk(2,-1)
++            from fsdp_turbo.qwen4_alignment.q4_ple27 import project
++            from fsdp_turbo.qwen4_alignment.q4_attn27 import Attention
++            from fsdp_turbo.qwen4_alignment.q4_actor_dense_shards import DenseShards
++            queries, keys, values, gates = [], [], [], []
++            for rank in range(4):
++                qkv = torch.cat([qg[rank], ks[rank//2], vs[rank//2]], dim=1).contiguous()
++                q, k, v, gate = project(qkv, self.q_norm.weight.bfloat16(), self.k_norm.weight.bfloat16(),
++                                        rotary, pos, self.q_norm.eps)
++                queries.append(q.view(t, 4, 256))
++                keys.append(k)
++                values.append(v)
++                gates.append(gate)
++            if 256 <= t <= 2048:
++                outputs = DenseShards.apply(*queries, *keys, *values)
++            elif t > 2048 and kwargs.get("q4_hc_prompt_tokens", 0) <= 2048:
++                from fsdp_turbo.qwen4_alignment.q4_aligned_sparse_shards import AlignedSparseShards
++                outputs = AlignedSparseShards.apply(index, *queries, *keys, *values)
++            else:
++                prompt_prefix = kwargs.get("q4_hc_prompt_tokens", 0)
++                outputs = [Attention.apply(q, k, v, index, prompt_prefix) for q, k, v in zip(queries, keys, values, strict=True)]
++            parts = [F.linear(att.reshape(t, -1) * torch.sigmoid(gate.reshape(t, -1)), w.contiguous())
++                     for att, gate, w in zip(outputs, gates, self.o_proj.weight.chunk(4, 1), strict=True)]
++            output=(parts[0]+parts[2])+(parts[1]+parts[3])
++            return output.unsqueeze(0),None
++        else:
++            query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+
+-        if cache is not None:
+-            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
++            if cache is not None:
++                key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
+
+-        topk_indices = self.indexer(
+-            hidden_states=hidden_states,
+-            position_embeddings=position_embeddings,
+-            attention_mask=attention_mask,
+-            cache=cache,
+-            **kwargs,
+-        )
+-        if kwargs.get("qsa_block_mask") or (
+-            kwargs.get("qsa_prefix_mask") is not None and not self.indexer.return_token_ids
+-        ):
+-            attention_mask = topk_indices
+-        else:
+-            attention_mask = build_attention_mask_from_topk(
+-                self.config,
+-                topk_indices=topk_indices,
+-                query_states=query_states,
+-                kv_length=key_states.shape[-2],
++            topk_indices = self.indexer(
++                hidden_states=hidden_states,
++                position_embeddings=position_embeddings,
++                attention_mask=attention_mask,
++                cache=cache,
++                **kwargs,
+             )
+-
+-        if getattr(self.config, "qsa_implementation", "eager") == "flash_attention_2":
+-            group = getattr(self, "ulysses_group", None)
+-            if group is not None:
+-                query_states, key_states, value_states = (
+-                    split_forward_gather_backward(x, group, dim=1) for x in (query_states, key_states, value_states)
++            if kwargs.get("qsa_block_mask") or (
++                kwargs.get("qsa_prefix_mask") is not None and not self.indexer.return_token_ids
++            ):
++                attention_mask = topk_indices
++            else:
++                attention_mask = build_attention_mask_from_topk(
++                    self.config,
++                    topk_indices=topk_indices,
++                    query_states=query_states,
++                    kv_length=key_states.shape[-2],
+                 )
+-            import torch_npu
+
+-            blocked = ~attention_mask if attention_mask.dtype == torch.bool else attention_mask.ne(0)
+-            attn_output = torch_npu.npu_fusion_attention(
+-                query_states.contiguous(),
+-                key_states.contiguous(),
+-                value_states.contiguous(),
+-                query_states.shape[1],
+-                "BNSD",
+-                atten_mask=blocked.contiguous(),
+-                scale=self.scaling,
+-                keep_prob=1.0 - (self.attention_dropout if self.training else 0.0),
+-                sparse_mode=0,
+-                inner_precise=2,
+-            )[0].transpose(1, 2)
+-            if group is not None:
+-                attn_output = gather_forward_split_backward(attn_output, group, dim=2)
+-            attn_weights = None
+-        else:
+-            attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
+-                self.config._attn_implementation, eager_attention_forward
+-            )
++            if getattr(self.config, "qsa_implementation", "eager") == "flash_attention_2":
++                group = getattr(self, "ulysses_group", None)
++                if group is not None:
++                    query_states, key_states, value_states = (
++                        split_forward_gather_backward(x, group, dim=1) for x in (query_states, key_states, value_states)
++                    )
++                import torch_npu
++
++                blocked = ~attention_mask if attention_mask.dtype == torch.bool else attention_mask.ne(0)
++                attn_output = torch_npu.npu_fusion_attention(
++                    query_states.contiguous(),
++                    key_states.contiguous(),
++                    value_states.contiguous(),
++                    query_states.shape[1],
++                    "BNSD",
++                    atten_mask=blocked.contiguous(),
++                    scale=self.scaling,
++                    keep_prob=1.0 - (self.attention_dropout if self.training else 0.0),
++                    sparse_mode=0,
++                    inner_precise=2,
++                )[0].transpose(1, 2)
++                if group is not None:
++                    attn_output = gather_forward_split_backward(attn_output, group, dim=2)
++                attn_weights = None
++            else:
++                attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
++                    self.config._attn_implementation, eager_attention_forward
++                )
+
+-            attn_output, attn_weights = attention_interface(
+-                self,
+-                query_states,
+-                key_states,
+-                value_states,
+-                attention_mask,
+-                dropout=0.0 if not self.training else self.attention_dropout,
+-                scaling=self.scaling,
+-                indices=topk_indices,
+-                **kwargs,
+-            )
++                attn_output, attn_weights = attention_interface(
++                    self,
++                    query_states,
++                    key_states,
++                    value_states,
++                    attention_mask,
++                    dropout=0.0 if not self.training else self.attention_dropout,
++                    scaling=self.scaling,
++                    indices=topk_indices,
++                    **kwargs,
++                )
+
+-        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+-        attn_output = attn_output * torch.sigmoid(gate)
+-        attn_output = self.o_proj(attn_output)
+-        return attn_output, attn_weights
++            attn_output = attn_output.reshape(*input_shape, -1).contiguous()
++            attn_output = attn_output * torch.sigmoid(gate)
++            attn_output = self.o_proj(attn_output)
++            return attn_output, attn_weights
+
+
+ class Qwen4MoeTextGatedResidual(nn.Module):
+@@ -1830,56 +1922,82 @@ class Qwen4MoeTextGatedResidual(nn.Module):
+         self.input_mix_weight_up = nn.Linear(config.hc_lowrank, hc_hidden_size, bias=False)
+         self.block_inject_weight = nn.Linear(hc_hidden_size, self.hc_count, bias=False) if use_combine else None
+
+-    def forward(
+-        self, hyper_input: torch.Tensor
+-    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+-        if hyper_input.shape[-1] != self.hc_count * self.hidden_size:
+-            raise ValueError(
+-                f"Expected {self.hc_count * self.hidden_size} hyper-connection features, got {hyper_input.shape[-1]}."
+-            )
+-        w_gate = self.block_inject_weight.weight if self.block_inject_weight is not None else None
+-        if self.qhc_implementation == "triton":
+-            from fsdp_turbo.ops.text_gated_residual.text_gated_residual_triton import text_gated_residual_triton_backend
+-
+-            return text_gated_residual_triton_backend(
+-                hyper_input,
+-                self.hc_norm.weight,
+-                self.input_mix_weight_down.weight,
+-                self.input_mix_weight_up.weight,
+-                w_gate,
+-                hc_count=self.hc_count,
+-                hidden_size=self.hidden_size,
+-                eps=self.hc_norm.eps,
+-            )
+-        if self.qhc_implementation == "ascendc":
+-            from fsdp_turbo.ops.text_gated_residual import text_gated_residual
+-
+-            # AscendC is first in the operator registry priority. The dispatcher
+-            # retains Turbo's fallback behavior when the custom ACLNN package is absent.
+-            return text_gated_residual(
+-                hyper_input,
+-                self.hc_norm.weight,
+-                self.input_mix_weight_down.weight,
+-                self.input_mix_weight_up.weight,
+-                w_gate,
+-                hc_count=self.hc_count,
+-                hidden_size=self.hidden_size,
+-                eps=self.hc_norm.eps,
++    if _QWEN4_RL_ALIGNMENT:
++        def forward(
++            self, hyper_input: torch.Tensor, prompt_prefix: int = 0
++        ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
++            if hyper_input.shape[-1] != self.hc_count * self.hidden_size:
++                raise ValueError(
++                    f"Expected {self.hc_count * self.hidden_size} hyper-connection features, got {hyper_input.shape[-1]}."
++                )
++            from cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual import text_gated_residual
++
++            # Keep the original residual for the skip path and preserve the gradient
++            # edges to the FSDP parameters through casts. No derived weight is cached.
++            rows = hyper_input.reshape(1, -1, self.hc_count * self.hidden_size).to(torch.bfloat16).contiguous()
++            gate = self.block_inject_weight
++            down = self.input_mix_weight_down.weight.to(rows.dtype).contiguous()
++            up = self.input_mix_weight_up.weight.to(rows.dtype).contiguous()
++            gate_weight = None if gate is None else gate.weight.to(rows.dtype).contiguous()
++            gamma = self.hc_norm.weight.float().contiguous()
++            from fsdp_turbo.qwen4_alignment.q4_textgr_backward import sequence_textgr
++            result = sequence_textgr(rows, down, up, gate_weight, gamma, self.hc_count, self.hc_norm.eps, cap=128, prompt_prefix=prompt_prefix)
++            leading = hyper_input.shape[:-1]
++            if gate is None:
++                return result.reshape(*leading, self.hidden_size)
++            mixed, inject = result
++            return mixed.reshape(*leading, self.hidden_size), hyper_input, inject.reshape(*leading, self.hc_count)
++    else:
++        def forward(
++            self, hyper_input: torch.Tensor
++        ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
++            if hyper_input.shape[-1] != self.hc_count * self.hidden_size:
++                raise ValueError(
++                    f"Expected {self.hc_count * self.hidden_size} hyper-connection features, got {hyper_input.shape[-1]}."
++                )
++            w_gate = self.block_inject_weight.weight if self.block_inject_weight is not None else None
++            if self.qhc_implementation == "triton":
++                from fsdp_turbo.ops.text_gated_residual.text_gated_residual_triton import text_gated_residual_triton_backend
++
++                return text_gated_residual_triton_backend(
++                    hyper_input,
++                    self.hc_norm.weight,
++                    self.input_mix_weight_down.weight,
++                    self.input_mix_weight_up.weight,
++                    w_gate,
++                    hc_count=self.hc_count,
++                    hidden_size=self.hidden_size,
++                    eps=self.hc_norm.eps,
++                )
++            if self.qhc_implementation == "ascendc":
++                from fsdp_turbo.ops.text_gated_residual import text_gated_residual
++
++                # AscendC is first in the operator registry priority. The dispatcher
++                # retains Turbo's fallback behavior when the custom ACLNN package is absent.
++                return text_gated_residual(
++                    hyper_input,
++                    self.hc_norm.weight,
++                    self.input_mix_weight_down.weight,
++                    self.input_mix_weight_up.weight,
++                    w_gate,
++                    hc_count=self.hc_count,
++                    hidden_size=self.hidden_size,
++                    eps=self.hc_norm.eps,
++                )
++            if self.qhc_implementation != "eager":
++                raise ValueError("qhc_implementation must be 'eager', 'triton' or 'ascendc'")
++
++            hyper_input_normed = self.hc_norm(hyper_input)
++            input_mix_weight = F.silu(self.input_mix_weight_down(hyper_input_normed) / self.hc_count)
++            input_mix_weight = torch.sigmoid(self.input_mix_weight_up(input_mix_weight))
++            input_mix_weight = input_mix_weight.unflatten(-1, (self.hc_count, self.hidden_size))
++            mixed_input = (input_mix_weight * hyper_input_normed.unflatten(-1, (self.hc_count, self.hidden_size))).mean(
++                dim=-2
+             )
+-        if self.qhc_implementation != "eager":
+-            raise ValueError("qhc_implementation must be 'eager', 'triton' or 'ascendc'")
+-
+-        hyper_input_normed = self.hc_norm(hyper_input)
+-        input_mix_weight = F.silu(self.input_mix_weight_down(hyper_input_normed) / self.hc_count)
+-        input_mix_weight = torch.sigmoid(self.input_mix_weight_up(input_mix_weight))
+-        input_mix_weight = input_mix_weight.unflatten(-1, (self.hc_count, self.hidden_size))
+-        mixed_input = (input_mix_weight * hyper_input_normed.unflatten(-1, (self.hc_count, self.hidden_size))).mean(
+-            dim=-2
+-        )
+-        if self.block_inject_weight is None:
+-            return mixed_input
+-        injection_weights = 2 * torch.sigmoid(self.block_inject_weight(hyper_input_normed) / self.hc_count)
+-        return mixed_input, hyper_input, injection_weights
++            if self.block_inject_weight is None:
++                return mixed_input
++            injection_weights = 2 * torch.sigmoid(self.block_inject_weight(hyper_input_normed) / self.hc_count)
++            return mixed_input, hyper_input, injection_weights
+
+
+ class Qwen4MoeTextDecoderLayer(GradientCheckpointingLayer):
+@@ -1916,10 +2034,16 @@ class Qwen4MoeTextDecoderLayer(GradientCheckpointingLayer):
+         ple_input_ids: torch.LongTensor | None = None,
+         **kwargs: Unpack[TransformersKwargs],
+     ) -> torch.Tensor:
+-        if self.ple is not None:
+-            hidden_states = hidden_states + self.ple(hidden_states, ple_input_ids, cache, conv_mask=conv_mask, **kwargs)
++        if _QWEN4_RL_ALIGNMENT:
++            if self.ple is not None:
++                hidden_states = self.ple(hidden_states, ple_input_ids, cache, conv_mask=conv_mask, **kwargs)
+
+-        hidden_states, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
++            hidden_states, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states, kwargs.get("q4_hc_prompt_tokens", 0))
++        else:
++            if self.ple is not None:
++                hidden_states = hidden_states + self.ple(hidden_states, ple_input_ids, cache, conv_mask=conv_mask, **kwargs)
++
++            hidden_states, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
+         if self.layer_type == "linear_attention":
+             hidden_states = self.linear_attn(hidden_states, cache=cache, attention_mask=conv_mask, **kwargs)
+         else:
+@@ -1931,22 +2055,33 @@ class Qwen4MoeTextDecoderLayer(GradientCheckpointingLayer):
+                 **kwargs,
+             )
+
+-        hidden_states = self._inject(hidden_states, injection_weights, hyper_input, "attention")
++        if not _QWEN4_RL_ALIGNMENT:
++            hidden_states = self._inject(hidden_states, injection_weights, hyper_input, "attention")
+
+-        hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
++            hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
+         cp_group = getattr(self, "cp_group", None)
+-        if cp_group is not None:
+-            full_length = hidden_states.shape[1]
+-            hidden_states = split_forward_gather_backward(
+-                pad_tensor_to_group(hidden_states, cp_group, dim=1),
+-                cp_group,
+-                dim=1,
+-            )
++        if _QWEN4_RL_ALIGNMENT:
++            assert cp_group is None
++            from fsdp_turbo.qwen4_alignment.q4_native_combine import combine
++            hidden_states = combine(hyper_input, hidden_states, injection_weights)
++
++            hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states, kwargs.get("q4_hc_prompt_tokens", 0))
++        else:
++            if cp_group is not None:
++                full_length = hidden_states.shape[1]
++                hidden_states = split_forward_gather_backward(
++                    pad_tensor_to_group(hidden_states, cp_group, dim=1),
++                    cp_group,
++                    dim=1,
++                )
+         hidden_states = self.mlp(hidden_states)
+-        if cp_group is not None:
+-            hidden_states = gather_forward_split_backward(hidden_states, cp_group, dim=1)[:, :full_length]
++        if _QWEN4_RL_ALIGNMENT:
++            hidden_states = combine(hyper_input, hidden_states, injection_weights)
++        else:
++            if cp_group is not None:
++                hidden_states = gather_forward_split_backward(hidden_states, cp_group, dim=1)[:, :full_length]
+
+-        hidden_states = self._inject(hidden_states, injection_weights, hyper_input, "mlp")
++            hidden_states = self._inject(hidden_states, injection_weights, hyper_input, "mlp")
+         return hidden_states
+
+
+@@ -2098,7 +2233,10 @@ class Qwen4MoeTextModel(Qwen4MoePreTrainedModel):
+                 **layer_kwargs,
+             )
+
+-        hidden_states = self.hyper_connection_mixer(hidden_states)
++        if _QWEN4_RL_ALIGNMENT:
++            hidden_states = self.hyper_connection_mixer(hidden_states, kwargs.get("q4_hc_prompt_tokens", 0))
++        else:
++            hidden_states = self.hyper_connection_mixer(hidden_states)
+
+         return MoeModelOutputWithPast(
+             last_hidden_state=hidden_states,
+diff --git a/fsdp_turbo/qwen4_alignment/__init__.py b/fsdp_turbo/qwen4_alignment/__init__.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba761a417c35bcd84fc040398ce9e865b887b0aa
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/__init__.py
+@@ -0,0 +1 @@
++"""Opt-in Qwen4 train and rollout alignment helpers."""
+diff --git a/fsdp_turbo/qwen4_alignment/q4_actor_dense_shards.py b/fsdp_turbo/qwen4_alignment/q4_actor_dense_shards.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ec8d43a83d40938efda2cd8403e52770d1086c9
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_actor_dense_shards.py
+@@ -0,0 +1,94 @@
++"""Run the four actor attention shards as separate sequences in the same native operator."""
++
++from functools import lru_cache
++
++import torch
++import torch.nn.functional as F
++from fsdp_turbo.qwen4_alignment.q4_actor_geometry import dense_qsa
++from fsdp_turbo.qwen4_alignment.q4_gbsa_whole_rows import whole_rows
++from vllm_ascend.ops.gbsa import generic_block_sparse_attention, generic_block_sparse_attention_metadata
++from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
++
++
++@lru_cache(maxsize=2)
++def _dense_layout(device, stream, n):
++    # Every layer visits all preceding positions for these rows. Only integer
++    # coordinates and the CANN scheduling header are shared across weights.
++    if not 1 <= n <= 2048:
++        raise ValueError("Expected a dense Qwen4 attention prefix")
++    pages = (n + 127) // 128
++    with torch.inference_mode(False), torch.no_grad():
++        opts = dict(device=device, dtype=torch.int32)
++        table = torch.arange(4 * pages, **opts).view(4, pages)
++        requests = torch.arange(4, **opts).repeat_interleave(n)
++        pos = torch.arange(n, **opts).repeat(4)
++        limits = torch.full((4,), n, **opts)
++        starts = torch.arange(5, device=device, dtype=torch.int64) * n
++        dense = dense_qsa(device, n).repeat(4, 1)
++        ids, counts, visible, cu, table = prepare_qsa_gbsa_inputs(dense, pos, limits, requests, table, 1, starts)
++        common = dict(
++            cu_seqlens_q=cu,
++            seqused_kv=visible,
++            layout_q="TND",
++            layout_kv="PA_BBND",
++            layout_sparse_pattern=4,
++            mask_mode=1,
++            quant_mode=0,
++            softmax_precision=0,
++            residual_block_mode=1,
++            is_consistent_topk=False,
++        )
++        header = generic_block_sparse_attention_metadata(
++            ids, counts, 4, 1, 256, [1, 4], max_seqlen_q=n, max_seqlen_kv=pages * 128, **common
++        )
++        return ids, counts, table, whole_rows(header), common
++
++
++class DenseShards(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, *qkv):
++        qs, ks, vs = qkv[:4], qkv[4:8], qkv[8:]
++        n = len(qs[0])
++        device = qs[0].device
++        ids, counts, table, header, common = _dense_layout(device, torch.npu.current_stream(device).npu_stream, n)
++        pad = (-n) % 128
++
++        def cache(parts):
++            buf = torch.stack([t.reshape(n, 256) for t in parts])
++            return F.pad(buf, (0, 0, 0, pad)).view(-1, 128, 1, 256) if pad else buf.view(-1, 128, 1, 256)
++
++        q = torch.cat(qs, 0)
++        result = torch.empty_like(q)
++        with torch.autocast("npu", enabled=False):
++            generic_block_sparse_attention(
++                q,
++                cache(ks),
++                cache(vs),
++                ids,
++                counts,
++                [1, 4],
++                block_table=table,
++                metadata=header,
++                softmax_scale=0.0625,
++                out=result,
++                **common,
++            )
++        ctx.save_for_backward(*qkv)
++        return result.split(n, 0)
++
++    @staticmethod
++    def backward(ctx, *dy):
++        qkv = ctx.saved_tensors
++        with torch.enable_grad(), torch.autocast("npu", enabled=False):
++            q = torch.stack(qkv[:4]).transpose(1, 2).contiguous().detach().requires_grad_()
++
++            def repeat_keys(parts):
++                flat = torch.stack([v.reshape(len(v), 256) for v in parts])
++                return flat[:, None].expand(-1, 4, -1, -1).contiguous().detach().requires_grad_()
++
++            k, v = repeat_keys(qkv[4:8]), repeat_keys(qkv[8:])
++            y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
++            g = torch.stack(dy).transpose(1, 2).contiguous()
++            dq, dk, dv = torch.autograd.grad(y, (q, k, v), g)
++        grads = [*dq.transpose(1, 2).contiguous().unbind(), *dk.sum(1).unbind(), *dv.sum(1).unbind()]
++        return tuple(g.reshape_as(x) for g, x in zip(grads, qkv, strict=True))
+diff --git a/fsdp_turbo/qwen4_alignment/q4_actor_geometry.py b/fsdp_turbo/qwen4_alignment/q4_actor_geometry.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..23c5fe29503c7c866242d357733f0732d5c49065
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_actor_geometry.py
+@@ -0,0 +1,49 @@
++"""Reuse immutable actor coordinates on the stream that creates them."""
++
++from functools import lru_cache
++
++import torch
++
++
++def _key(device):
++    return device, torch.npu.current_stream(device).npu_stream
++
++
++@lru_cache(maxsize=8)
++def _dense(device, stream):
++    with torch.inference_mode(False), torch.no_grad():
++        integer = dict(device=device, dtype=torch.int32)
++        p = torch.arange(2048, **integer)
++        groups = (p[:, None] + 1) // 4
++        cols = torch.arange(512, **integer)[None]
++        tail = groups * 4 + torch.arange(3, **integer)[None]
++        return torch.cat((torch.where(cols < groups, cols, -1), torch.where(tail <= p[:, None], tail, -1)), dim=1)
++
++
++def dense_qsa(device, n):
++    return _dense(*_key(device))[: min(n, 2048)]
++
++
++@lru_cache(maxsize=48)
++def _sequence(device, stream, n):
++    with torch.inference_mode(False), torch.no_grad():
++        integer = dict(device=device, dtype=torch.int32)
++        p = torch.arange(n, **integer)
++        cu = torch.tensor([0, n], **integer)
++        table = torch.arange((n + 127) // 128, **integer)[None]
++        return p, torch.zeros_like(p), cu, table, torch.ones_like(p)
++
++
++def sequence(device, n):
++    return _sequence(*_key(device), n)
++
++
++@lru_cache(maxsize=64)
++def _packed_lengths(device, stream, rows):
++    with torch.inference_mode(False), torch.no_grad():
++        offsets = torch.tensor([0, rows], dtype=torch.int64, device=device)
++        return offsets, offsets[1:].to(torch.int32)
++
++
++def packed_lengths(device, rows):
++    return _packed_lengths(*_key(device), rows)
+diff --git a/fsdp_turbo/qwen4_alignment/q4_aligned_sparse_shards.py b/fsdp_turbo/qwen4_alignment/q4_aligned_sparse_shards.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..415b172f3253227b41a3c2d87506d8aa5bb23dc5
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_aligned_sparse_shards.py
+@@ -0,0 +1,40 @@
++"""Batch the dense prefix of the four actor shards and preserve the aligned sparse suffix."""
++
++import torch
++import torch.nn.functional as F
++from fsdp_turbo.qwen4_alignment.q4_actor_dense_shards import DenseShards
++from fsdp_turbo.qwen4_alignment.q4_actor_geometry import packed_lengths, sequence
++from fsdp_turbo.qwen4_alignment.q4_logical_sparse import logical
++from fsdp_turbo.qwen4_alignment.q4_native_sparse_shards import SparseShards
++from fsdp_turbo.qwen4_alignment.q4_sparse_attention import sparse_rows
++
++
++class AlignedSparseShards(SparseShards):
++    @staticmethod
++    def forward(ctx, selection, *qkv):
++        qs, ks, vs = qkv[:4], qkv[4:8], qkv[8:]
++        n = len(qs[0])
++        prefix = 2048
++        if n <= prefix:
++            raise ValueError("Expected at least one generated sparse row")
++        ctx.save_for_backward(selection, *qkv)
++        pos, req, cu, table, _ = sequence(qs[0].device, n)
++        lens = cu[1:]
++        suffix = slice(prefix, None)
++        with torch.autocast("npu", enabled=False):
++            leading = DenseShards.apply(*(x[:prefix] for x in qkv))
++            result = []
++            for q, k, v, head in zip(qs, ks, vs, leading, strict=True):
++
++                def cache(x):
++                    return F.pad(x.reshape(n, 256), (0, 0, 0, (-n) % 128)).view(-1, 128, 1, 256)
++
++                tail = torch.empty_like(q[suffix])
++                args = (q[suffix], cache(k), cache(v), selection[suffix], table, req[suffix], pos[suffix], lens, tail)
++                if n - prefix >= 256:
++                    bounds, _ = packed_lengths(q.device, n - prefix)
++                    logical(*args, cu=bounds, max_query=n - prefix)
++                else:
++                    sparse_rows(*args)
++                result.append(torch.cat((head, tail)))
++        return tuple(result)
+diff --git a/fsdp_turbo/qwen4_alignment/q4_attn27.py b/fsdp_turbo/qwen4_alignment/q4_attn27.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..524cb4f4873c3b347254f6ae50e657d6ef533e53
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_attn27.py
+@@ -0,0 +1,107 @@
++import torch
++import torch.nn.functional as F
++
++
++class Attention(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, q, k, v, idx, prompt_prefix=0):
++        from fsdp_turbo.qwen4_alignment.q4_order22 import _ordered_qsa_gbsa
++
++        ctx.save_for_backward(q, k, v, idx)
++        dev = q.device
++        t = len(q)
++        pages = (t + 127) // 128
++        from fsdp_turbo.qwen4_alignment.q4_actor_geometry import sequence
++
++        pos, zeros, cu, table, _ = sequence(dev, t)
++        lens = cu[1:]
++
++        def pad(z):
++            return F.pad(z, (0, 0, 0, pages * 128 - t)).view(pages, 128, 1, 256)
++
++        kc = pad(k)
++        vc = pad(v)
++        out = torch.empty_like(q)
++        with torch.autocast("npu", enabled=False):
++            grouped_prefix = min(t, 2048)
++            if grouped_prefix >= 256:
++                from fsdp_turbo.qwen4_alignment.q4_actor_geometry import packed_lengths
++                from fsdp_turbo.qwen4_alignment.q4_gbsa import qsa_gbsa_attention
++
++                offsets, ends = packed_lengths(dev, grouped_prefix)
++                qsa_gbsa_attention(
++                    q[:grouped_prefix],
++                    kc,
++                    vc,
++                    idx[:grouped_prefix],
++                    table[:, : (grouped_prefix + 127) // 128],
++                    zeros[:grouped_prefix],
++                    pos[:grouped_prefix],
++                    ends,
++                    out[:grouped_prefix],
++                    query_start_loc=offsets,
++                    max_query_len=grouped_prefix,
++                    packed_stable=True,
++                )
++            else:
++                _ordered_qsa_gbsa(
++                    q[:grouped_prefix],
++                    kc,
++                    vc,
++                    idx[:grouped_prefix],
++                    table,
++                    zeros[:grouped_prefix],
++                    pos[:grouped_prefix],
++                    lens,
++                    out[:grouped_prefix],
++                )
++            from fsdp_turbo.qwen4_alignment.q4_prompt_qsa import MAX_CANONICAL_TOKENS
++
++            prompt_end = max(grouped_prefix, min(t, prompt_prefix, MAX_CANONICAL_TOKENS))
++            if prompt_end > grouped_prefix:
++                from fsdp_turbo.qwen4_alignment.q4_prompt_qsa import prompt_qsa
++
++                rows = slice(grouped_prefix, prompt_end)
++                prompt_qsa(q[rows], kc, vc, idx[rows], table, grouped_prefix, out[rows])
++            grouped_prefix = prompt_end
++            if t > grouped_prefix:
++                from fsdp_turbo.qwen4_alignment.q4_sparse_attention import sparse_rows
++
++                if t - grouped_prefix >= 256:
++                    from fsdp_turbo.qwen4_alignment.q4_actor_geometry import packed_lengths
++                    from fsdp_turbo.qwen4_alignment.q4_logical_sparse import logical
++
++                    offsets, _ = packed_lengths(dev, t - grouped_prefix)
++                    logical(
++                        q[grouped_prefix:],
++                        kc,
++                        vc,
++                        idx[grouped_prefix:],
++                        table,
++                        zeros[grouped_prefix:],
++                        pos[grouped_prefix:],
++                        lens,
++                        out[grouped_prefix:],
++                        cu=offsets,
++                        max_query=t - grouped_prefix,
++                    )
++                else:
++                    sparse_rows(
++                        q[grouped_prefix:],
++                        kc,
++                        vc,
++                        idx[grouped_prefix:],
++                        table,
++                        zeros[grouped_prefix:],
++                        pos[grouped_prefix:],
++                        lens,
++                        out[grouped_prefix:],
++                    )
++        return out
++
++    @staticmethod
++    def backward(ctx, dy):
++        from fsdp_turbo.qwen4_alignment.q4_sparse_backward import backward
++
++        grads = backward(*ctx.saved_tensors, dy)
++        return (*grads, None) if len(ctx.needs_input_grad) == 5 else grads
+diff --git a/fsdp_turbo/qwen4_alignment/q4_decode_classes.py b/fsdp_turbo/qwen4_alignment/q4_decode_classes.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..41b7b4904f995c941257946f8889c547b0884c18
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_decode_classes.py
+@@ -0,0 +1 @@
++from .state import (capture_key, captured_geometry, dense_capture, dense_replay_metadata, eager_bound, long_capture, replay_key)
+diff --git a/fsdp_turbo/qwen4_alignment/q4_dense_decode.py b/fsdp_turbo/qwen4_alignment/q4_dense_decode.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..23412c556904dc30f42ab8c1d15e55e453890fda
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_dense_decode.py
+@@ -0,0 +1,149 @@
++"""Reuse the layer-independent dense GBSA inputs within a single captured decode forward."""
++
++from contextvars import ContextVar
++
++import torch
++from vllm.triton_utils import tl, triton
++from vllm_ascend.ops.gbsa import generic_block_sparse_attention, generic_block_sparse_attention_metadata
++
++decode_scope = ContextVar("qwen4_dense_decode_scope", default=None)
++_reported_capture = set()
++
++
++@triton.jit
++def _geometry(
++    positions,
++    lengths,
++    requests,
++    table,
++    indices,
++    counts,
++    visible,
++    cu_q,
++    pages,
++    s_pos,
++    s_len,
++    s_req,
++    s_tr,
++    s_tc,
++    nreq,
++    real_rows,
++    rows,
++    COLUMNS: tl.constexpr,
++    TABLE_BLOCK: tl.constexpr,
++    KV_HEADS: tl.constexpr,
++):
++    row = tl.program_id(0)
++    src = row % real_rows
++    request = tl.load(requests + src * s_req)
++    request = tl.where(request < 0, request + nreq, request)
++    pos = tl.load(positions + src * s_pos)
++    n = tl.minimum(tl.maximum(pos + 1, 0), tl.load(lengths + request * s_len))
++    n = tl.where(pos < 2048, n, 0)
++    group = tl.arange(0, 512)
++    for h in tl.static_range(KV_HEADS):
++        tl.store(indices + (h * rows + row) * 512 + group, tl.where(group < n // 4, group, -1))
++        tl.store(counts + h * rows + row, n // 4)
++    tl.store(visible + row, n)
++    tl.store(cu_q + row, row)
++    if row == 0:
++        tl.store(cu_q + rows, rows)
++    col = tl.arange(0, TABLE_BLOCK)
++    page = tl.load(table + request * s_tr + col * s_tc, mask=col < COLUMNS, other=0)
++    tl.store(pages + row * COLUMNS + col, page, mask=col < COLUMNS)
++
++
++def build_geometry(query, key_cache, table, requests, positions, lengths, minimum_rows):
++    n, heads, dim = query.shape
++    kv = key_cache.shape[2]
++    rows = max(n, minimum_rows)
++    # The dense call sees at most 2,048 tokens. Sparse rows use the untouched full page table.
++    cols = min(table.shape[1], 16)
++    device = query.device
++    indices = torch.empty((kv, rows, 512), dtype=torch.int32, device=device)
++    counts = torch.empty((kv, rows), dtype=torch.int32, device=device)
++    visible = torch.empty(rows, dtype=torch.int32, device=device)
++    cu_q = torch.empty(rows + 1, dtype=torch.int64, device=device)
++    pages = torch.empty((rows, cols), dtype=table.dtype, device=device)
++    _geometry[(rows,)](
++        positions,
++        lengths,
++        requests,
++        table,
++        indices,
++        counts,
++        visible,
++        cu_q,
++        pages,
++        positions.stride(0),
++        lengths.stride(0),
++        requests.stride(0),
++        *table.stride(),
++        len(lengths),
++        n,
++        rows,
++        cols,
++        triton.next_power_of_2(cols),
++        kv,
++    )
++    args = dict(
++        cu_seqlens_q=cu_q,
++        seqused_kv=visible,
++        layout_q="TND",
++        layout_kv="PA_BBND",
++        layout_sparse_pattern=4,
++        mask_mode=1,
++        quant_mode=0,
++        softmax_precision=0,
++        residual_block_mode=1,
++        is_consistent_topk=False,
++    )
++    meta = generic_block_sparse_attention_metadata(
++        indices, counts, heads, kv, dim, [1, 4], max_seqlen_q=1, max_seqlen_kv=cols * 128, **args
++    )
++    return indices, counts, pages, meta, args
++
++
++def dense_decode(query, key_cache, value_cache, table, requests, positions, lengths, output, bank, minimum_rows=32):
++    n, heads, dim = query.shape
++    # Only reuse work when all layout inputs refer to the same live device buffers.
++    tensors = (table, requests, positions, lengths)
++    key = (
++        query.device,
++        n,
++        heads,
++        dim,
++        key_cache.shape[2],
++        minimum_rows,
++        tuple((t.data_ptr(), tuple(t.shape), t.stride()) for t in tensors),
++    )
++    reused = key in bank
++    if not reused:
++        bank[key] = build_geometry(query, key_cache, table, requests, positions, lengths, minimum_rows)
++    if torch.npu.is_current_stream_capturing() and (n, reused) not in _reported_capture:
++        print(f"Q4_DENSE_DECODE_CAPTURE rows={n} reuse={reused} table_columns={table.shape[1]}", flush=True)
++        _reported_capture.add((n, reused))
++    indices, counts, pages, meta, args = bank[key]
++    rows = counts.shape[1]
++    if n < rows:
++        q = query.repeat((rows + n - 1) // n, 1, 1)[:rows].contiguous()
++        dest = torch.empty_like(q)
++    else:
++        q = query.contiguous()
++        dest = output if output.is_contiguous() else torch.empty_like(q)
++    generic_block_sparse_attention(
++        q,
++        key_cache,
++        value_cache,
++        indices,
++        counts,
++        [1, 4],
++        metadata=meta,
++        block_table=pages,
++        softmax_scale=dim**-0.5,
++        out=dest,
++        **args,
++    )
++    if dest is not output:
++        output.copy_(dest[:n])
++    return output
+diff --git a/fsdp_turbo/qwen4_alignment/q4_four_sparse_grad.py b/fsdp_turbo/qwen4_alignment/q4_four_sparse_grad.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..075ec325e60982fd77e24f34fde2ede8490000ba
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_four_sparse_grad.py
+@@ -0,0 +1,86 @@
++"""Reuse one causal selection mask across an actor's four query projections."""
++
++import torch
++import torch.nn.functional as F
++
++
++def _prefix(q, k, v, dy, n):
++    h = q.shape[1]
++    with torch.enable_grad():
++        q = q[:n].detach().transpose(0, 1)[None].contiguous().requires_grad_()
++        k = k[:n].detach().reshape(1, 1, n, -1).expand(1, h, n, -1).contiguous().requires_grad_()
++        v = v[:n].detach().reshape(1, 1, n, -1).expand(1, h, n, -1).contiguous().requires_grad_()
++        g = dy[:n].detach().transpose(0, 1)[None].contiguous()
++        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
++        dq, dk, dv = torch.autograd.grad(y, (q, k, v), g)
++    return dq[0].transpose(0, 1), dk[0].float().sum(0), dv[0].float().sum(0)
++
++
++def _selection(indices, positions, off, n):
++    data = indices.long()
++    tokens = torch.cat(((4 * data[:, :-3, None] + off).flatten(1), data[:, -3:]), 1)
++    tokens = tokens.masked_fill((tokens < 0) | (tokens > positions[:, None]), n)
++    return torch.zeros((len(data), n + 1), device=data.device, dtype=torch.int32).scatter_(1, tokens, 1)[:, :n].bool()
++
++
++def _one(x, g, k, v, mask, h, scale):
++    size = len(mask)
++    logits = (x @ k.t() * scale).view(size, h, -1).masked_fill(~mask[:, None], -torch.inf)
++    p = logits.softmax(-1).view(size * h, -1)
++    dp = g @ v.t()
++    ds = p * (dp - (dp * p).sum(-1, keepdim=True)) * scale
++    return ds @ k, ds.t() @ x, p.t() @ g
++
++
++def _batched(x, g, k, v, mask, h, scale):
++    size = len(mask)
++    logits = (
++        (torch.bmm(x, k.transpose(1, 2)) * scale).reshape(4, size, h, -1).masked_fill(~mask[None, :, None], -torch.inf)
++    )
++    p = logits.softmax(-1).reshape(4, size * h, -1)
++    dp = torch.bmm(g, v.transpose(1, 2))
++    ds = p * (dp - (dp * p).sum(-1, keepdim=True)) * scale
++    return torch.bmm(ds, k), torch.bmm(ds.transpose(1, 2), x), torch.bmm(p.transpose(1, 2), g)
++
++
++@torch.no_grad()
++def four(qs, ks, vs, selection, dy, *, split_prefix, batched):
++    n, h, d = qs[0].shape
++    if n <= 2048:
++        raise ValueError("Expected a sequence with sparse response or prompt rows")
++    assert len(qs) == len(ks) == len(vs) == len(dy) == 4
++    dense = 2048 if split_prefix else 0
++    with torch.autocast("npu", enabled=False):
++        raw_k = [x.reshape(n, d).float() for x in ks]
++        raw_v = [x.reshape(n, d).float() for x in vs]
++        if batched:
++            raw_k, raw_v = torch.stack(raw_k), torch.stack(raw_v)
++        dq = [torch.empty_like(q) for q in qs]
++        dk = [torch.zeros_like(x) for x in raw_k]
++        dv = [torch.zeros_like(x) for x in raw_v]
++        if dense:
++            for rank in range(4):
++                grads = _prefix(qs[rank], ks[rank], vs[rank], dy[rank], dense)
++                for target, g in zip((dq[rank], dk[rank], dv[rank]), grads, strict=True):
++                    target[:dense].copy_(g)
++        off = torch.arange(4, device=qs[0].device)
++        pos = torch.arange(n, device=qs[0].device)
++        for lo in range(dense, n, 128):
++            s = slice(lo, min(lo + 128, n))
++            mask = _selection(selection[s], pos[s], off, n)
++            x = [q[s].float().reshape(-1, d) for q in qs]
++            g = [y[s].float().reshape(-1, d) for y in dy]
++            if batched:
++                a, b, c = _batched(torch.stack(x), torch.stack(g), raw_k, raw_v, mask, h, d**-0.5)
++                updates = zip(a, b, c, strict=True)
++            else:
++                updates = (_one(x[i], g[i], raw_k[i], raw_v[i], mask, h, d**-0.5) for i in range(4))
++            for rank, (a, b, c) in enumerate(updates):
++                dq[rank][s].copy_(a.reshape(-1, h, d))
++                dk[rank].add_(b)
++                dv[rank].add_(c)
++        return tuple(
++            dq
++            + [g.to(x.dtype).reshape_as(x) for g, x in zip(dk, ks, strict=True)]
++            + [g.to(x.dtype).reshape_as(x) for g, x in zip(dv, vs, strict=True)]
++        )
+diff --git a/fsdp_turbo/qwen4_alignment/q4_gbsa.py b/fsdp_turbo/qwen4_alignment/q4_gbsa.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba9a34c20842b087e575c373a05d5b763e93fb3b
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_gbsa.py
+@@ -0,0 +1,292 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Adapt the generic CANN GBSA operator to Qwen4Exp QSA semantics."""
++
++import torch
++from fsdp_turbo.qwen4_alignment.q4_gbsa_inputs import prepare_qsa_gbsa_inputs
++from vllm_ascend.ops.gbsa import (
++    generic_block_sparse_attention,
++    generic_block_sparse_attention_metadata,
++)
++
++GBSA_COMPRESS_RATIO = 4
++GBSA_RESIDUAL_TOKENS = GBSA_COMPRESS_RATIO - 1
++GBSA_PAGE_SIZE = 128
++
++
++def qsa_gbsa_attention(
++    query: torch.Tensor,
++    key_cache: torch.Tensor,
++    value_cache: torch.Tensor,
++    compact_indices: torch.Tensor,
++    block_table: torch.Tensor,
++    token_to_req: torch.Tensor,
++    logical_positions: torch.Tensor,
++    seq_lens: torch.Tensor,
++    output: torch.Tensor,
++    prepared_metadata: torch.Tensor | None = None,
++    *,
++    query_start_loc: torch.Tensor | None = None,
++    max_query_len: int | None = None,
++    dense_only: bool = False,
++    packed_stable: bool = False,
++) -> torch.Tensor:
++    if key_cache.ndim != 4 or value_cache.ndim != 4:
++        raise ValueError("QSA GBSA requires 4-D K/V caches")
++    if key_cache.shape != value_cache.shape:
++        raise ValueError("QSA GBSA requires matching K/V cache shapes")
++    # The table width counts logical kernel pages; pool rows also include
++    # packed gaps and therefore do not describe the sequence-length bound.
++    logical_max_seqlen_kv = block_table.shape[1] * GBSA_PAGE_SIZE
++    num_kv_heads = key_cache.shape[2]
++    if query.dtype not in (torch.float16, torch.bfloat16):
++        raise ValueError("QSA GBSA requires FP16/BF16 query")
++    if key_cache.dtype != query.dtype or value_cache.dtype != query.dtype:
++        raise ValueError("QSA GBSA requires matching Q/K/V dtypes")
++    if compact_indices.shape[1] <= GBSA_RESIDUAL_TOKENS:
++        raise ValueError("QSA GBSA requires compact LI-v2 indices")
++    if min(key_cache.shape[:3]) == 0 or min(block_table.shape) == 0:
++        raise ValueError("QSA GBSA requires nonempty KV cache and block table")
++    if key_cache.shape != value_cache.shape or key_cache.shape[-1] != query.shape[-1]:
++        raise ValueError("QSA GBSA requires matching KV shapes and Q/K head dimensions")
++    if key_cache.shape[1] != GBSA_PAGE_SIZE:
++        raise ValueError("QSA GBSA requires 128-token paged KV cache")
++    if query.shape[1] % num_kv_heads:
++        raise ValueError("QSA GBSA requires query heads divisible by KV heads")
++    if seq_lens.shape != (block_table.shape[0],):
++        raise ValueError("QSA GBSA sequence lengths must match block table rows")
++    if token_to_req.shape != (query.shape[0],):
++        raise ValueError("QSA GBSA request mapping must match query rows")
++    if logical_positions.shape != (query.shape[0],):
++        raise ValueError("QSA GBSA logical positions must match query rows")
++
++    if query_start_loc is not None:
++        if query_start_loc.shape != (block_table.shape[0] + 1,):
++            raise ValueError("QSA GBSA needs one query boundary per request plus the final offset")
++        if query_start_loc.dtype != torch.int64:
++            raise ValueError("QSA GBSA query boundaries must be int64")
++        if query_start_loc.device != query.device:
++            raise ValueError("QSA GBSA query boundaries must match query device")
++    if max_query_len is None:
++        if query_start_loc is not None and prepared_metadata is None:
++            raise ValueError("QSA GBSA packed query layout requires max_query_len")
++        effective_max_query_len = 1
++    elif max_query_len < 1:
++        raise ValueError("QSA GBSA max_query_len must be positive")
++    else:
++        effective_max_query_len = max_query_len
++
++    if (
++        prepared_metadata is None
++        and query_start_loc is not None
++        and max_query_len == 1
++        and query.shape[0] == block_table.shape[0]
++    ):
++        # Single-token draft graphs replay one query per row, including padded requests.
++        query_start_loc = torch.arange(query.shape[0] + 1, dtype=torch.int64, device=query.device)
++
++    sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
++        compact_indices,
++        logical_positions,
++        seq_lens,
++        token_to_req,
++        block_table,
++        num_kv_heads,
++        query_start_loc,
++        dense_only=dense_only,
++    )
++    common = dict(
++        cu_seqlens_q=cu_q,
++        seqused_kv=kv_lengths,
++        layout_q="TND",
++        layout_kv="PA_BBND",
++        layout_sparse_pattern=4,
++        mask_mode=1,
++        quant_mode=0,
++        softmax_precision=0,
++        residual_block_mode=1,
++        is_consistent_topk=False,
++    )
++    metadata = prepared_metadata
++    if metadata is None:
++        metadata = generic_block_sparse_attention_metadata(
++            sparse_idx,
++            sparse_count,
++            query.shape[1],
++            num_kv_heads,
++            query.shape[-1],
++            [1, GBSA_COMPRESS_RATIO],
++            max_seqlen_q=effective_max_query_len,
++            max_seqlen_kv=int(logical_max_seqlen_kv),
++            **common,
++        )
++    if packed_stable:
++        from fsdp_turbo.qwen4_alignment.q4_gbsa_whole_rows import whole_rows
++
++        metadata = whole_rows(metadata)
++    use_direct_output = output.is_contiguous() and hasattr(
++        torch.ops._C_ascend, "npu_generic_block_sparse_attention_out"
++    )
++    output_args = {"out": output} if use_direct_output else {}
++    result, _ = generic_block_sparse_attention(
++        query.contiguous(),
++        key_cache,
++        value_cache,
++        sparse_idx,
++        sparse_count,
++        [1, GBSA_COMPRESS_RATIO],
++        metadata=metadata,
++        block_table=page_table,
++        softmax_scale=query.shape[-1] ** -0.5,
++        **output_args,
++        **common,
++    )
++    if not use_direct_output:
++        output.copy_(result)
++    return output
++
++
++__all__ = ["qsa_gbsa_attention"]
++
++
++def _ordered_qsa_exact(
++    query, key_cache, value_cache, compact_indices, block_table, token_to_req, logical_positions, seq_lens, output
++):
++    n, h, d = query.shape
++    if n == 0:
++        return output
++    kv = key_cache.shape[2]
++    m = h // kv
++    width = compact_indices.shape[1] - 3
++    offs = torch.arange(4, dtype=torch.int32, device=query.device)
++    for a in range(0, n, 128):
++        b = min(n, a + 128)
++        t = b - a
++        q_sl = query[a:b]
++        idx_sl = compact_indices[a:b]
++        r_sl = token_to_req[a:b]
++        lp_sl = logical_positions[a:b]
++        # Pad every tile with t < 16 (including tail tiles when n % 128 < 16, e.g. n = 129, 130)
++        # up to 16 rows so torch.bmm PV never enters Split-K on Ascend CANN (for any m=4/8/16).
++        if t < 16:
++            rep = (16 + t - 1) // t
++            q_sl = q_sl.repeat(rep, 1, 1)[:16].contiguous()
++            idx_sl = idx_sl.repeat(rep, 1)[:16].contiguous()
++            r_sl = r_sl.repeat(rep)[:16].contiguous()
++            lp_sl = lp_sl.repeat(rep)[:16].contiguous()
++            t_eff = 16
++        else:
++            t_eff = t
++        r = r_sl.long().clamp(0, len(seq_lens) - 1)
++        length = seq_lens.index_select(0, r).int()
++        end = torch.minimum(length, lp_sl.int() + 1).clamp(min=0)
++        idx = idx_sl.int()
++        groups = idx[:, :width]
++        tail_tok = idx[:, width:]
++        valid = (groups >= 0) & (groups < (end[:, None] // 4))
++        groups = torch.sort(torch.where(valid, groups, 2147483647), dim=-1).values
++        groups = groups.masked_fill(groups == 2147483647, -1)
++        ids = torch.cat(((groups.unsqueeze(-1) * 4 + offs).flatten(1), tail_tok), dim=-1)
++        mask = (ids >= 0) & (ids < end[:, None])
++        pos = ids.masked_fill(~mask, 0).long()
++        table = block_table.index_select(0, r)
++        page = table.gather(1, pos // 128).long().clamp(0, len(key_cache) - 1)
++        slot = pos % 128
++
++        def fetch(cache, page=page, slot=slot, mask=mask, t_eff=t_eff):
++            x = cache[page, slot].masked_fill(~mask[:, :, None, None], 0)
++            return x.transpose(1, 2).reshape(t_eff * kv, -1, d).float()
++
++        q = q_sl.reshape(t_eff * kv, m, d).float()
++        logits = torch.bmm(q, fetch(key_cache).transpose(1, 2)).view(t_eff, h, -1) * (d**-0.5)
++        logits = logits.masked_fill(~mask[:, None, :], -torch.inf)
++        probs = logits.softmax(-1).masked_fill(~mask[:, None, :], 0).view(t_eff * kv, m, -1)
++        out = torch.bmm(probs, fetch(value_cache)).reshape(t_eff, h, d)
++        output[a:b].copy_(out[:t].to(query.dtype))
++    return output
++
++
++def _ordered_qsa_gbsa(
++    query,
++    key_cache,
++    value_cache,
++    compact_indices,
++    block_table,
++    token_to_req,
++    logical_positions,
++    seq_lens,
++    output,
++    dense_only=False,
++):
++    n = query.shape[0]
++    if n == 0:
++        return output
++    # prepare_qsa_gbsa_inputs inside qsa_gbsa_attention already sorts complete groups in Triton.
++    # Repeat n < 32 up to 32 rows so CANN GBSA never enters Split-K, keeping 100% bitwise equality
++    # across all dense tokens (logical_positions < 2048) between prefill/actor and decode/vllm.
++    if n >= 32:
++        return qsa_gbsa_attention(
++            query,
++            key_cache,
++            value_cache,
++            compact_indices,
++            block_table,
++            token_to_req,
++            logical_positions,
++            seq_lens,
++            output,
++            dense_only=dense_only,
++        )
++    rep = (32 + n - 1) // n
++    q_p = query.repeat(rep, 1, 1)[:32].contiguous()
++    s_p = compact_indices.repeat(rep, 1)[:32].contiguous()
++    r_p = token_to_req.repeat(rep)[:32].contiguous()
++    p_p = logical_positions.repeat(rep)[:32].contiguous()
++    o_p = torch.empty_like(q_p)
++    qsa_gbsa_attention(q_p, key_cache, value_cache, s_p, block_table, r_p, p_p, seq_lens, o_p, dense_only=dense_only)
++    output.copy_(o_p[:n])
++    return output
++
++
++def ordered_qsa(
++    query,
++    key_cache,
++    value_cache,
++    compact_indices,
++    block_table,
++    token_to_req,
++    logical_positions,
++    seq_lens,
++    output,
++    max_seq_len=None,
++    is_full_graph=False,
++    **kwargs,
++):
++    from fsdp_turbo.qwen4_alignment.q4_sparse_attention import sparse_rows
++
++    has_sparse = is_full_graph or max_seq_len is None or max_seq_len > 2048
++    _ordered_qsa_gbsa(
++        query,
++        key_cache,
++        value_cache,
++        compact_indices,
++        block_table,
++        token_to_req,
++        logical_positions,
++        seq_lens,
++        output,
++        dense_only=has_sparse,
++    )
++    if has_sparse:
++        sparse_rows(
++            query,
++            key_cache,
++            value_cache,
++            compact_indices,
++            block_table,
++            token_to_req,
++            logical_positions,
++            seq_lens,
++            output,
++            compact=is_full_graph,
++        )
++    return output
+diff --git a/fsdp_turbo/qwen4_alignment/q4_gbsa_inputs.py b/fsdp_turbo/qwen4_alignment/q4_gbsa_inputs.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b66ad6a34975fc1bee09545b7896dc1326d835d5
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_gbsa_inputs.py
+@@ -0,0 +1,180 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Integer-only preparation for the Qwen4Exp GBSA input contract."""
++
++import torch
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _prepare_qsa_gbsa_rows_kernel(
++    indices,
++    positions,
++    lengths,
++    requests,
++    table,
++    packed_indices,
++    counts,
++    visible_lengths,
++    cu_query,
++    row_table,
++    indices_row_stride,
++    indices_column_stride,
++    table_row_stride,
++    table_column_stride,
++    position_stride,
++    length_stride,
++    request_stride,
++    requests_count,
++    rows,
++    table_columns,
++    GROUPS: tl.constexpr,
++    GROUP_BLOCK: tl.constexpr,
++    KV_HEADS: tl.constexpr,
++    TABLE_BLOCK: tl.constexpr,
++    REQUEST_LAYOUT: tl.constexpr,
++    SORT_COMPLETE_GROUPS: tl.constexpr,
++    DENSE_ONLY: tl.constexpr,
++):
++    row = tl.program_id(0)
++    columns = tl.arange(0, GROUP_BLOCK)
++    request = tl.load(requests + row * request_stride).to(tl.int64)
++    # Match torch indexing for negative request IDs. Callers must provide in-range IDs.
++    request = tl.where(request < 0, request + requests_count, request)
++    position = tl.load(positions + row * position_stride).to(tl.int32)
++    length = tl.load(lengths + request * length_stride).to(tl.int32)
++    current_visible = tl.minimum(tl.maximum(position + 1, 0), length)
++    tail_offsets = tl.arange(0, 4)
++    tail_tokens = tl.load(
++        indices + row * indices_row_stride + (GROUPS + tail_offsets) * indices_column_stride,
++        tail_offsets < 3,
++        other=-1,
++    ).to(tl.int32)
++    valid_tail = (tail_offsets < 3) & (tail_tokens >= 0) & (tail_tokens < length)
++    tail_end = tl.max(tl.where(valid_tail, tail_tokens + 1, 0), 0)
++    # The compact LI-v2 buffer is the selection contract. In MTP skip-topk
++    # steps its three tail slots still describe step 0, while positions and
++    # sequence lengths advance. Keep that saved tail; when it is empty, keep
++    # only the complete-group boundary rather than synthesizing a new tail.
++    visible = tl.where(tl.sum(valid_tail.to(tl.int32), 0) > 0, tail_end, current_visible // 4 * 4)
++    if DENSE_ONLY:
++        visible = tl.where(position >= 2048, 0, visible)
++    group = tl.load(
++        indices + row * indices_row_stride + columns * indices_column_stride, columns < GROUPS, other=-1
++    ).to(tl.int32)
++    valid = (columns < GROUPS) & (group >= 0) & (group < visible // 4)
++    count = tl.sum(valid.to(tl.int32), 0)
++    if SORT_COMPLETE_GROUPS:
++        # Restore the locality contract from PR #23760. GBSA consumes the
++        # same selected set in either order, but monotonically increasing
++        # logical groups make its KV reads substantially more cache-friendly.
++        key_bits = tl.where(valid, group + 0x00800000, 0x7F000000)
++        keys = key_bits.to(tl.float32, bitcast=True)
++        ordered = tl.extra.cann.extension.sort(keys[None, :], dim=1, descending=False)
++        ordered = ordered.reshape((GROUP_BLOCK,)).to(tl.int32, bitcast=True) - 0x00800000
++        packed = tl.where(columns < count, ordered, -1)
++        for head in tl.static_range(KV_HEADS):
++            tl.store(packed_indices + (head * rows + row) * GROUPS + columns, packed, columns < GROUPS)
++    elif tl.sum(((columns < count) & (~valid)).to(tl.int32), 0) == 0:
++        # LI-v2 packing normally already has a valid prefix. Preserve its
++        # selected-group order when sorting is explicitly disabled.
++        packed = group
++        for head in tl.static_range(KV_HEADS):
++            tl.store(packed_indices + (head * rows + row) * GROUPS + columns, packed, columns < GROUPS)
++    else:
++        # Use the native scan: gather-based scans can miscompile on Triton-Ascend 3.6.
++        prefix = tl.cumsum(valid.to(tl.int32), 0)
++        destination = tl.where(valid, prefix - 1, count + columns - prefix)
++        packed = group
++        for head in tl.static_range(KV_HEADS):
++            tl.store(packed_indices + (head * rows + row) * GROUPS + destination, packed, columns < GROUPS)
++    # The operator adds the incomplete visible group implicitly. Counts and
++    # indices describe complete groups only, including all 512 selections.
++    for head in tl.static_range(KV_HEADS):
++        tl.store(counts + head * rows + row, count)
++    if not REQUEST_LAYOUT:
++        tl.store(visible_lengths + row, visible)
++        tl.store(cu_query + row, row.to(tl.int64))
++        if row == 0:
++            tl.store(cu_query + rows, rows)
++        page_columns = tl.arange(0, TABLE_BLOCK)
++        stored_page = tl.load(
++            table + request * table_row_stride + page_columns * table_column_stride,
++            page_columns < table_columns,
++            other=-1,
++        )
++        tl.store(row_table + row * table_columns + page_columns, stored_page, page_columns < table_columns)
++
++
++def prepare_qsa_gbsa_inputs(
++    compact_indices: torch.Tensor,
++    logical_positions: torch.Tensor,
++    seq_lens: torch.Tensor,
++    token_to_req: torch.Tensor,
++    block_table: torch.Tensor,
++    num_kv_heads: int,
++    query_start_loc: torch.Tensor | None = None,
++    *,
++    sort_complete_groups: bool = True,
++    dense_only: bool = False,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Prepare full-group indices for GBSA implicit residual mode.
++
++    The block table already addresses 128-token kernel pages. Residual blocks
++    are implicit (residual_block_mode=1); explicit indices contain full groups only.
++    The packed tail slots define the residual visibility so MTP skip-topk steps
++    reuse both parts of the step-0 selection.
++    Every output element is written before use. No device-to-host reads or
++    process-global tensor cache are introduced; inputs can change every call.
++    """
++    rows = compact_indices.shape[0]
++    groups = compact_indices.shape[1] - 3
++    columns = block_table.shape[1]
++    sparse_idx = torch.empty((num_kv_heads, rows, groups), dtype=torch.int32, device=compact_indices.device)
++    sparse_count = torch.empty((num_kv_heads, rows), dtype=torch.int32, device=compact_indices.device)
++    if query_start_loc is None:
++        visible = torch.empty((rows,), dtype=torch.int32, device=compact_indices.device)
++        cu_query = torch.empty((rows + 1,), dtype=torch.int64, device=compact_indices.device)
++        row_table = torch.empty((rows, columns), dtype=block_table.dtype, device=block_table.device)
++    else:
++        visible = seq_lens
++        cu_query = query_start_loc
++        row_table = block_table
++    if rows == 0:
++        if query_start_loc is None:
++            cu_query.zero_()
++        return sparse_idx, sparse_count, visible, cu_query, row_table
++    group_block = triton.next_power_of_2(groups)
++    # The native sorter operates on the padded tile; masked stores let partial
++    # logical widths share it. Tiny widths retain the compacting fallback.
++    sort_complete_groups = sort_complete_groups and group_block >= 32
++    _prepare_qsa_gbsa_rows_kernel[(rows,)](
++        compact_indices,
++        logical_positions,
++        seq_lens,
++        token_to_req,
++        block_table,
++        sparse_idx,
++        sparse_count,
++        visible,
++        cu_query,
++        row_table,
++        compact_indices.stride(0),
++        compact_indices.stride(1),
++        block_table.stride(0),
++        block_table.stride(1),
++        logical_positions.stride(0),
++        seq_lens.stride(0),
++        token_to_req.stride(0),
++        block_table.shape[0],
++        rows,
++        columns,
++        GROUPS=groups,
++        GROUP_BLOCK=group_block,
++        KV_HEADS=num_kv_heads,
++        TABLE_BLOCK=triton.next_power_of_2(columns),
++        REQUEST_LAYOUT=query_start_loc is not None,
++        SORT_COMPLETE_GROUPS=sort_complete_groups,
++        DENSE_ONLY=dense_only,
++        num_warps=1,
++    )
++    return sparse_idx, sparse_count, visible, cu_query, row_table
+diff --git a/fsdp_turbo/qwen4_alignment/q4_gbsa_whole_rows.py b/fsdp_turbo/qwen4_alignment/q4_gbsa_whole_rows.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..530f3830370e9d45d722d3899719b2937d77b23d
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_gbsa_whole_rows.py
+@@ -0,0 +1,22 @@
++"""Select the CANN v8 whole-query schedule without changing sparse indices or the model's arithmetic."""
++
++import torch
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _whole_rows(header):
++    i = tl.arange(0, 16)
++    known = (tl.load(header) == 0x5341534D) & (tl.load(header + 1) == 8) & (tl.load(header + 2) == 272)
++    flags = tl.load(header + 8)
++    # Under v8, the non-FD schedule uses the original SA task count at index 4.
++    # The regular kernel distributes those complete queries across the physical cores.
++    use = known & (flags == 3)
++    tl.store(header + i, tl.where(i == 8, 2, 0), mask=use & (i >= 5) & (i <= 10))
++
++
++def whole_rows(metadata):
++    if metadata.dtype != torch.int32 or not metadata.is_contiguous() or metadata.numel() != 1024:
++        raise ValueError("Expected Ascend 950 GBSA v8 int32[1024] metadata")
++    _whole_rows[(1,)](metadata)
++    return metadata
+diff --git a/fsdp_turbo/qwen4_alignment/q4_gdn27.py b/fsdp_turbo/qwen4_alignment/q4_gdn27.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad6f81cdd1194bb2a3607641a490c680a1d50d3f
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_gdn27.py
+@@ -0,0 +1,93 @@
++import torch
++import torch.nn.functional as F
++from fsdp_turbo.qwen4_alignment.q4_grad27 import Recompute, rms
++
++
++def gdn(raw, w, a, b, z, alog, dt, scale, eps, kh, vh, depth, cut=0):
++    t = len(raw)
++    d = 128
++
++    def fused(x, k, a, b, z, al, dt, s):
++        from fla_npu.ops.ascendc import causal_conv1d_fn, recurrent_gated_delta_rule
++        from fsdp_turbo.qwen4_alignment.q4_actor_geometry import sequence
++        from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
++
++        _, _, cu, _, ix_ssm = sequence(x.device, t)
++        ix_conv = ix_ssm[:1]
++        scratch = x.new_zeros((2, len(k) - 1, k.size(1)))
++        y = causal_conv1d_fn(
++            x,
++            k,
++            None,
++            conv_states=scratch,
++            query_start_loc=cu,
++            cache_indices=ix_conv,
++            has_initial_state=None,
++            activation="silu",
++            pad_slot_id=-1,
++            null_block_id=0,
++            head_num=2 * kh + vh,
++        )
++        q, key, val = [v.contiguous() for v in y.transpose(0, 1).split([kh, kh, vh], 1)]
++        h = torch.zeros((2, vh, d, d), device=x.device, dtype=torch.float32)
++        par = dict(
++            use_qk_l2norm_in_kernel=True,
++            use_gate_in_kernel=True,
++            use_beta_sigmoid_in_kernel=True,
++            A_log=al.float().contiguous(),
++            dt_bias=dt.float().contiguous(),
++        )
++        if cut:
++            from fsdp_turbo.qwen4_alignment.q4_phase_gdn import prefix_forward
++
++            prefix, state = prefix_forward(
++                q[:cut], key[:cut], val[:cut], a[0, :cut], b[0, :cut], al, dt, h[1:2], (cut,)
++            )
++            h[1:2].copy_(state)
++            _, _, cu, _, ix_ssm = sequence(x.device, t - cut)
++            q, key, val = q[cut:], key[cut:], val[cut:]
++        out = recurrent_gated_delta_rule(
++            q,
++            key,
++            val,
++            h,
++            g=a[0, cut:].contiguous(),
++            beta=b[0, cut:].contiguous(),
++            scale=d**-0.5,
++            actual_seq_lengths=cu,
++            ssm_state_indices=ix_ssm,
++            **par,
++        )
++        if cut:
++            out = torch.cat((prefix, out), dim=0)
++        norm = torch.empty_like(out)
++        layer_norm_fwd_npu(
++            out.reshape(-1, d),
++            s.contiguous(),
++            None,
++            eps,
++            z=z[0],
++            group_size=None,
++            norm_before_gate=True,
++            is_rms_norm=True,
++            activation="sigmoid",
++            out=norm.reshape(-1, d),
++        )
++        return norm.reshape(1, t, -1)
++
++    def decompose(x, k, a, b, z, al, dt, s):
++        from fsdp_turbo.ops.chunk_gated_delta_rule.chunk_gated_delta_rule_ascendc import (
++            chunk_gated_delta_rule_ascendc as chunk_gdn,
++        )
++
++        c_in = F.pad(x.t().unsqueeze(0), (len(k) - 1, 0))
++        conv = F.conv1d(c_in, k.t().unsqueeze(1), groups=x.size(1)).squeeze(0).t()
++        y = F.silu(conv.float()).to(x.dtype).view(1, t, -1, d)
++        q, key, v = [u.contiguous() for u in y.split([kh, kh, vh], 2)]
++        g = -al.float().exp() * F.softplus(a.float() + dt.float())
++        beta = b.float().sigmoid().to(b.dtype)
++        cu = torch.tensor([0, t], device="cpu", dtype=torch.int32)
++        out, _ = chunk_gdn(q, key, v, g.contiguous(), beta.contiguous(), use_qk_l2norm_in_kernel=True, cu_seqlens=cu)
++        return (rms(out, eps) * s.float() * torch.sigmoid(z.float())).to(x.dtype).reshape(1, t, -1)
++
++    return Recompute.apply(fused, decompose, raw, w, a, b, z, alog, dt, scale)
+diff --git a/fsdp_turbo/qwen4_alignment/q4_grad27.py b/fsdp_turbo/qwen4_alignment/q4_grad27.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d1905d8a1621b3a560e9e644eff0cd2c6e67a95
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_grad27.py
+@@ -0,0 +1,74 @@
++"""Custom VJPs for no-autograd Ascend kernels. No external scores or cached model outputs."""
++
++import torch
++import torch.nn.functional as F
++
++
++class Recompute(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, impl, decomposition, *xs):
++        ctx.decomposition = decomposition
++        ctx.save_for_backward(*xs)
++        return impl(*xs)
++
++    @staticmethod
++    def backward(ctx, *gs):
++        flags = ctx.needs_input_grad[2:]
++        xs = [x.detach().requires_grad_(flag) for x, flag in zip(ctx.saved_tensors, flags, strict=True)]
++        with torch.enable_grad(), torch.autocast("npu", enabled=False):
++            ys = ctx.decomposition(*xs)
++            if torch.is_tensor(ys):
++                ys = (ys,)
++            pairs = [(v, g) for v, g in zip(ys, gs, strict=True) if v.requires_grad and g is not None]
++            dx = torch.autograd.grad([p[0] for p in pairs], [x for x in xs if x.requires_grad], [p[1] for p in pairs])
++        it = iter(dx)
++        return (None, None, *(next(it) if flag else None for flag in flags))
++
++
++def rms(x, eps):
++    x = x.float()
++    return x * torch.rsqrt((x * x).mean(-1, keepdim=True) + eps)
++
++
++def conv_sum(x, w, dilation):
++    t = x.shape[0]
++    pad = (len(w) - 1) * dilation
++    z = F.pad(x.float(), (0, 0, pad, 0))
++    acc = z[:t] * w[0].float()
++    for j in range(1, len(w)):
++        acc = acc + z[j * dilation : j * dilation + t] * w[j].float()
++    return acc.to(x.dtype)
++
++
++class Router(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, x, w, k):
++        import torch_npu
++
++        logits = torch.mm(x, w.t(), out_dtype=torch.float32)
++        prob, ix, _ = torch_npu.npu_moe_gating_top_k(
++            logits,
++            k=k,
++            k_group=1,
++            group_count=1,
++            group_select_mode=1,
++            renorm=1,
++            norm_type=0,
++            out_flag=False,
++            routed_scaling_factor=1.0,
++            eps=1e-20,
++            bias=None,
++        )
++        ix = ix.long()
++        ctx.save_for_backward(x, w, ix, prob.float())
++        ctx.mark_non_differentiable(ix)
++        return logits, prob.bfloat16(), ix
++
++    @staticmethod
++    def backward(ctx, dl, dp, _):
++        x, w, ix, p = ctx.saved_tensors
++        with torch.autocast("npu", enabled=False):
++            dp = dp.float()
++            g = p * (dp - (dp * p).sum(-1, keepdim=True))
++            z = dl.float() + torch.zeros_like(dl).scatter(1, ix, g)
++            return (z @ w.float()).to(x.dtype), (z.t() @ x.float()).to(w.dtype), None
+diff --git a/fsdp_turbo/qwen4_alignment/q4_logical_sparse.py b/fsdp_turbo/qwen4_alignment/q4_logical_sparse.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e71e6eb5d51a03f09609fe25b312f395a0438fdf
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_logical_sparse.py
+@@ -0,0 +1,100 @@
++"""Run native explicit-token GBSA with the actual request page tables."""
++
++import torch
++from fsdp_turbo.qwen4_alignment.q4_gbsa_whole_rows import whole_rows
++from vllm.triton_utils import tl, triton
++from vllm_ascend.ops.gbsa import generic_block_sparse_attention, generic_block_sparse_attention_metadata
++
++
++@triton.jit
++def _logical(ids, tab, req, pos, lens, out, counts, nreq, cols, ir, ic, tr, tc, rr, pr, lr):
++    row = tl.program_id(0)
++    r = tl.load(req + row * rr)
++    r = tl.where(r < 0, r + nreq, r)
++    p = tl.load(pos + row * pr)
++    limit = tl.minimum(p + 1, tl.load(lens + r * lr))
++    i = tl.arange(0, 512)
++    g = tl.load(ids + row * ir + i * ic, mask=p >= 2048, other=-1)
++    valid = (g >= 0) & (g < limit // 4)
++    bits = tl.where(valid, g + 0x00800000, 0x7F000000).to(tl.float32, bitcast=True)
++    s = tl.extra.cann.extension.sort(bits[None, :], dim=1, descending=False)
++    g = s.reshape((512,)).to(tl.int32, bitcast=True) - 0x00800000
++    pg = tl.load(tab + r * tr + g // 32 * tc, mask=(g >= 0) & (g < limit // 4) & (g // 32 < cols), other=-1)
++    valid = pg >= 0
++    dst = tl.cumsum(valid.to(tl.int32), 0) - 1
++    for j in tl.static_range(4):
++        tl.store(out + row * 2051 + dst * 4 + j, g * 4 + j, mask=valid)
++    offset = 4 * tl.sum(valid.to(tl.int32), 0)
++    j = tl.arange(0, 4)
++    tail = tl.load(ids + row * ir + (512 + j) * ic, mask=(p >= 2048) & (j < 3), other=-1)
++    pg = tl.load(tab + r * tr + tail // 128 * tc, mask=(tail >= 0) & (tail < limit) & (tail // 128 < cols), other=-1)
++    ok = pg >= 0
++    dst = tl.cumsum(ok.to(tl.int32), 0) - 1
++    tl.store(out + row * 2051 + offset + dst, tail, mask=ok)
++    total = offset + tl.sum(ok.to(tl.int32), 0)
++    z = tl.arange(0, 4096)
++    tl.store(out + row * 2051 + z, tl.where((total == 0) & (z == 0), 0, -1), mask=(z >= total) & (z < 2051))
++    tl.store(counts + row, tl.maximum(total, 1))
++
++
++def logical(q, k, v, ids, table, req, pos, lens, output, *, cu, max_query, all_sparse=True):
++    if (
++        len(q)
++        and q.dtype == torch.bfloat16
++        and q.shape[1:] == (4, 256)
++        and k.shape[1:3] == (128, 1)
++        and ids.shape[1] == 515
++    ):
++        from fsdp_turbo.qwen4_alignment.q4_response_union import response
++
++        return response(q, k, v, ids, table, req, pos, lens, output, all_sparse=all_sparse)
++    n, heads, dim = q.shape
++    sel = torch.empty((1, n, 2051), device=q.device, dtype=torch.int32)
++    counts = torch.empty((1, n), device=q.device, dtype=torch.int32)
++    _logical[(n,)](
++        ids,
++        table,
++        req,
++        pos,
++        lens,
++        sel,
++        counts,
++        len(lens),
++        table.shape[1],
++        *ids.stride(),
++        *table.stride(),
++        req.stride(0),
++        pos.stride(0),
++        lens.stride(0),
++    )
++    common = dict(
++        cu_seqlens_q=cu,
++        seqused_kv=lens,
++        mask_mode=0,
++        softmax_precision=0,
++        layout_q="TND",
++        layout_kv="PA_BBND",
++        layout_sparse_pattern=4,
++        residual_block_mode=0,
++    )
++    meta = generic_block_sparse_attention_metadata(
++        sel, counts, heads, 1, dim, [1, 1], max_seqlen_q=max_query, max_seqlen_kv=128 * table.shape[1], **common
++    )
++    direct = all_sparse and output.is_contiguous()
++    tmp = output if direct else torch.empty_like(q)
++    generic_block_sparse_attention(
++        q.contiguous(),
++        k,
++        v,
++        sel,
++        counts,
++        [1, 1],
++        metadata=whole_rows(meta),
++        block_table=table.contiguous(),
++        softmax_scale=0.0625,
++        out=tmp,
++        **common,
++    )
++    if not direct:
++        output.copy_(tmp if all_sparse else torch.where(pos[:, None, None] >= 2048, tmp, output))
++    return output
+diff --git a/fsdp_turbo/qwen4_alignment/q4_native_combine.py b/fsdp_turbo/qwen4_alignment/q4_native_combine.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5fa0cda6ff1e8bf5ef5d924a1efd9828cfc340e2
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_native_combine.py
+@@ -0,0 +1,32 @@
++"""Train through the native FP32 multiply-add used for residual injection."""
++
++import torch
++from vllm_ascend.ops.triton.qwen4_exp.hc import combine_final
++
++
++class _Combine(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, residual, block, gate):
++        channels, hidden = gate.size(-1), block.size(-1)
++        if residual.shape != (*block.shape[:-1], channels * hidden) or gate.shape[:-1] != block.shape[:-1]:
++            raise ValueError("Residual, block output and injection weights must cover the same tokens")
++        ctx.save_for_backward(block, gate)
++        out = combine_final(
++            residual.reshape(-1, channels * hidden).contiguous(),
++            block.reshape(-1, hidden).contiguous(),
++            gate.reshape(-1, channels).contiguous(),
++            channels,
++        )
++        return out.reshape_as(residual)
++
++    @staticmethod
++    def backward(ctx, grad_output):
++        block, gate = ctx.saved_tensors
++        dy = grad_output.unflatten(-1, (gate.size(-1), block.size(-1))).float()
++        grad_block = (dy * gate.float().unsqueeze(-1)).sum(-2).to(block.dtype)
++        grad_gate = (dy * block.float().unsqueeze(-2)).sum(-1).to(gate.dtype)
++        return grad_output, grad_block, grad_gate
++
++
++def combine(residual, block, gate):
++    return _Combine.apply(residual, block, gate)
+diff --git a/fsdp_turbo/qwen4_alignment/q4_native_sparse_shards.py b/fsdp_turbo/qwen4_alignment/q4_native_sparse_shards.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5dda22a2db4ca6ba17204c3ebc43ce64d5deb4b0
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_native_sparse_shards.py
+@@ -0,0 +1,63 @@
++"""Apply the image's inference GBSA to all four tensor-parallel shards of a training sequence."""
++
++from functools import lru_cache
++
++import torch
++import torch.nn.functional as F
++from fsdp_turbo.qwen4_alignment.q4_gbsa import qsa_gbsa_attention
++
++
++@lru_cache(maxsize=8)
++def _geometry(device, stream, tokens, shards):
++    pages = (tokens + 127) // 128
++    with torch.inference_mode(False), torch.no_grad():
++        table = torch.arange(shards * pages, device=device, dtype=torch.int32).view(shards, pages)
++        req = torch.arange(shards, device=device, dtype=torch.int32).repeat_interleave(tokens)
++        pos = torch.arange(tokens, device=device, dtype=torch.int32).repeat(shards)
++        lens = torch.full((shards,), tokens, device=device, dtype=torch.int32)
++        cu = torch.arange(shards + 1, device=device, dtype=torch.int64) * tokens
++    return table, req, pos, lens, cu
++
++
++def _forward(selection, queries, keys, values):
++    n = len(queries[0])
++    shards = len(queries)
++    device = queries[0].device
++    table, req, pos, lens, cu = _geometry(device, torch.npu.current_stream(device).npu_stream, n, shards)
++
++    def cache(parts):
++        joined = torch.stack([part.reshape(n, 256) for part in parts])
++        return F.pad(joined, (0, 0, 0, (-n) % 128)).view(-1, 128, 1, 256)
++
++    ids = selection if shards == 1 else selection.repeat(shards, 1)
++    q = queries[0].contiguous() if shards == 1 else torch.cat(queries)
++    out = torch.empty_like(q)
++    with torch.autocast("npu", enabled=False):
++        qsa_gbsa_attention(
++            q, cache(keys), cache(values), ids, table, req, pos, lens, out, query_start_loc=cu, max_query_len=n
++        )
++    return out.split(n)
++
++
++class SparseShards(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, selection, *qkv):
++        ctx.save_for_backward(selection, *qkv)
++        return _forward(selection, qkv[:4], qkv[4:8], qkv[8:])
++
++    @staticmethod
++    def backward(ctx, *dy):
++        from fsdp_turbo.qwen4_alignment.q4_sparse_backward import backward
++
++        selection, *qkv = ctx.saved_tensors
++        if 2048 < len(qkv[0]) <= 3072:
++            from fsdp_turbo.qwen4_alignment.q4_four_sparse_grad import four
++
++            grads = four(qkv[:4], qkv[4:8], qkv[8:], selection, dy, split_prefix=True, batched=False)
++            return (None, *grads)
++        gradients = [backward(qkv[i], qkv[4 + i], qkv[8 + i], selection, dy[i])[:3] for i in range(4)]
++        result = []
++        for field, inputs in enumerate((qkv[:4], qkv[4:8], qkv[8:])):
++            for rank, tensor in enumerate(inputs):
++                result.append(gradients[rank][field].reshape_as(tensor))
++        return (None, *result)
+diff --git a/fsdp_turbo/qwen4_alignment/q4_order22.py b/fsdp_turbo/qwen4_alignment/q4_order22.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..761190d6b03571862e7901c33e25cd390916836a
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_order22.py
+@@ -0,0 +1,2 @@
++import vllm_ascend.vllm_ascend_C  # noqa: F401
++from fsdp_turbo.qwen4_alignment.q4_gbsa import _ordered_qsa_exact, _ordered_qsa_gbsa, ordered_qsa  # noqa: F401
+diff --git a/fsdp_turbo/qwen4_alignment/q4_phase_gdn.py b/fsdp_turbo/qwen4_alignment/q4_phase_gdn.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..064a1fb82cc95493d3b2442fac9133b762bbaa3c
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_phase_gdn.py
+@@ -0,0 +1,55 @@
++"""Compute a canonical chunk-aligned prompt prefix with the Ascend inference operator."""
++
++from .state import scheduler_spans
++from functools import lru_cache
++
++import torch
++from fla_npu.ops.ascendc import chunk_gated_delta_rule_fwd
++from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
++
++
++
++def prefix_length(prompt_tokens):
++    # Leave the final prompt row on the recurrent path, including one-row prompts.
++    return max(0, (prompt_tokens - 1) // 32 * 32)
++
++
++@lru_cache(maxsize=64)
++def layout(lengths):
++    offsets, chunks = [0], []
++    for i, length in enumerate(lengths):
++        if length <= 0 or length % 32:
++            raise ValueError(f"Unaligned GDN prefix span: {length}")
++        offsets.append(offsets[-1] + length)
++        for j in range(length // 32):
++            chunks.extend((i, j))
++    return tuple(offsets), tuple(chunks)
++
++
++def prefix_forward(q, k, v, a, b, alog, bias, state, lengths):
++    from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
++
++    init_device_properties_triton()
++    offsets, chunks = layout(tuple(lengths))
++    gate, beta = fused_gdn_gating_patch(alog, a.contiguous(), b.contiguous(), bias, output_raw_beta=True)
++    out, end, *_ = chunk_gated_delta_rule_fwd(
++        q.contiguous().unsqueeze(0),
++        k.contiguous().unsqueeze(0),
++        v.contiguous().unsqueeze(0),
++        gate.reshape(1, len(q), -1).float().contiguous(),
++        beta.reshape(1, len(q), -1).to(v.dtype).contiguous(),
++        initial_state=state.contiguous(),
++        output_final_state=True,
++        chunk_size=32,
++        cu_seqlens=offsets,
++        chunk_indices=chunks,
++        scale=k.shape[-1] ** -0.5,
++        layout="BSND",
++        use_exp2=False,
++        use_qk_l2norm_in_kernel=True,
++        use_beta_sigmoid_in_kernel=True,
++        allow_neg_eigval=False,
++        disable_recompute=False,
++        state_v_first=True,
++    )
++    return out.reshape_as(v), end
+diff --git a/fsdp_turbo/qwen4_alignment/q4_ple27.py b/fsdp_turbo/qwen4_alignment/q4_ple27.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2a21e9d109a8bbd78d5c6260e6e159ed34a778d
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_ple27.py
+@@ -0,0 +1,75 @@
++import math
++
++import torch
++import torch.nn.functional as F
++from fsdp_turbo.qwen4_alignment.q4_grad27 import Recompute, conv_sum, rms
++
++
++def ple(k, v, x, nk, nq, nc, w, dilation, eps):
++    d = v.shape[-1]
++    t = x.size(0)
++
++    def fused(k, v, x, nk, nq, nc, w):
++        from vllm.models.qwen4_exp.common.ops.ple import ple_gate
++        from vllm_ascend.ops.triton_ple import ple_conv_prefill
++
++        y, n = ple_gate(k, v, x, nk, nq, nc, eps)
++        buf = x.new_zeros((2, (w.size(1) - 1) * dilation, x.size(1)))
++        from fsdp_turbo.qwen4_alignment.q4_actor_geometry import sequence
++        from fsdp_turbo.qwen4_alignment.q4_ple_state_flag import initial_flag
++
++        _, _, cu, _, ones = sequence(x.device, t)
++        idx = ones[:1]
++        init = initial_flag(x.device, torch.npu.current_stream(x.device).npu_stream)
++        ple_conv_prefill(n, y, buf, w, idx, x, dilation=dilation, query_start_loc=cu, has_initial_states=init)
++        return y
++
++    def decompose(k, v, x, nk, nq, nc, w):
++        def norm(x, weight):
++            return (rms(x.reshape(t, -1, d), eps) * (1 + weight.float().reshape(1, -1, d))).to(x.dtype)
++
++        dot = (norm(k, nk) * norm(x, nq)).sum(-1, keepdim=True)
++        a = (dot.float() / math.sqrt(d)).to(x.dtype)
++        g = (a.float().abs().clamp_min(1e-6).sqrt().to(x.dtype) * a.sign()).float().sigmoid().to(x.dtype)
++        r = (g * v[:, None]).reshape_as(x)
++        z = norm(r, nc).reshape_as(x)
++        conv = conv_sum(z, w.t(), dilation)
++        return x + (r + F.silu(conv.float()).to(x.dtype))
++
++    return Recompute.apply(fused, decompose, k, v, x, nk, nq, nc, w)
++
++
++def project(qkv, qw, kw, rot, pos, eps):
++    def fused(x, w, u, rot):
++        from vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope import triton_split_qkv_rmsnorm_mrope
++
++        return triton_split_qkv_rmsnorm_mrope(
++            x,
++            w,
++            u,
++            rot,
++            4,
++            1,
++            256,
++            eps,
++            [11, 11, 10],
++            True,
++            rope_dim=64,
++            has_gate=True,
++            positions=pos,
++            weight_offset=1.0,
++        )
++
++    def decompose(x, w, u, rot):
++        qg, k, v = x.split([2048, 256, 256], -1)
++        q, g = qg.view(-1, 4, 512).chunk(2, -1)
++        c, s = rot.float().unsqueeze(1).chunk(2, -1)
++
++        def rotate(y, weight):
++            z = rms(y.reshape(len(x), -1, 256), eps) * (1 + weight.float()).to(weight.dtype).float()
++            left, r, tail = z.split([32, 32, 192], -1)
++            return torch.cat([left * c - r * s, r * c + left * s, tail], -1).reshape(len(x), -1).to(x.dtype)
++
++        return rotate(q, w), rotate(k, u), v, g.reshape(len(x), -1)
++
++    return Recompute.apply(fused, decompose, qkv, qw, kw, rot)
+diff --git a/fsdp_turbo/qwen4_alignment/q4_ple_state_flag.py b/fsdp_turbo/qwen4_alignment/q4_ple_state_flag.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cacd66481690a32301ab4699e8ce10b5be99effd
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_ple_state_flag.py
+@@ -0,0 +1,11 @@
++"""Keep the PLE prefill operator's read-only initial-state flag on its owning stream."""
++
++from functools import lru_cache
++
++import torch
++
++
++@lru_cache(maxsize=32)
++def initial_flag(device, stream):
++    with torch.inference_mode(False), torch.no_grad():
++        return torch.zeros(1, device=device, dtype=torch.bool)
+diff --git a/fsdp_turbo/qwen4_alignment/q4_prompt_qsa.py b/fsdp_turbo/qwen4_alignment/q4_prompt_qsa.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e05d22b4074ee3443226fb617e30fc3ba3278a1
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_prompt_qsa.py
+@@ -0,0 +1,82 @@
++"""Give every long prompt position the same single-request GBSA tile on actor and rollout."""
++
++from functools import lru_cache
++
++import torch
++from fsdp_turbo.qwen4_alignment.q4_gbsa import qsa_gbsa_attention
++
++WIDTH = 1024
++# At one 256-wide BF16 KV head, two 32K caches occupy 32 MiB per rank.
++MAX_CANONICAL_TOKENS = 32768
++
++
++@lru_cache(maxsize=8)
++def _coordinates(device, stream, base):
++    with torch.inference_mode(False), torch.no_grad():
++        opts = dict(device=device, dtype=torch.int32)
++        positions = torch.arange(base, base + WIDTH, **opts)
++        tail = ((positions[:, None] + 1) // 4) * 4 + torch.arange(3, **opts)
++        groups = torch.arange(512, **opts).expand(WIDTH, -1)
++        dummy = torch.cat([groups, torch.where(tail <= positions[:, None], tail, -1)], 1)
++        cu = torch.tensor([0, WIDTH], device=device, dtype=torch.int64)
++        end = torch.tensor([base + WIDTH], **opts)
++        return positions, torch.zeros_like(positions), cu, end, dummy
++
++
++def prompt_qsa(q, k, v, ids, table, start, output):
++    if start < 2048 or table.shape[0] != 1 or len(q) != len(ids):
++        raise ValueError("Expected a single sparse prompt interval")
++    if start < 8192 and len(q):
++        take = min(len(q), 8192 - start)
++        from fsdp_turbo.qwen4_alignment.q4_prompt_union_lanes import logical_prompt
++
++        logical_prompt(q[:take], k, v, ids[:take], table, start, output[:take], full_prompt=8192)
++        if take < len(q):
++            prompt_qsa(q[take:], k, v, ids[take:], table, start + take, output[take:])
++        return output
++    stop = start + len(q)
++    live_pages = (stop + 127) // 128
++    if table.shape[1] < live_pages:
++        raise ValueError("Incomplete live prompt page table")
++    stream = torch.npu.current_stream(q.device).npu_stream
++    full_pages = ((stop + WIDTH - 1) // WIDTH) * WIDTH // 128
++    if 128 * full_pages > MAX_CANONICAL_TOKENS:
++        raise ValueError("Canonical attention exceeds its scratch bound")
++    real = table[0, :live_pages]
++    if full_pages > live_pages:
++        real = torch.cat((real, real[:1].expand(full_pages - live_pages)))
++    addresses = real.long()
++    local_k = k.index_select(0, addresses)
++    local_v = v.index_select(0, addresses)
++    local_table = torch.arange(full_pages, device=q.device, dtype=table.dtype)[None]
++    for base in range(start // WIDTH * WIDTH, stop, WIDTH):
++        left, right = max(start, base), min(stop, base + WIDTH)
++        src = slice(left - start, right - start)
++        dst = slice(left - base, right - base)
++        positions, requests, cu, end, dummy = _coordinates(q.device, stream, base)
++        npage = (base + WIDTH) // 128
++        pages = local_table[:, :npage]
++        if right - left == WIDTH:
++            query, selection = q[src].contiguous(), ids[src]
++        else:
++            query = q.new_zeros((WIDTH, *q.shape[1:]))
++            selection = dummy.clone()
++            query[dst].copy_(q[src])
++            selection[dst].copy_(ids[src])
++        result = torch.empty_like(query)
++        qsa_gbsa_attention(
++            query,
++            local_k[:npage],
++            local_v[:npage],
++            selection,
++            pages,
++            requests,
++            positions,
++            end,
++            result,
++            query_start_loc=cu,
++            max_query_len=WIDTH,
++            packed_stable=True,
++        )
++        output[src].copy_(result[dst])
++    return output
+diff --git a/fsdp_turbo/qwen4_alignment/q4_prompt_textgr.py b/fsdp_turbo/qwen4_alignment/q4_prompt_textgr.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa5a54652ebbf5f58751b6aa93c07e2f4e6deae6
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_prompt_textgr.py
+@@ -0,0 +1,79 @@
++"""Schedule the native TextGatedResidual GEMMs by logical position within each prompt."""
++
++from .state import scheduled_rows
++from functools import lru_cache
++
++import torch
++import torch.nn.functional as F
++
++
++
++@lru_cache(maxsize=64)
++def plan(spans, rows):
++    """Return (packed row, real count, left padding, canonical width); width 0 uses 128-row caps."""
++    if spans is None:
++        return ()
++    parts = []
++    packed = 0
++    for start, count, cut in spans:
++        if min(start, count, cut) < 0:
++            raise ValueError("Invalid prompt span")
++        # Short prompts and all generated rows use the established 128-row kernel.
++        wide_end = cut // 512 * 512
++        left, end = start, min(start + count, wide_end)
++        while left < end:
++            # Pick the same tile from the complete prompt for both full and interrupted prefill.
++            block_start = left // 8192 * 8192
++            remaining = wide_end - block_start
++            tile = 8192
++            while tile >= 512:
++                if remaining >= tile:
++                    if left < block_start + tile:
++                        break
++                    block_start += tile
++                    remaining -= tile
++                tile //= 2
++            size = min(end, block_start + tile) - left
++            if tile < 512 or size <= 0:
++                raise ValueError("Invalid native prompt tile boundary")
++            parts.append((packed + left - start, size, left - block_start, tile))
++            left += size
++        packed += count
++    if packed > rows:
++        raise ValueError("Scheduled rows exceed the hidden state tensor")
++    if not parts:
++        return ()
++    layout = []
++    cursor = 0
++    for offset, count, pad, tile in parts:
++        if cursor < offset:
++            layout.append((cursor, offset - cursor, 0, 0))
++        layout.append((offset, count, pad, tile))
++        cursor = offset + count
++    if cursor < rows:
++        layout.append((cursor, rows - cursor, 0, 0))
++    from fsdp_turbo.qwen4_alignment.q4_wide_prompt_layout import pack_wide
++
++    return pack_wide(tuple(layout))
++
++
++def execute(x, down, up, gate, gamma, channels, eps, save, layout):
++    from fsdp_turbo.qwen4_alignment.q4_textgr_chunks import forward
++
++    parts = []
++    for offset, count, pad, width in layout:
++        block = x[:, offset : offset + count].contiguous()
++        if width:
++            if count != width:
++                block = F.pad(block, (0, 0, pad, width - count - pad))
++            values = torch.ops.cann_ops_transformer.text_gated_residual(
++                block, down, up, w_gate=gate, channels=channels, gamma=gamma, eps=eps, need_backward=save
++            )
++            if count != width:
++                values = tuple(v[:, pad : pad + count] if v.numel() else v for v in values)
++        else:
++            values = forward(block, down, up, gate, gamma, channels, eps, save)
++        parts.append(values)
++    if len(parts) == 1:
++        return parts[0]
++    return tuple(torch.cat(tensors, 1) if tensors[0].numel() else tensors[0] for tensors in zip(*parts, strict=True))
+diff --git a/fsdp_turbo/qwen4_alignment/q4_prompt_union_lanes.py b/fsdp_turbo/qwen4_alignment/q4_prompt_union_lanes.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..63141f9bf1a1f664271e06ac98186ee5f641f9ec
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_prompt_union_lanes.py
+@@ -0,0 +1,85 @@
++"""Evaluate native eight-query GBSA with a logical key order independent of adjacent queries."""
++
++import torch
++import torch.nn.functional as F
++from vllm.triton_utils import tl, triton
++from vllm_ascend.models.qwen4_exp.gbsa_union import _run_union_gbsa
++from vllm_ascend.ops import gbsa
++
++
++@triton.jit
++def _mark(ids, lookup, offset, start, width, sr, sc):
++    row = tl.program_id(0)
++    col = tl.arange(0, 512)
++    n = start + row + 1
++    groups = tl.load(ids + row * sr + col * sc)
++    valid = (groups >= 0) & (groups < n // 4) & (groups < width)
++    tl.store(lookup + (row + offset) * width + groups, 15, mask=valid)
++    lane = tl.arange(0, 4)
++    tail = tl.load(ids + row * sr + (512 + lane) * sc, mask=lane < 3, other=-1)
++    valid_tail = (tail >= 0) & (tail < n) & (tail // 4 == n // 4)
++    # The three residual indices always refer to distinct tokens in the last block.
++    mask = tl.sum(tl.where(valid_tail, 1 << (tail % 4), 0).to(tl.int32), 0)
++    tl.store(lookup + (row + offset) * width + n // 4, mask, mask=(mask != 0) & (n // 4 < width))
++
++
++@triton.jit
++def _masks(lookup, idx, cnt, out, start, width, BLOCK: tl.constexpr):
++    g = tl.program_id(0)
++    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
++    count = (start + (g + 1) * 8) // 4
++    tl.store(idx + g * width + col, tl.where(col < count, col, -1), mask=col < width)
++    if tl.program_id(1) == 0:
++        tl.store(cnt + g, count)
++    m0 = tl.full((BLOCK,), 0, tl.int32)
++    m1 = tl.full((BLOCK,), 0, tl.int32)
++    m2 = tl.full((BLOCK,), 0, tl.int32)
++    m3 = tl.full((BLOCK,), 0, tl.int32)
++    for r in tl.static_range(8):
++        v = tl.load(lookup + (g * 8 + r) * width + col, mask=col < width, other=0).to(tl.int32)
++        m0 = m0 | ((v & 1) << r)
++        m1 = m1 | (((v >> 1) & 1) << r)
++        m2 = m2 | (((v >> 2) & 1) << r)
++        m3 = m3 | (((v >> 3) & 1) << r)
++    adr = out + (g * width + col) * 4
++    tl.store(adr, m0, mask=col < width)
++    tl.store(adr + 1, m1, mask=col < width)
++    tl.store(adr + 2, m2, mask=col < width)
++    tl.store(adr + 3, m3, mask=col < width)
++
++
++def pack(ids, start, full_prompt):
++    first = start // 8 * 8
++    end = (start + len(ids) + 7) // 8 * 8
++    rows = end - first
++    width = (full_prompt + 7) // 8 * 2
++    opts = dict(device=ids.device, dtype=torch.int32)
++    lut = torch.zeros((rows, width), device=ids.device, dtype=torch.uint8)
++    idx = torch.empty((1, rows // 8, width), **opts)
++    cnt = torch.empty((1, rows // 8), **opts)
++    mask = torch.empty((1, rows // 8, width * 4), **opts)
++    _mark[(len(ids),)](ids, lut, start - first, start, width, *ids.stride())
++    _masks[(rows // 8, triton.cdiv(width, 128))](lut, idx, cnt, mask, first, width, 128)
++    return idx, cnt, mask
++
++
++def logical_prompt(q, k, v, ids, table, start, out, *, full_prompt):
++    if not (2048 <= start < start + len(q) <= full_prompt <= 8192):
++        raise ValueError("Logical union prompt requires a sparse interval within 8192 tokens")
++    first = start // 8 * 8
++    end = (start + len(q) + 7) // 8 * 8
++    left = start - first
++    right = end - start - len(q)
++    query = F.pad(q, (0, 0, 0, 0, left, right)) if left or right else q
++    mask = pack(ids, start, full_prompt)
++    cu = torch.tensor([0, len(query)], dtype=torch.int64, device=q.device)
++    lens = torch.tensor([end], dtype=torch.int32, device=q.device)
++    dst = (
++        out
++        if not left and not right and out.is_contiguous()
++        else torch.empty_like(query, memory_format=torch.contiguous_format)
++    )
++    _run_union_gbsa(gbsa, query, k, v, mask, cu, lens, table, dst, max_query_length=len(query))
++    if dst is not out:
++        out.copy_(dst[left : left + len(q)])
++    return out
+diff --git a/fsdp_turbo/qwen4_alignment/q4_response_union.py b/fsdp_turbo/qwen4_alignment/q4_response_union.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad262b7f17b4ac94723516277aea3eba8a3de909
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_response_union.py
+@@ -0,0 +1,148 @@
++"""Use the same one-query native masked attention on actor and rollout response rows."""
++
++import torch
++from vllm.triton_utils import tl, triton
++from vllm_ascend.models.qwen4_exp.gbsa_union import _run_union_gbsa
++from vllm_ascend.ops import gbsa
++
++
++@triton.jit
++def _pack(ids, pages, visible, indices, counts, bits, rows, cols, sr, sc):
++    row = tl.program_id(0)
++    src = row % rows
++    limit = tl.load(visible + row)
++    lane = tl.arange(0, 512)
++    g = tl.load(ids + src * sr + lane * sc)
++    allowed = (g >= 0) & (g < limit // 4) & (g // 32 < cols)
++    page = tl.load(pages + row * cols + g // 32, mask=allowed, other=-1)
++    valid = allowed & (page >= 0)
++    count = tl.sum(valid.to(tl.int32), 0)
++    # Integer sort keys fit inside the exact FP32 encoding used by Ascend sort.
++    encoded = tl.where(valid, g + 0x00800000, 0x7F000000).to(tl.float32, bitcast=True)
++    sorted_keys = tl.extra.cann.extension.sort(encoded[None, :], dim=1, descending=False)
++    groups = sorted_keys.reshape((512,)).to(tl.int32, bitcast=True) - 0x00800000
++    j = tl.arange(0, 4)
++    tail = tl.load(ids + src * sr + (512 + j) * sc, mask=j < 3, other=-1)
++    allowed_tail = (tail >= 0) & (tail < limit) & (tail // 128 < cols)
++    tail_page = tl.load(pages + row * cols + tail // 128, mask=allowed_tail, other=-1)
++    valid_tail = allowed_tail & (tail_page >= 0)
++    tail_group = tl.max(tl.where(valid_tail, tail // 4, -1), 0)
++    has_tail = tail_group >= 0
++    tl.store(counts + row, count + has_tail.to(tl.int32))
++    tl.store(
++        indices + row * 513 + lane, tl.where(lane < count, groups, tl.where((lane == count) & has_tail, tail_group, -1))
++    )
++    tl.store(indices + row * 513 + 512, tl.where((count == 512) & has_tail, tail_group, -1))
++    # Write the mask in contiguous lanes. Each tail bit is a membership
++    # test in the three validated positions, including the last group.
++    sentinel = -8
++    t0 = tl.max(tl.where(valid_tail & (j == 0), tail, sentinel), 0)
++    t1 = tl.max(tl.where(valid_tail & (j == 1), tail, sentinel), 0)
++    t2 = tl.max(tl.where(valid_tail & (j == 2), tail, sentinel), 0)
++    col = tl.arange(0, 2048)
++    target = 4 * tail_group + col % 4
++    hit = (target == t0) | (target == t1) | (target == t2)
++    mask = (col // 4 < count) | ((col // 4 == count) & hit)
++    tl.store(bits + row * 2052 + col, mask.to(tl.int32))
++    last = 4 * tail_group + j
++    include = (last == t0) | (last == t1) | (last == t2)
++    tl.store(bits + row * 2052 + 2048 + j, ((count == 512) & include).to(tl.int32))
++
++
++@triton.jit
++def _short_table(
++    table, req, pos, lengths, take, pages, visible, cu, rows, nreq, st, sc, sr, sp, sl, capacity: tl.constexpr
++):
++    i = tl.program_id(0)
++    source = i % rows
++    request = tl.load(req + source * sr)
++    request = tl.where(request < 0, request + nreq, request)
++    loc = tl.load(pos + source * sp)
++    length = tl.load(lengths + request * sl)
++    cols = tl.arange(0, 32)
++    tl.store(pages + i * 32 + cols, tl.load(table + request * st + cols * sc))
++    tl.store(take + i, source)
++    tl.store(cu + i, i)
++    if i == 0:
++        tl.store(cu + capacity, capacity)
++    tl.store(visible + i, tl.maximum(0, tl.minimum(loc + 1, length)))
++
++
++def _geometry(table, req, pos, lengths, capacity):
++    from fsdp_turbo.qwen4_alignment.q4_decode_classes import long_capture
++
++    if long_capture.get() and table.shape[1] >= 32:
++        # The router only uses this graph for 2049..4096 tokens.
++        take = torch.empty((capacity,), device=pos.device, dtype=torch.int64)
++        pages = table.new_empty((capacity, 32))
++        visible = pos.new_empty((capacity,), dtype=torch.int32)
++        cu = take.new_empty(capacity + 1)
++        _short_table[(capacity,)](
++            table,
++            req,
++            pos,
++            lengths,
++            take,
++            pages,
++            visible,
++            cu,
++            len(pos),
++            len(lengths),
++            *table.stride(),
++            req.stride(0),
++            pos.stride(0),
++            lengths.stride(0),
++            capacity,
++        )
++        return take, pages, visible, cu
++    take = torch.arange(capacity, device=pos.device) % len(pos)
++    requests = req.long()
++    if len(pos) != capacity:
++        requests = requests.index_select(0, take)
++        pos = pos.index_select(0, take)
++    requests = torch.where(requests < 0, requests + len(lengths), requests)
++    pages = table.index_select(0, requests).contiguous()
++    visible = (
++        torch.minimum(pos + 1, lengths.index_select(0, requests)).clamp(0, 128 * pages.shape[1]).int().contiguous()
++    )
++    cu = torch.arange(capacity + 1, dtype=torch.int64, device=pos.device)
++    return take, pages, visible, cu
++
++
++def _block(q, k, v, ids, table, req, pos, lengths, out, all_sparse, bank):
++    rows = len(q)
++    capacity = 32 if rows <= 32 else 64
++    if bank is None:
++        geometry = _geometry(table, req, pos, lengths, capacity)
++    else:
++        key = (
++            "q4_response_union",
++            q.device,
++            capacity,
++            tuple((x.data_ptr(), tuple(x.shape), x.stride(), x.dtype) for x in (table, req, pos, lengths)),
++        )
++        if key not in bank:
++            bank[key] = _geometry(table, req, pos, lengths, capacity)
++        geometry = bank[key]
++    take, pages, visible, cu = geometry
++    opts = dict(dtype=torch.int32, device=q.device)
++    idx = torch.empty((1, capacity, 513), **opts)
++    cnt = torch.empty((1, capacity), **opts)
++    mask = torch.empty((1, capacity, 2052), **opts)
++    _pack[(capacity,)](ids, pages, visible, idx, cnt, mask, rows, pages.shape[1], *ids.stride())
++    query = q if capacity == rows else q.index_select(0, take)
++    direct = capacity == rows and all_sparse and out.is_contiguous()
++    dst = out if direct else torch.empty_like(query, memory_format=torch.contiguous_format)
++    _run_union_gbsa(gbsa, query, k, v, (idx, cnt, mask), cu, visible, pages, dst, max_query_length=1)
++    if not direct:
++        out.copy_(dst[:rows] if all_sparse else torch.where(pos[:, None, None] >= 2048, dst[:rows], out))
++
++
++def response(q, k, v, ids, table, req, pos, lengths, out, *, all_sparse):
++    from fsdp_turbo.qwen4_alignment.q4_dense_decode import decode_scope
++
++    bank = decode_scope.get()
++    for first in range(0, len(q), 64):
++        s = slice(first, first + 64)
++        _block(q[s], k, v, ids[s], table, req[s], pos[s], lengths, out[s], all_sparse, bank)
++    return out
+diff --git a/fsdp_turbo/qwen4_alignment/q4_sparse29.py b/fsdp_turbo/qwen4_alignment/q4_sparse29.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6e41a4a8993e8cf3c0f318f648abb75d851ca1e
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_sparse29.py
+@@ -0,0 +1,123 @@
++"""Single unpadded Actor sequence. Compute discrete selections from its own hidden states."""
++
++from types import SimpleNamespace
++
++import torch
++
++
++@torch.no_grad()
++def select(indexer, x, rotary, prompt_tokens=0):
++    from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_lightning_v2
++    from vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache import try_qsa_compress_groups_norm_rope_store
++    from vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope import triton_qsa_rmsnorm_mrope
++
++    t = len(x)
++    dev = x.device
++    integer = dict(device=dev, dtype=torch.int32)
++    assert x.ndim == 2 and x.dtype == rotary.dtype == torch.bfloat16 and rotary.shape == (t, 64)
++    assert (
++        indexer.token_budget,
++        indexer.compress_ratio,
++        indexer.index_head_dim,
++        indexer.index_n_heads,
++        indexer.index_kv_heads,
++    ) == (2048, 4, 128, 4, 1)
++    from fsdp_turbo.qwen4_alignment.q4_actor_geometry import dense_qsa, sequence
++
++    dense = dense_qsa(dev, t)
++    if t <= 2048:
++        return dense
++    pos, req, cu, _, _ = sequence(dev, t)
++    with torch.autocast("npu", enabled=False):
++        qk = torch.nn.functional.linear(x, indexer.index_qk_proj.weight.bfloat16())
++        q, k = qk.split([512, 128], -1)
++        k = k.view(t, 1, 128)
++        n_sp = t - 2048
++        q_sp = triton_qsa_rmsnorm_mrope(
++            q[2048:].view(n_sp, 4, 128).contiguous(),
++            indexer.q_layernorm.weight.bfloat16(),
++            rotary[2048:].contiguous(),
++            indexer.q_layernorm.eps,
++            [],
++            64,
++        )
++        # With one full prefill every group is local. The rotary table has already selected the three image axes.
++        pages = (t + 511) // 512
++        table = torch.arange(pages, **integer).view(1, -1)
++        slots = torch.where(pos % 4 == 3, pos // 4, -1).contiguous()
++        cache = x.new_zeros((pages, 128, 1, 128))
++        scratch = x.new_zeros((1, 4, 1, 128))
++        xyz = pos.long().view(t, 1, 1).expand(-1, 1, 3).contiguous()
++        ok = try_qsa_compress_groups_norm_rope_store(
++            k,
++            xyz,
++            scratch,
++            torch.zeros((1, 1), **integer),
++            req,
++            cu,
++            pos,
++            slots,
++            4,
++            None,
++            indexer.k_layernorm.weight.bfloat16(),
++            rotary,
++            cache,
++            indexer.k_layernorm.eps,
++        )
++        if not ok:
++            raise RuntimeError("QSA compression rejected input")
++        prompt_rows = min(prompt_tokens, t)
++        parts = [dense]
++        if prompt_rows > 2048:
++            # Preserve the native prefill geometry across the dense and sparse prompt rows.
++            prefix_q = triton_qsa_rmsnorm_mrope(
++                q[:2048].view(2048, 4, 128).contiguous(),
++                indexer.q_layernorm.weight.bfloat16(),
++                rotary[:2048].contiguous(),
++                indexer.q_layernorm.eps,
++                [],
++                64,
++            )
++            query = torch.cat((prefix_q, q_sp[: prompt_rows - 2048]), dim=0)
++            prompt_metadata = SimpleNamespace(
++                seq_lens=torch.tensor([prompt_rows], **integer),
++                query_start_loc=torch.tensor([0, prompt_rows], **integer),
++                num_actual_tokens=prompt_rows,
++                token_to_req=req[:prompt_rows],
++                logical_positions=pos[:prompt_rows],
++                block_table=table,
++                slot_mapping=slots[:prompt_rows],
++            )
++            parts.append(
++                qsa_select_paged_tokens_lightning_v2(
++                    query,
++                    cache,
++                    prompt_metadata,
++                    2048,
++                    4,
++                )[2048:, :515].contiguous()
++            )
++
++        start = max(2048, prompt_rows)
++        remaining = t - start
++        if remaining:
++            # Sampled positions retain the one-query metadata used by inference decode.
++            response_metadata = SimpleNamespace(
++                seq_lens=torch.arange(start + 1, t + 1, **integer),
++                query_start_loc=torch.arange(remaining + 1, **integer),
++                num_actual_tokens=remaining,
++                token_to_req=torch.arange(remaining, **integer),
++                logical_positions=pos[start:].contiguous(),
++                block_table=table.expand(remaining, -1).contiguous(),
++                slot_mapping=slots[start:].contiguous(),
++            )
++            parts.append(
++                qsa_select_paged_tokens_lightning_v2(
++                    q_sp[start - 2048 :],
++                    cache,
++                    response_metadata,
++                    2048,
++                    4,
++                )[:, :515].contiguous()
++            )
++        return torch.cat(parts, dim=0).contiguous()
+diff --git a/fsdp_turbo/qwen4_alignment/q4_sparse_attention.py b/fsdp_turbo/qwen4_alignment/q4_sparse_attention.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..33c2a1db3d3f04b3ddae10a402f6e3ad8822ea17
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_sparse_attention.py
+@@ -0,0 +1,275 @@
++"""Packed sparse QSA with fixed FP32 reductions for individual long decode rows."""
++
++import torch
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _slots(
++    indices,
++    table,
++    requests,
++    positions,
++    lengths,
++    slots,
++    s_ir,
++    s_ic,
++    s_tr,
++    s_tc,
++    s_req,
++    s_pos,
++    s_len,
++    nreq,
++    pages,
++    GROUPS: tl.constexpr,
++    WIDTH: tl.constexpr,
++):
++    row = tl.program_id(0)
++    pos = tl.load(positions + row * s_pos)
++    if pos >= 2048:
++        req = tl.load(requests + row * s_req)
++        req = tl.where(req < 0, req + nreq, req)
++        visible = tl.minimum(pos + 1, tl.load(lengths + req * s_len))
++        g = tl.arange(0, GROUPS)
++        group = tl.load(indices + row * s_ir + g * s_ic)
++        valid = (group >= 0) & (group < visible // 4)
++        bits = tl.where(valid, group + 0x00800000, 0x7F000000)
++        ordered = tl.extra.cann.extension.sort(bits.to(tl.float32, bitcast=True)[None, :], dim=1, descending=False)
++        group = ordered.reshape((GROUPS,)).to(tl.int32, bitcast=True) - 0x00800000
++        valid = (group >= 0) & (group < visible // 4)
++        col = group // 32
++        physical = tl.load(table + req * s_tr + col * s_tc, mask=valid & (col < pages), other=-1)
++        tl.store(slots + row * WIDTH + g, tl.where(physical >= 0, physical * 128 + (group % 32) * 4, -1))
++        i = tl.arange(0, 4)
++        tail = tl.load(indices + row * s_ir + (GROUPS + i) * s_ic, mask=i < 3, other=-1)
++        valid = (tail >= 0) & (tail < visible)
++        col = tail // 128
++        physical = tl.load(table + req * s_tr + col * s_tc, mask=valid & (col < pages), other=-1)
++        tl.store(slots + row * WIDTH + GROUPS + i, tl.where(physical >= 0, physical * 128 + tail % 128, -1), mask=i < 3)
++
++
++@triton.jit
++def _partial(
++    q,
++    kc,
++    vc,
++    slots,
++    positions,
++    partial,
++    plan,
++    s_qr,
++    s_qh,
++    s_qd,
++    s_kp,
++    s_kt,
++    s_kh,
++    s_kd,
++    s_vp,
++    s_vt,
++    s_vh,
++    s_vd,
++    s_pos,
++    HEADS: tl.constexpr,
++    PER_KV: tl.constexpr,
++    D: tl.constexpr,
++    BLOCK: tl.constexpr,
++    CHUNKS: tl.constexpr,
++    WIDTH: tl.constexpr,
++    COMPACT: tl.constexpr,
++):
++    task = tl.program_id(0)
++    if COMPACT:
++        end = tl.load(plan) * HEADS * CHUNKS
++    else:
++        ri = tl.program_id(0)
++        end = task + (tl.load(positions + ri * s_pos) >= 2048).to(tl.int32)
++    while task < end:
++        if COMPACT:
++            row = tl.load(plan + 1 + task // (HEADS * CHUNKS))
++            h, tile = (task // CHUNKS) % HEADS, task % CHUNKS
++        else:
++            row, h, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
++        j = tile * BLOCK + tl.arange(0, BLOCK)
++        d = tl.arange(0, D)
++        col = tl.where(j < 2048, j // 4, 512 + j - 2048)
++        base = tl.load(slots + row * WIDTH + col, mask=j < 2051, other=-1)
++        valid = base >= 0
++        tok = tl.maximum(base, 0) + tl.where(j < 2048, j % 4, 0)
++        # A physical page can have stride gaps. Its base and token stride are independent.
++        pg = (tok // 128).to(tl.int64)
++        offset = (tok % 128).to(tl.int64)
++        k_base = pg * s_kp + offset * s_kt + (h // PER_KV) * s_kh
++        v_base = pg * s_vp + offset * s_vt + (h // PER_KV) * s_vh
++        query = tl.load(q + row * s_qr + h * s_qh + d * s_qd).to(tl.float32)
++        keys = tl.load(kc + k_base[:, None] + d[None, :] * s_kd, mask=valid[:, None], other=0).to(tl.float32)
++        scores = tl.where(valid, tl.sum(keys * query[None, :], axis=1) * 0.0625, -float("inf"))
++        peak = tl.max(scores, axis=0)
++        safe_peak = tl.where(peak == -float("inf"), 0.0, peak)
++        weights = tl.where(valid, tl.exp(scores - safe_peak), 0.0)
++        values = tl.load(vc + v_base[:, None] + d[None, :] * s_vd, mask=valid[:, None], other=0).to(tl.float32)
++        numer = tl.sum(weights[:, None] * values, axis=0)
++        ptr = partial + ((row * HEADS + h) * CHUNKS + tile) * (D + 2)
++        tl.store(ptr + d, numer)
++        tl.store(ptr + D, peak)
++        tl.store(ptr + D + 1, tl.sum(weights, axis=0))
++        task += tl.num_programs(0)
++
++
++@triton.jit
++def _finish(
++    partial,
++    positions,
++    output,
++    plan,
++    s_pos,
++    s_or,
++    s_oh,
++    s_od,
++    HEADS: tl.constexpr,
++    D: tl.constexpr,
++    CHUNKS: tl.constexpr,
++    TILES: tl.constexpr,
++    OUT_D: tl.constexpr,
++    COMPACT: tl.constexpr,
++):
++    task = tl.program_id(0)
++    splits: tl.constexpr = D // OUT_D
++    if COMPACT:
++        end = tl.load(plan) * HEADS * splits
++    else:
++        ri = tl.program_id(0)
++        end = task + (tl.load(positions + ri * s_pos) >= 2048).to(tl.int32)
++    while task < end:
++        if COMPACT:
++            row = tl.load(plan + 1 + task // (HEADS * splits))
++            head, split = (task // splits) % HEADS, task % splits
++        else:
++            row, head, split = tl.program_id(0), tl.program_id(1), tl.program_id(2)
++        t = tl.arange(0, TILES)
++        d = split * OUT_D + tl.arange(0, OUT_D)
++        base = partial + ((row * HEADS + head) * CHUNKS + t) * (D + 2)
++        peaks = tl.load(base + D, mask=t < CHUNKS, other=-float("inf"))
++        peak = tl.max(peaks, axis=0)
++        factors = tl.where(peaks == -float("inf"), 0.0, tl.exp(peaks - tl.where(peak == -float("inf"), 0.0, peak)))
++        den = tl.sum(tl.load(base + D + 1, mask=t < CHUNKS, other=0.0) * factors, axis=0)
++        chunks = tl.load(base[:, None] + d[None, :], mask=t[:, None] < CHUNKS, other=0.0)
++        acc = tl.sum(chunks * factors[:, None], axis=0) / tl.where(den > 0.0, den, 1.0)
++        tl.store(output + row * s_or + head * s_oh + d * s_od, acc)
++        task += tl.num_programs(0)
++
++
++@triton.jit
++def _row_plan(positions, plan, stride, rows, BLOCK: tl.constexpr):
++    r = tl.arange(0, BLOCK)
++    valid = (r < rows) & (tl.load(positions + r * stride, mask=r < rows, other=-1) >= 2048)
++    packed = tl.cumsum(valid.to(tl.int32), 0) - 1
++    tl.store(plan + 1 + packed, r, mask=valid)
++    tl.store(plan, tl.sum(valid.to(tl.int32), 0))
++
++
++def _vector_sparse_rows(
++    query, key_cache, value_cache, indices, table, requests, positions, lengths, output, compact=False
++):
++    rows, heads, dim = query.shape
++    assert dim == 256 and indices.shape == (rows, 515) and key_cache.shape[1] == 128
++    assert key_cache.shape == value_cache.shape and heads % key_cache.shape[2] == 0 and output.shape == query.shape
++    if not rows:
++        return output
++    block = 32
++    chunks = triton.cdiv(2051, block)
++    slots = torch.empty((rows, 515), dtype=torch.int32, device=query.device)
++    partial = torch.empty((rows, heads, chunks, dim + 2), dtype=torch.float32, device=query.device)
++    _slots[(rows,)](
++        indices,
++        table,
++        requests,
++        positions,
++        lengths,
++        slots,
++        *indices.stride(),
++        *table.stride(),
++        requests.stride(0),
++        positions.stride(0),
++        lengths.stride(0),
++        len(lengths),
++        table.shape[1],
++        512,
++        515,
++    )
++    plan = positions
++    if compact:
++        plan = torch.empty(rows + 1, dtype=torch.int32, device=query.device)
++        _row_plan[(1,)](positions, plan, positions.stride(0), rows, triton.next_power_of_2(rows))
++    partial_grid = (72,) if compact else (rows, heads, chunks)
++    final_grid = (72,) if compact else (rows, heads, dim // 32)
++    _partial[partial_grid](
++        query,
++        key_cache,
++        value_cache,
++        slots,
++        positions,
++        partial,
++        plan,
++        *query.stride(),
++        *key_cache.stride(),
++        *value_cache.stride(),
++        positions.stride(0),
++        heads,
++        heads // key_cache.shape[2],
++        dim,
++        block,
++        chunks,
++        515,
++        compact,
++    )
++    _finish[final_grid](
++        partial,
++        positions,
++        output,
++        plan,
++        positions.stride(0),
++        *output.stride(),
++        heads,
++        dim,
++        chunks,
++        triton.next_power_of_2(chunks),
++        32,
++        compact,
++    )
++    return output
++
++
++def sparse_rows(
++    query,
++    key_cache,
++    value_cache,
++    indices,
++    table,
++    requests,
++    positions,
++    lengths,
++    output,
++    compact=False,
++    *,
++    long_only=False,
++):
++    if query.dtype != torch.bfloat16 or query.shape[1] != 4 * key_cache.shape[2]:
++        if long_only:
++            output.zero_()
++        return _vector_sparse_rows(
++            query, key_cache, value_cache, indices, table, requests, positions, lengths, output, compact
++        )
++    if len(query) and query.shape[1:] == (4, 256) and key_cache.shape[1:3] == (128, 1) and indices.shape[1] == 515:
++        from fsdp_turbo.qwen4_alignment.q4_response_union import response
++
++        return response(
++            query, key_cache, value_cache, indices, table, requests, positions, lengths, output, all_sparse=long_only
++        )
++    if long_only:
++        output.zero_()
++    from fsdp_turbo.qwen4_alignment.q4_virtual_sparse import virtual_sparse
++
++    tile = 256 if len(query) >= 256 else 32
++    return virtual_sparse(
++        query, key_cache, value_cache, indices, table, requests, positions, lengths, output, batch=tile
++    )
+diff --git a/fsdp_turbo/qwen4_alignment/q4_sparse_backward.py b/fsdp_turbo/qwen4_alignment/q4_sparse_backward.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..84d3a5f3b2c5d72ee4421471aae696b2b688a8e8
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_sparse_backward.py
+@@ -0,0 +1,45 @@
++"""Use the actor's native causal SDPA backward on the dense prefix of long QSA sequences."""
++
++import torch
++import torch.nn.functional as F
++
++
++def backward(q, k, v, idx, dy):
++    n, h, d = q.shape
++    dense = min(n, 2048)
++    with torch.enable_grad(), torch.autocast("npu", enabled=False):
++        qs = q[:dense].detach().transpose(0, 1).unsqueeze(0).contiguous().requires_grad_(True)
++        ks = k[:dense].detach().view(1, 1, dense, d).expand(1, h, dense, d).contiguous().requires_grad_(True)
++        vs = v[:dense].detach().view(1, 1, dense, d).expand(1, h, dense, d).contiguous().requires_grad_(True)
++        ys = F.scaled_dot_product_attention(qs, ks, vs, is_causal=True)
++        grad = dy[:dense].detach().transpose(0, 1).unsqueeze(0).contiguous()
++        gq, gk, gv = torch.autograd.grad(ys, (qs, ks, vs), grad)
++    dense_q = gq[0].transpose(0, 1).contiguous()
++    if n == dense:
++        return dense_q.to(q.dtype), gk[0].sum(0).to(k.dtype), gv[0].sum(0).to(v.dtype), None
++    with torch.autocast("npu", enabled=False):
++        kf, vf = k.float(), v.float()
++        dq = torch.empty_like(q)
++        dk, dv = torch.zeros_like(kf), torch.zeros_like(vf)
++        dq[:dense].copy_(dense_q)
++        dk[:dense].copy_(gk[0].float().sum(0))
++        dv[:dense].copy_(gv[0].float().sum(0))
++        off = torch.arange(4, device=q.device)
++        pos = torch.arange(n, device=q.device)
++        scale = d**-0.5
++        for lo in range(dense, n, 128):
++            hi = min(n, lo + 128)
++            size = hi - lo
++            ids = idx[lo:hi].long()
++            keys = torch.cat([(4 * ids[:, :-3, None] + off).flatten(1), ids[:, -3:]], dim=1)
++            keys = keys.masked_fill((keys < 0) | (keys > pos[lo:hi, None]), n)
++            mask = torch.zeros((size, n + 1), device=q.device, dtype=torch.int32).scatter_(1, keys, 1)[:, :n].bool()
++            x, g = q[lo:hi].float().reshape(-1, d), dy[lo:hi].float().reshape(-1, d)
++            s = (x @ kf.t() * scale).view(size, h, n).masked_fill(~mask[:, None], -torch.inf)
++            p = s.softmax(-1).view(-1, n)
++            dp = g @ vf.t()
++            ds = p * (dp - (dp * p).sum(-1, keepdim=True)) * scale
++            dq[lo:hi].copy_((ds @ kf).view(size, h, d))
++            dk.add_(ds.t() @ x)
++            dv.add_(p.t() @ g)
++        return dq, dk.to(k.dtype), dv.to(v.dtype), None
+diff --git a/fsdp_turbo/qwen4_alignment/q4_textgr_backward.py b/fsdp_turbo/qwen4_alignment/q4_textgr_backward.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..23b27bf2683f7688ef5cd54790049a797e31d218
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_textgr_backward.py
+@@ -0,0 +1,78 @@
++"""Use the row-stable CANN forward and one native backward per actor sequence."""
++
++import torch
++from cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual import text_gated_residual
++from torch.autograd.function import once_differentiable
++
++
++class _SequenceTextGR(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, x, down, up, gate, gamma, channels, eps, cap, layout):
++        ctx.set_materialize_grads(False)
++        ctx.channels = channels
++        from fsdp_turbo.qwen4_alignment.q4_textgr_chunks import forward
++
++        if layout:
++            from fsdp_turbo.qwen4_alignment.q4_prompt_textgr import execute
++
++            tensors = execute(x, down, up, gate, gamma, channels, eps, True, layout)
++        else:
++            tensors = forward(x, down, up, gate, gamma, channels, eps, True)
++        mixed, inj, inv_rms, down_pre_act, up_pre_act = tensors
++        inject = inj if gate is not None else None
++        ctx.save_for_backward(x, down, up, gate, gamma, inv_rms, inject, down_pre_act, up_pre_act)
++        return mixed, inject
++
++    @staticmethod
++    @once_differentiable
++    def backward(ctx, grad_mixed, grad_inject):
++        x, down, up, gate, gamma, inv_rms, inject, down_pre_act, up_pre_act = ctx.saved_tensors
++        if grad_mixed is None:
++            grad_mixed = x.new_zeros((*x.shape[:-1], x.shape[-1] // ctx.channels))
++        if inject is not None and grad_inject is None:
++            grad_inject = torch.zeros_like(inject)
++        grads = torch.ops.cann_ops_transformer._text_gated_residual_backward(
++            grad_mixed.contiguous(),
++            grad_inject.contiguous() if grad_inject is not None else None,
++            x,
++            down,
++            up,
++            gate,
++            gamma,
++            inv_rms,
++            inject,
++            down_pre_act,
++            up_pre_act,
++            ctx.channels,
++        )
++        return (
++            *(grad if needed else None for grad, needed in zip(grads, ctx.needs_input_grad[:5], strict=True)),
++            None,
++            None,
++            None,
++            None,
++        )
++
++
++def sequence_textgr(x, down, up, gate, gamma, channels, eps, cap=128, prompt_prefix=0):
++    if cap != 128 or x.shape[0] != 1 or not x.is_contiguous():
++        from fsdp_turbo.qwen4_alignment.q4_textgr_original import sequence_textgr as generic
++
++        return generic(x, down, up, gate, gamma, channels, eps, cap)
++    from fsdp_turbo.qwen4_alignment.q4_prompt_textgr import plan
++
++    layout = plan(((0, x.shape[1], prompt_prefix),), x.shape[1]) if prompt_prefix >= 512 else ()
++    if x.shape[1] <= cap:
++        return text_gated_residual(x, down, up, gate, channels, gamma, eps)
++    if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (x, down, up, gate, gamma)):
++        mixed, inject = _SequenceTextGR.apply(x, down, up, gate, gamma, channels, eps, cap, layout)
++        return mixed if gate is None else (mixed, inject)
++    from fsdp_turbo.qwen4_alignment.q4_textgr_chunks import forward
++
++    if layout:
++        from fsdp_turbo.qwen4_alignment.q4_prompt_textgr import execute
++
++        mixed, inject, *_ = execute(x, down, up, gate, gamma, channels, eps, False, layout)
++    else:
++        mixed, inject, _, _, _ = forward(x, down, up, gate, gamma, channels, eps, False)
++    return mixed if gate is None else (mixed, inject)
+diff --git a/fsdp_turbo/qwen4_alignment/q4_textgr_chunks.py b/fsdp_turbo/qwen4_alignment/q4_textgr_chunks.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e0c3d1da33f0b30cab8628d2d1168307784850b
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_textgr_chunks.py
+@@ -0,0 +1,35 @@
++"""Use the packaged TextGR operator or compile it into the PyTorch extension cache."""
++
++from functools import lru_cache
++from pathlib import Path
++
++
++@lru_cache(maxsize=1)
++def build():
++    import torch_npu  # noqa: F401
++    from cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual import text_gated_residual_op_builder
++    from torch.utils.cpp_extension import load
++
++    cfg = text_gated_residual_op_builder
++    cfg.ensure_initialized()
++    return load(
++        name="_fsdp_turbo_textgr_chunks",
++        sources=[str(Path(__file__).with_name("textgr_chunks.cpp"))],
++        extra_include_paths=cfg.get_absolute_paths(cfg.include_paths()),
++        extra_cflags=cfg.cxx_args(),
++        extra_ldflags=cfg.extra_ldflags(),
++        verbose=True,
++    )
++
++
++if __name__ == "__main__":
++    import shutil
++
++    shutil.copy2(build().__file__, Path(__file__).with_name("_fsdp_turbo_textgr_chunks.so"))
++else:
++    from importlib.util import find_spec
++
++    if find_spec(f"{__package__}._fsdp_turbo_textgr_chunks") is not None:
++        from ._fsdp_turbo_textgr_chunks import forward
++    else:
++        forward = build().forward
+diff --git a/fsdp_turbo/qwen4_alignment/q4_textgr_original.py b/fsdp_turbo/qwen4_alignment/q4_textgr_original.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe7896521723dc26eb5a9d3bb315ec9b85838243
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_textgr_original.py
+@@ -0,0 +1,73 @@
++"""Use the row-stable CANN forward and one native backward per actor sequence."""
++
++import torch
++from cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual import text_gated_residual
++from torch.autograd.function import once_differentiable
++
++
++class _SequenceTextGR(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, x, down, up, gate, gamma, channels, eps, cap):
++        ctx.set_materialize_grads(False)
++        ctx.channels = channels
++        pieces = [
++            torch.ops.cann_ops_transformer.text_gated_residual(
++                rows.contiguous(),
++                down,
++                up,
++                w_gate=gate,
++                channels=channels,
++                gamma=gamma,
++                eps=eps,
++                need_backward=True,
++            )
++            for rows in x.split(cap, dim=1)
++        ]
++        mixed = torch.cat([part[0] for part in pieces], dim=1)
++        inject = torch.cat([part[1] for part in pieces], dim=1) if gate is not None else None
++        inv_rms, down_pre_act, up_pre_act = (torch.cat([part[index] for part in pieces], dim=1) for index in (2, 3, 4))
++        ctx.save_for_backward(x, down, up, gate, gamma, inv_rms, inject, down_pre_act, up_pre_act)
++        return mixed, inject
++
++    @staticmethod
++    @once_differentiable
++    def backward(ctx, grad_mixed, grad_inject):
++        x, down, up, gate, gamma, inv_rms, inject, down_pre_act, up_pre_act = ctx.saved_tensors
++        if grad_mixed is None:
++            grad_mixed = x.new_zeros((*x.shape[:-1], x.shape[-1] // ctx.channels))
++        if inject is not None and grad_inject is None:
++            grad_inject = torch.zeros_like(inject)
++        grads = torch.ops.cann_ops_transformer._text_gated_residual_backward(
++            grad_mixed.contiguous(),
++            grad_inject.contiguous() if grad_inject is not None else None,
++            x,
++            down,
++            up,
++            gate,
++            gamma,
++            inv_rms,
++            inject,
++            down_pre_act,
++            up_pre_act,
++            ctx.channels,
++        )
++        return (
++            *(grad if needed else None for grad, needed in zip(grads, ctx.needs_input_grad[:5], strict=True)),
++            None,
++            None,
++            None,
++        )
++
++
++def sequence_textgr(x, down, up, gate, gamma, channels, eps, cap=128):
++    if x.shape[1] <= cap:
++        return text_gated_residual(x, down, up, gate, channels, gamma, eps)
++    if torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in (x, down, up, gate, gamma)):
++        mixed, inject = _SequenceTextGR.apply(x, down, up, gate, gamma, channels, eps, cap)
++        return mixed if gate is None else (mixed, inject)
++    pieces = [
++        text_gated_residual(part.contiguous(), down, up, gate, channels, gamma, eps) for part in x.split(cap, dim=1)
++    ]
++    if gate is None:
++        return torch.cat(pieces, dim=1)
++    return tuple(torch.cat(outputs, dim=1) for outputs in zip(*pieces, strict=True))
+diff --git a/fsdp_turbo/qwen4_alignment/q4_virtual_sparse.py b/fsdp_turbo/qwen4_alignment/q4_virtual_sparse.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce8763dda6951c7be6ed613861dbde3ab5be37c0
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_virtual_sparse.py
+@@ -0,0 +1,191 @@
++"""Run the inference GBSA on the original KV cache using a fixed virtual page layout."""
++
++import torch
++import torch.nn.functional as F
++from fsdp_turbo.qwen4_alignment.q4_gbsa_whole_rows import whole_rows
++from fsdp_turbo.qwen4_alignment.q4_sparse_attention import _slots
++from vllm.triton_utils import tl, triton
++from vllm_ascend.ops.gbsa import generic_block_sparse_attention, generic_block_sparse_attention_metadata
++
++
++@triton.jit
++def _virtual(
++    slots,
++    positions,
++    pages,
++    indices,
++    counts,
++    rows,
++    stride,
++    B: tl.constexpr,
++    TOKEN_IDS: tl.constexpr,
++    COLUMNS: tl.constexpr,
++    WIDTH: tl.constexpr,
++):
++    row = tl.program_id(0)
++    pos = tl.load(positions + row * stride, mask=row < rows, other=-1)
++    col = tl.arange(0, 1024)
++    addr = tl.load(slots + row * 515 + col, mask=(pos >= 2048) & (col < COLUMNS), other=-1)
++    tl.store(pages + row * COLUMNS + col, tl.maximum(addr, 0) // 128, mask=col < COLUMNS)
++    if TOKEN_IDS:
++        j = tl.arange(0, 4096)
++        g = tl.where(j < 2048, j // 4, 512 + j - 2048)
++        a = tl.load(slots + row * 515 + g, mask=(pos >= 2048) & (j < WIDTH), other=-1)
++        valid = (j < WIDTH) & (a >= 0)
++        # Each logical group has a virtual page pointing to its original physical page.
++        key = g * 128 + tl.maximum(a, 0) % 128 + tl.where(j < 2048, j % 4, 0)
++    else:
++        j = tl.arange(0, 512)
++        a = tl.load(slots + row * 515 + j, mask=pos >= 2048, other=-1)
++        valid = a >= 0
++        key = j * 32 + tl.maximum(a, 0) % 128 // 4
++    count = tl.sum(valid.to(tl.int32), 0)
++    prefix = tl.cumsum(valid.to(tl.int32), 0)
++    dest = tl.where(valid, prefix - 1, count + j - prefix)
++    value = tl.where(valid, key, tl.where((count == 0) & (j == 0), 0, -1))
++    tl.store(indices + row * WIDTH + dest, value, mask=j < WIDTH)
++    tl.store(counts + row, tl.maximum(count, 1))
++
++
++@triton.jit
++def _append_tail(
++    q,
++    k,
++    v,
++    slots,
++    prefix,
++    lse,
++    pos,
++    dest,
++    rows,
++    stride,
++    qr,
++    qh,
++    qd,
++    kp,
++    kt,
++    kh,
++    kd,
++    vp,
++    vt,
++    vh,
++    vd,
++    yr,
++    yh,
++    yd,
++    HEADS: tl.constexpr,
++    D: tl.constexpr,
++):
++    row, h = tl.program_id(0), tl.program_id(1)
++    p = tl.load(pos + row * stride)
++    if p >= 2048:
++        j = tl.arange(0, 4)
++        d = tl.arange(0, D)
++        a = tl.load(slots + row * 515 + 512 + j, mask=j < 3, other=-1)
++        valid = a >= 0
++        pg, off = (tl.maximum(a, 0) // 128).to(tl.int64), (tl.maximum(a, 0) % 128).to(tl.int64)
++        query = tl.load(q + row * qr + h * qh + d * qd).to(tl.float32)
++        keys = tl.load(k + (pg * kp + off * kt)[:, None] + d[None, :] * kd, mask=valid[:, None], other=0).to(tl.float32)
++        scores = tl.where(valid, tl.sum(keys * query[None, :], 1) * 0.0625, -float("inf"))
++        has_prefix = tl.load(slots + row * 515) >= 0
++        prefix_lse = tl.where(has_prefix, tl.load(lse + row * HEADS + h), -float("inf"))
++        peak = tl.maximum(prefix_lse, tl.max(scores, 0))
++        peak = tl.where(peak == -float("inf"), 0.0, peak)
++        w0 = tl.exp(prefix_lse - peak)
++        wt = tl.where(valid, tl.exp(scores - peak), 0.0)
++        values = tl.load(v + (pg * vp + off * vt)[:, None] + d[None, :] * vd, mask=valid[:, None], other=0).to(
++            tl.float32
++        )
++        py = tl.load(prefix + (row * HEADS + h) * D + d).to(tl.float32)
++        den = w0 + tl.sum(wt, 0)
++        y = (w0 * py + tl.sum(wt[:, None] * values, 0)) / tl.where(den > 0.0, den, 1.0)
++        tl.store(dest + row * yr + h * yh + d * yd, y)
++
++
++def virtual_sparse(query, k, v, ids, table, req, pos, lengths, output, compact=False, token_ids=True, batch=32):
++    n, heads, dim = query.shape
++    assert dim == 256 and heads == 4 and k.shape[1:3] == (128, 1)
++    assert batch in (32, 128, 256)
++    width, cols, block = (2051, 515, 1) if token_ids else (512, 512, 4)
++    device = query.device
++    cu = torch.arange(batch + 1, device=device, dtype=torch.int64)
++    visible = torch.full((batch,), cols * 128, device=device, dtype=torch.int32)
++    common = dict(
++        cu_seqlens_q=cu,
++        seqused_kv=visible,
++        mask_mode=0,
++        softmax_precision=0,
++        layout_q="TND",
++        layout_kv="PA_BBND",
++        layout_sparse_pattern=4,
++        residual_block_mode=0,
++    )
++    for start in range(0, n, batch):
++        cut = slice(start, min(start + batch, n))
++        q, idx, r, p, dst = (t[cut] for t in (query, ids, req, pos, output))
++        rows = len(q)
++        slots = torch.empty((batch, 515), device=device, dtype=torch.int32)
++        _slots[(rows,)](
++            idx,
++            table,
++            r,
++            p,
++            lengths,
++            slots,
++            *idx.stride(),
++            *table.stride(),
++            r.stride(0),
++            p.stride(0),
++            lengths.stride(0),
++            len(lengths),
++            table.shape[1],
++            512,
++            515,
++        )
++        page = torch.empty((batch, cols), device=device, dtype=torch.int32)
++        selected = torch.empty((1, batch, width), device=device, dtype=torch.int32)
++        count = torch.empty((1, batch), device=device, dtype=torch.int32)
++        _virtual[(batch,)](slots, p, page, selected, count, rows, p.stride(0), batch, token_ids, cols, width)
++        metadata = generic_block_sparse_attention_metadata(
++            selected, count, heads, 1, dim, [1, block], max_seqlen_q=1, max_seqlen_kv=cols * 128, **common
++        )
++        padded = F.pad(q, (0, 0, 0, 0, 0, batch - rows)).contiguous()
++        value = torch.empty_like(padded)
++        _, lse = generic_block_sparse_attention(
++            padded,
++            k,
++            v,
++            selected,
++            count,
++            [1, block],
++            metadata=whole_rows(metadata),
++            block_table=page,
++            softmax_scale=0.0625,
++            return_softmax_lse=not token_ids,
++            out=value,
++            **common,
++        )
++        if token_ids:
++            dst.copy_(torch.where(p[:, None, None] >= 2048, value[:rows], dst))
++        else:
++            if lse.numel() != batch * heads or lse.shape[:2] != (batch, heads):
++                raise ValueError(f"Unexpected native log-sum-exp layout: {lse.shape}")
++            _append_tail[(rows, heads)](
++                q,
++                k,
++                v,
++                slots,
++                value,
++                lse.contiguous(),
++                p,
++                dst,
++                rows,
++                p.stride(0),
++                *q.stride(),
++                *k.stride(),
++                *v.stride(),
++                *dst.stride(),
++                heads,
++                dim,
++            )
++    return output
+diff --git a/fsdp_turbo/qwen4_alignment/q4_wide_prompt_layout.py b/fsdp_turbo/qwen4_alignment/q4_wide_prompt_layout.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..874396c30aaa461523ee3da11586cbe3d6990405
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/q4_wide_prompt_layout.py
+@@ -0,0 +1,26 @@
++"""Pack consecutive wide prompt rows before invoking the native TextGatedResidual op."""
++
++from functools import lru_cache
++
++
++@lru_cache(maxsize=128)
++def pack_wide(layout):
++    """Preserve 128- and 512-row arithmetic and group only the 1K–8K prompt tiles."""
++    result = []
++    index = 0
++    while index < len(layout):
++        offset, count, pad, width = layout[index]
++        index += 1
++        if width < 1024:
++            result.append((offset, count, pad, width))
++            continue
++        end = offset + count
++        while index < len(layout) and layout[index][0] == end and layout[index][3] >= 1024:
++            end += layout[index][1]
++            index += 1
++        while offset < end:
++            real = min(8192, end - offset)
++            target = max(1024, 1 << (real - 1).bit_length())
++            result.append((offset, real, 0, target))
++            offset += real
++    return tuple(result)
+diff --git a/fsdp_turbo/qwen4_alignment/state.py b/fsdp_turbo/qwen4_alignment/state.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..25c69e506c55bb36f194d367a3f10df05d15fc39
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/state.py
+@@ -0,0 +1,12 @@
++from contextvars import ContextVar
++
++long_capture = ContextVar("q4_long_capture", default=False)
++dense_capture = ContextVar("q4_dense_capture", default=False)
++dense_replay_metadata = ContextVar("q4_dense_replay_metadata", default=False)
++capture_key = ContextVar("q4_capture_key", default=None)
++replay_key = ContextVar("q4_replay_key", default=None)
++captured_geometry = set()
++eager_bound = ContextVar("q4_eager_length_bound", default=None)
++scheduler_spans = ContextVar("q4_scheduler_prompt_spans", default=None)
++prompt_spans = ContextVar("q4_attention_prompt_spans", default=None)
++scheduled_rows = ContextVar("q4_textgr_scheduled_rows", default=None)
+diff --git a/fsdp_turbo/qwen4_alignment/textgr_chunks.cpp b/fsdp_turbo/qwen4_alignment/textgr_chunks.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ad5ecd0b3c004dd51d9cf97e970197925c57eb9
+--- /dev/null
++++ b/fsdp_turbo/qwen4_alignment/textgr_chunks.cpp
+@@ -0,0 +1,55 @@
++#include <algorithm>
++#include <torch/extension.h>
++#include "aclnn_common.h"
++
++namespace {
++using OptionalTensor = c10::optional<at::Tensor>;
++
++OptionalTensor output_slice(const at::Tensor& full, int64_t start, int64_t count)
++{
++    if (full.numel() == 0) {
++        return c10::nullopt;
++    }
++    return full.narrow(1, start, count);
++}
++
++std::vector<at::Tensor> textgr_chunks(
++    const at::Tensor& x, const at::Tensor& down, const at::Tensor& up,
++    const OptionalTensor& gate, const OptionalTensor& gamma, int64_t channels,
++    double eps, bool save_for_backward)
++{
++    TORCH_CHECK(x.dim() == 3 && x.size(0) == 1 && x.is_contiguous(),
++                "expected contiguous [1, sequence, features]");
++    TORCH_CHECK(x.device().type() == c10::DeviceType::PrivateUse1 && x.scalar_type() == at::kBFloat16,
++                "expected A5 BF16 input");
++    TORCH_CHECK(channels > 0 && x.size(2) % channels == 0 && down.dim() == 2,
++                "invalid gated residual shape");
++    const c10::OptionalDeviceGuard guard(x.device());
++    const auto tokens = x.size(1);
++    const auto options = x.options();
++    auto mixed = at::empty({1, tokens, x.size(2) / channels}, options);
++    auto inject = gate.has_value() ? at::empty({1, tokens, channels}, options) : at::empty({0}, options);
++    auto inv_rms = save_for_backward ? at::empty({1, tokens, channels}, options.dtype(at::kFloat))
++                                     : at::empty({0}, options.dtype(at::kFloat));
++    auto down_pre = save_for_backward ? at::empty({1, tokens, down.size(0)}, options) : at::empty({0}, options);
++    auto up_pre = save_for_backward ? at::empty(x.sizes(), options) : at::empty({0}, options);
++    constexpr int64_t cap = 128;
++    for (int64_t start = 0; start < tokens; start += cap) {
++        const int64_t count = std::min(cap, tokens - start);
++        auto input = x.narrow(1, start, count);
++        auto result = mixed.narrow(1, start, count);
++        auto inj = output_slice(inject, start, count);
++        auto inv = output_slice(inv_rms, start, count);
++        auto d = output_slice(down_pre, start, count);
++        auto u = output_slice(up_pre, start, count);
++        ACLNN_CMD(aclnnTextGatedResidual, input, down, up, gate, gamma, channels, eps,
++                  save_for_backward, result, inj, inv, d, u);
++    }
++    return {mixed, inject, inv_rms, down_pre, up_pre};
++}
++}
++
++PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
++{
++    m.def("forward", &textgr_chunks, "Execute the 128-row CANN forward directly into sequence outputs");
++}
+diff --git a/setup.py b/setup.py
+index 9891f5293ccd58e12eeb9f234fc6509e74cd1baa..8cfe56008c1915a3a1a70a33a725b19a441dc225 100644
+--- a/setup.py
++++ b/setup.py
+@@ -25,6 +25,7 @@ setup(
+     long_description=long_description,
+     long_description_content_type="text/markdown",
+     url="https://gitcode.com/Ascend/FSDPTurbo",
++    package_data={"fsdp_turbo.qwen4_alignment": ["textgr_chunks.cpp"]},
+     packages=find_packages(include=["fsdp_turbo", "fsdp_turbo.*"]),
+     python_requires=">=3.10",
+     install_requires=[
