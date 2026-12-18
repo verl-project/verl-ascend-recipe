@@ -4,7 +4,9 @@
 
 ## Required `verl` version
 
-本版沿用 [#225](https://github.com/verl-project/verl-ascend-recipe/pull/225) 的四仓补丁流程。三个 GitHub 评审来源于 `wangx700:feat/qwen4-rl-alignment-v2`，FSDPTurbo 来源于 GitCode 合并请求 !605。构建时仅拉取各评审的上游基线，应用本地补丁并校验 Git 树。无需拉取评审分支或额外应用 #252、verl #9281 的改动。
+本示例基于 [@xssty123](https://github.com/xssty123) 在 [#225](https://github.com/verl-project/verl-ascend-recipe/pull/225) 中贡献的 Qwen4 FSDPTurbo GRPO 训练方案，沿用其启动脚本和四仓补丁流程，并增加训推一致性校验。
+
+三个 GitHub 评审来源于 `wangx700:feat/qwen4-rl-alignment-v2`，FSDPTurbo 来源于 GitCode 合并请求 !605。构建时仅拉取各评审的上游基线，应用本地补丁并校验 Git 树。无需拉取评审分支或额外应用 #252、verl #9281 的改动。
 
 下表的文件数按各补丁统计。基线为补丁应用前的提交，评审提交链接指向对应补丁。完整版本与目标树见 [REQUIRED_VERL.txt](REQUIRED_VERL.txt)。仓库根目录的 `install_verl.sh` 仅安装未打补丁的 verl 基线。
 
