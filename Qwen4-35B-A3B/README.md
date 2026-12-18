@@ -4,16 +4,16 @@
 
 ## Required `verl` version
 
-本版沿用 [#225](https://github.com/verl-project/verl-ascend-recipe/pull/225) 的启动流程，将 [#252](https://github.com/verl-project/verl-ascend-recipe/pull/252) 的本地补丁替换为四个配套评审提交。GitHub 三个仓库的来源分支均为 `wangx700:feat/qwen4-rl-alignment-v2`，FSDPTurbo 通过 GitCode 的 `refs/merge-requests/605/head` 获取。请勿重复应用 #252 的补丁或叠加 verl #9281 的 PLE 改动。
+本版沿用 [#225](https://github.com/verl-project/verl-ascend-recipe/pull/225) 的四仓补丁流程。三个 GitHub 评审来源于 `wangx700:feat/qwen4-rl-alignment-v2`，FSDPTurbo 来源于 GitCode 合并请求 !605。构建时仅拉取各评审的上游基线，应用本地补丁并校验 Git 树。无需拉取评审分支或额外应用 #252、verl #9281 的改动。
 
-下表的文件数为各评审相对其目标分支的改动数。提交列为 [REQUIRED_VERL.txt](REQUIRED_VERL.txt) 中完整提交的前八位，四项应配套使用。
+下表的文件数按各补丁统计。基线为补丁应用前的提交，评审提交链接指向对应补丁。完整版本与目标树见 [REQUIRED_VERL.txt](REQUIRED_VERL.txt)。仓库根目录的 `install_verl.sh` 仅安装未打补丁的 verl 基线。
 
-| 组件与评审 | 文件数 | 提交 | 负责的功能 |
-| --- | ---: | --- | --- |
-| [vllm #75272](https://github.com/vllm-project/vllm/pull/75272) | 4 | `5d5b545f` | 预填充调度、图选择与四路归约 |
-| [vllm-ascend #26825](https://github.com/vllm-project/vllm-ascend/pull/26825) | 10 | `0fbbc6d9` | 稀疏注意力、门控递推与图元数据 |
-| [verl #9332](https://github.com/verl-project/verl/pull/9332) | 20 | `d41958e1` | PLE 分片加载、独立评分与权重发布审计 |
-| [FSDPTurbo #605](https://gitcode.com/Ascend/FSDPTurbo/merge_requests/605) | 4 | `6fab45e8` | 专家分发与可求导前向 |
+| 组件与评审 | 文件数 | 上游基线 | 评审提交与补丁 | 负责的功能 |
+| --- | ---: | --- | --- | --- |
+| [vllm #75272](https://github.com/vllm-project/vllm/pull/75272) | 4 | `bc3fd8af` | [`5d5b545f`](patch/vllm.patch) | 预填充调度、图选择与四路归约 |
+| [vllm-ascend #26825](https://github.com/vllm-project/vllm-ascend/pull/26825) | 10 | `72a3fb8b` | [`0fbbc6d9`](patch/vllm_ascend.patch) | 稀疏注意力、门控递推与图元数据 |
+| [verl #9332](https://github.com/verl-project/verl/pull/9332) | 20 | `7335a578` | [`d41958e1`](patch/verl.patch) | PLE 分片加载、独立评分与权重发布审计 |
+| [FSDPTurbo #605](https://gitcode.com/Ascend/FSDPTurbo/merge_requests/605) | 4 | `76ae2375` | [`6fab45e8`](patch/fsdp_turbo.patch) | 专家分发与可求导前向 |
 
 MindSpeed-Ops 固定为 `ad91dee6`，仅通过 Python 源码导入。训练入口在启动前为主进程和 Ray 工作进程设置 `QWEN4_RL_ALIGNMENT=1`。保留本目录的 `alignment/` 和本地编译的分块算子。
 
@@ -32,16 +32,17 @@ source /usr/local/Ascend/cann/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
 # 使用已满足下述依赖的独立环境，保持固定的 torch 与 torch-npu 版本。
 export QWEN4_RL_ALIGNMENT=1
-export VLLM_TARGET_DEVICE=empty COMPILE_CUSTOM_KERNELS=1
-python3 -m pip install --no-deps --no-build-isolation -e "$SRC/vllm"
-python3 -m pip install --no-deps --no-build-isolation -e "$SRC/vllm-ascend"
+export SOC_VERSION=ascend950dt_9582
+VLLM_TARGET_DEVICE=empty python3 -m pip install --no-deps --no-build-isolation -e "$SRC/vllm"
+VLLM_BATCH_INVARIANT=1 COMPILE_CUSTOM_KERNELS=1 python3 -m pip install --no-deps --no-build-isolation -e "$SRC/vllm-ascend"
+python3 -m pip install --no-deps --no-build-isolation -e "$SRC/verl" -e "$SRC/FSDPTurbo"
 source "$SRC/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer/bin/set_env.bash"
 export PYTHONPATH="$RECIPE/alignment:$RECIPE/runtime/q4_textgr_chunks:$SRC/verl:$SRC/FSDPTurbo:$SRC/vllm-ascend:$SRC/vllm:$SRC/MindSpeed-Ops:${PYTHONPATH:-}"
 python3 scripts/build_textgr_chunks.py "$RECIPE"
 python3 scripts/check_environment.py "$SRC"
 ```
 
-`prepare.sh` 创建新的源码目录，核对完整提交和四个评审的 Git 树，校验失败时退出。扩展 `q4_textgr_chunks` 在本地编译，训练入口将其和 [alignment](alignment) 加入工作进程的导入路径。扩展只负责按约定的分块调用文本门控残差算子。
+`prepare.sh` 创建新的源码目录，核对完整基线提交，应用四份补丁并校验结果与评审的 Git 树一致，校验失败时退出。扩展 `q4_textgr_chunks` 在本地编译，训练入口将其和 [alignment](alignment) 加入工作进程的导入路径。扩展只负责按约定的分块调用文本门控残差算子。
 
 复验使用 CANN 9.3、已编译的 vLLM-Ascend 扩展及配套的自定义算子。上面的编辑安装命令适用于已具备编译依赖的环境。若已有同一源代码和二进制接口的扩展，可以复用。检查脚本列出验证时的库版本，包括 `flash-linear-attention-npu-a5`、`cann-ops-transformer`、`triton-ascend` 和 `TransferQueue`，并检查实际导入位置。MindSpeed-OPS 只需要 Python 源码。
 

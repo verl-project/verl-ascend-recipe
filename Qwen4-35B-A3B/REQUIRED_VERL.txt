@@ -1,22 +1,26 @@
-# Versions for the Qwen4 PLE and numerical consistency example.
+# COMMIT pins the unpatched verl base. Run scripts/prepare.sh for all four patches.
 UPSTREAM=https://github.com/verl-project/verl.git
 MODE=pinned_commit
-COMMIT=d41958e1d44d03b5ad5f537d82fef7fadcdc5cc7
-PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@d41958e1d44d03b5ad5f537d82fef7fadcdc5cc7
+COMMIT=7335a578f86f561e46afd9231666cd785ef668d7
+PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@7335a578f86f561e46afd9231666cd785ef668d7
 RECIPE_FOLDER=Qwen4-35B-A3B
-VERL_REF=refs/pull/9332/head
+VERL_PATCH=patch/verl.patch
+VERL_REVIEW_COMMIT=d41958e1d44d03b5ad5f537d82fef7fadcdc5cc7
 VERL_TREE=747bd402d10c4d61873994532ee6ac683635417a
 FSDP_TURBO_UPSTREAM=https://gitcode.com/Ascend/FSDPTurbo.git
-FSDP_TURBO_COMMIT=6fab45e801dc216d20cfcde9e6662557145ee928
-FSDP_TURBO_REF=refs/merge-requests/605/head
+FSDP_TURBO_COMMIT=76ae2375216eeebec2fdc63a105193be4a832b86
+FSDP_TURBO_PATCH=patch/fsdp_turbo.patch
+FSDP_TURBO_REVIEW_COMMIT=6fab45e801dc216d20cfcde9e6662557145ee928
 FSDP_TURBO_TREE=6e74476990ba0468802cb4b3cb765cfca5def37b
 VLLM_UPSTREAM=https://github.com/vllm-project/vllm.git
-VLLM_COMMIT=5d5b545ff0ab581cf44b87b397a02554b0aec88d
-VLLM_REF=refs/pull/75272/head
+VLLM_COMMIT=bc3fd8af6ea454c3bb5be6db5d4cd2d79d1257d9
+VLLM_PATCH=patch/vllm.patch
+VLLM_REVIEW_COMMIT=5d5b545ff0ab581cf44b87b397a02554b0aec88d
 VLLM_TREE=c5746f0ad346817829c22fdc1ba95ca467c3e1ea
 VLLM_ASCEND_UPSTREAM=https://github.com/vllm-project/vllm-ascend.git
-VLLM_ASCEND_COMMIT=0fbbc6d9b28dab06a07de16a6165c1acbf80421d
-VLLM_ASCEND_REF=refs/pull/26825/head
+VLLM_ASCEND_COMMIT=72a3fb8bd96d59768ef6d24b00a2b0deeb5d088c
+VLLM_ASCEND_PATCH=patch/vllm_ascend.patch
+VLLM_ASCEND_REVIEW_COMMIT=0fbbc6d9b28dab06a07de16a6165c1acbf80421d
 VLLM_ASCEND_TREE=5efe4e28edf881087870ea5f69cac8d77183b118
 MINDSPEED_OPS_UPSTREAM=https://gitcode.com/Ascend/MindSpeed-Ops.git
 MINDSPEED_OPS_COMMIT=ad91dee6f8cb639a0a2bb13a0844bf7d81f4bca9
