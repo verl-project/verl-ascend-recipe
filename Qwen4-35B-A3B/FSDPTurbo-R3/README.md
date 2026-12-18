@@ -4,7 +4,7 @@
 
 ## Required `verl` version
 
-[版本清单](REQUIRED_VERL.txt) 固定官方 [verl 基线 `7335a578`](https://github.com/verl-project/verl/commit/7335a578f86f561e46afd9231666cd785ef668d7)。[补丁](patch/verl.patch) 包含 [verl #9281](https://github.com/verl-project/verl/pull/9281) 在 `987d4366` 的运行时代码和原始启动脚本，排除上游测试。安装无需访问 PR 或个人分支。仓库根目录的 `install_verl.sh` 只安装基线，请使用本目录的 [install.sh](install.sh)。
+[版本清单](REQUIRED_VERL.txt) 固定官方 [verl 基线 `7335a578`](https://github.com/verl-project/verl/commit/7335a578f86f561e46afd9231666cd785ef668d7)。[补丁](patch/verl.patch) 包含 [verl #9281](https://github.com/verl-project/verl/pull/9281) 在 `987d4366` 的运行时代码。启动脚本独立放在本目录，补丁中不包含脚本和上游测试。安装无需访问 PR 或个人分支。仓库根目录的 `install_verl.sh` 只安装基线，请使用本目录的 [install.sh](install.sh)。
 
 ## A5 环境
 
@@ -30,35 +30,55 @@ export WORKSPACE_DIR="$HOME/qwen4-r3"
 bash install.sh
 ```
 
-## 单机八卡 A5 文本验证
+## 启动训练
 
-在本目录运行 [run_qwen4_a5.sh](run_qwen4_a5.sh)。脚本调用补丁中的 A5 训练入口，默认跑 1 步，关闭评测、保存和 profiling。安装在其他位置时，设置 `VERL_DIR` 指向打好补丁的 verl 根目录。
+[安装脚本](install.sh) 只对官方 verl 基线应用运行时补丁。两个训练脚本均在本目录，直接运行对应的文件，不需要额外传入设备类型。设置 `VERL_DIR` 可指定已有的、已打补丁的 verl 根目录，默认使用 `$WORKSPACE_DIR/verl`。
 
-脚本默认从以下位置读取权重和数据。路径不同时请用对应环境变量指定绝对路径。即使关闭评测也要提供验证集文件。
+| 启动脚本 | 单机 NPU | 训练 FSDP / EP / VP | 推理 TP / DP / EP / PP | 默认步数 | 默认 profiling |
+| --- | ---: | --- | --- | ---: | --- |
+| [run_qwen4_35b_fsdp_turbo_a3.sh](run_qwen4_35b_fsdp_turbo_a3.sh) | 16 | 16 / 16 / 16 | 2 / 2 / 4 / 1 | 1000 | 第 5 步 rollout rank 0 |
+| [run_qwen4_35b_fsdp_turbo_a5.sh](run_qwen4_35b_fsdp_turbo_a5.sh) | 8 | 8 / 8 / 8 | 4 / 1 / 1 / 1 | 1 | 关闭 |
 
-| 环境变量 | 默认路径 |
-| --- | --- |
-| `MODEL_PATH` | `$HOME/models/Qwen4-35B-A3B` |
-| `TRAIN_FILE` | `$HOME/data/dapo-math-17k/train.jsonl` |
-| `TEST_FILE` | `$HOME/data/AIME2025/test.parquet` |
+两者默认均关闭评测和保存。使用 `MODEL_PATH`、`TRAIN_FILE` 和 `TEST_FILE` 覆盖下列路径。即使关闭评测也要提供验证集文件。
 
-若当前环境未配置 MindSpeed-OPS 和自定义算子，请设置下列变量。脚本会保留已有环境变量，并将 FLA 算子目录放在 vLLM-Ascend 算子目录之前。
+| 变量 | A3 默认路径 | A5 默认路径 |
+| --- | --- | --- |
+| `MODEL_PATH` | `$HOME/models/Qwen4-35B-A3B` | 同 A3 |
+| `TRAIN_FILE` | `$HOME/data/dapo-math-17k/dapo-math-17k.parquet` | `$HOME/data/dapo-math-17k/train.jsonl` |
+| `TEST_FILE` | `$HOME/data/AIME2025/test.parquet` | 同 A3 |
+
+`TRUST_REMOTE_CODE` 默认为 `False`。实测权重依赖自定义 tokenizer 和 processor，请先审阅并确认信任 checkpoint 中的 Python 代码，再执行 `export TRUST_REMOTE_CODE=True`。
+
+### A3
+
+加载 CANN 环境，确保 `ASCEND_TOOLKIT_HOME` 已设置、容器允许锁定内存，并提供 `numactl` 或 `libnuma.so.1`。启动时使用 NUMA 交错分配。下面两条命令分别检查配置和启动训练。
+
+```bash
+bash run_qwen4_35b_fsdp_turbo_a3.sh --dry-run
+bash run_qwen4_35b_fsdp_turbo_a3.sh
+```
+
+只试跑 1 步并关闭采集，可执行 `PROFILE_STEP= TOTAL_TRAINING_STEPS=1 bash run_qwen4_35b_fsdp_turbo_a3.sh`。调整推理并行度时，EP 大于 1 必须等于 TP × DP。
+
+### A5
+
+若已激活的环境中没有配置以下依赖，可通过环境变量指定路径。FLA 算子目录优先于 vLLM-Ascend 算子目录。
 
 - `MINDSPEED_OPS_DIR` 指向包含 `mindspeed_ops/` 的源码根目录。
 - `FLA_OPP_DIR` 指向 `fla_npu/opp/vendors/fla_npu_transformer`。
 - `VLLM_ASCEND_OPP_DIR` 指向 `vllm_ascend/_cann_ops_custom/vendors/custom_transformer`。
 
-`TRUST_REMOTE_CODE` 默认为 `False`。实测权重需要自定义 tokenizer 和 processor。请先审阅并确认信任该 checkpoint 的 Python 代码，再执行 `export TRUST_REMOTE_CODE=True`。
-
 ```bash
-bash run_qwen4_a5.sh --dry-run
-bash run_qwen4_a5.sh
+bash run_qwen4_35b_fsdp_turbo_a5.sh --dry-run
+bash run_qwen4_35b_fsdp_turbo_a5.sh
 ```
 
-如需跑 10 步，执行 `TOTAL_TRAINING_STEPS=10 bash run_qwen4_a5.sh`。
+如需跑 10 步，执行 `TOTAL_TRAINING_STEPS=10 bash run_qwen4_35b_fsdp_turbo_a5.sh`。
 
-使用 FSDP/EP/VP 8、推理 TP 4，每步 16 个 prompt，每个生成 5 条回答，输入和输出上限分别为 1024 和 2048 tokens。保持 CP=SP=1，关闭 Turbo 原生 `router_replay_plan`。PLE 分片权重按训练中的实时值逐片同步。
+## 验证
 
-检查 `[Q4_HOOK]` 日志中 `old_log_prob` 和 `update_actor` 是否均报告 `gates=40` 和 `logits=torch.float32`。每步应有有效回答 token，`training/rollout_logprobs_diff_mean` 低于 0.01，`actor/old_logprobs_mismatch_count` 为 0。前者比较 rollout 与旧策略，后者比较 Actor 更新前与旧策略的打分。
+两种配置每步默认 16 个 prompt，每个生成 5 条回答，输入和输出上限分别为 1024 和 2048 tokens。保持 CP=SP=1，关闭 Turbo 原生 `router_replay_plan`。PLE 分片权重按训练中的实时值逐片同步。
 
-A3 启动参数可通过 `bash "$WORKSPACE_DIR/verl/examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh" a3 --dry-run` 查看，默认 16 卡、推理 TP 8。A3 仅检查了参数，未验证多模态训练或断点续训。
+检查 `[Q4_HOOK]` 日志中 `old_log_prob` 和 `update_actor` 是否均报告 `gates=40` 和 `logits=torch.float32`。每步应有有效回答 token，`training/rollout_logprobs_diff_mean` 低于 0.01，`actor/old_logprobs_mismatch_count` 为 0。
+
+本补丁面向 `qwen4_moe`。A5 的原始入口已在八卡上完成单步验证，拆分后的脚本已进行参数对照。A3 仅验证启动参数。

@@ -5,7 +5,7 @@ COMMIT=7335a578f86f561e46afd9231666cd785ef668d7
 PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@7335a578f86f561e46afd9231666cd785ef668d7
 RECIPE_FOLDER=Qwen4-35B-A3B/FSDPTurbo-R3
 VERL_PATCH=patch/verl.patch
-PATCHED_TREE=97696c932ed07e43207302b57d911c68292649fe
+PATCHED_TREE=3c0c0a6147179ceb3a3349848dce86e7ed680b4a
 # Source provenance only. Installation does not fetch the PR or its branch.
 SOURCE_PR=https://github.com/verl-project/verl/pull/9281
 SOURCE_HEAD=987d43660ba7618773e6ef43aaa63bc98aa3193b
