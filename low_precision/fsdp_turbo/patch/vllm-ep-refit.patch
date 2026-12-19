@@ -1,0 +1,173 @@
+diff --git a/vllm/envs.py b/vllm/envs.py
+index 6158f86..fce0113 100644
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -25,6 +25,8 @@ if TYPE_CHECKING:
+     CUDA_VISIBLE_DEVICES: str | None = None
+     VLLM_ENGINE_ITERATION_TIMEOUT_S: int = 60
+     VLLM_ENGINE_READY_TIMEOUT_S: int = 600
++    VLLM_RL_HANDSHAKE_TIMEOUT_MINS: int = 5
++    VLLM_DP_COORDINATOR_READY_TIMEOUT_S: int = 120
+     VLLM_API_KEY: str | None = None
+     VLLM_DEBUG_LOG_API_SERVER_RESPONSE: bool = False
+     S3_ACCESS_KEY_ID: str | None = None
+@@ -798,6 +800,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "VLLM_ENGINE_READY_TIMEOUT_S": lambda: int(
+         os.environ.get("VLLM_ENGINE_READY_TIMEOUT_S", "600")
+     ),
++    "VLLM_RL_HANDSHAKE_TIMEOUT_MINS": lambda: int(os.environ.get("VLLM_RL_HANDSHAKE_TIMEOUT_MINS", "5")),
++    # Timeout for the DP coordinator to report its bound ZMQ addresses.
++    "VLLM_DP_COORDINATOR_READY_TIMEOUT_S": lambda: int(
++        os.environ.get("VLLM_DP_COORDINATOR_READY_TIMEOUT_S", "120")
++    ),
+     # API key for vLLM API server
+     "VLLM_API_KEY": lambda: os.environ.get("VLLM_API_KEY", None),
+     # Whether to log responses from API Server for debugging
+diff --git a/vllm/model_executor/layers/fused_moe/routed_experts.py b/vllm/model_executor/layers/fused_moe/routed_experts.py
+index 2dafb6c..553d93b 100644
+--- a/vllm/model_executor/layers/fused_moe/routed_experts.py
++++ b/vllm/model_executor/layers/fused_moe/routed_experts.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import os
+ from collections.abc import Callable, Iterable
+ from enum import Enum
+ from typing import TYPE_CHECKING, Any, Literal, cast, overload
+@@ -35,6 +36,21 @@ if TYPE_CHECKING:
+ logger = init_logger(__name__)
+ 
+ 
++def _refit_index_key(name: str) -> str | None:
++    parts = name.rsplit(".", 4)[-4:]
++    if len(parts) != 4:
++        return None
++    prefix, expert, projection, kind = parts
++    if (
++        prefix == "experts"
++        and expert.isdecimal()
++        and projection in ("gate_proj", "up_proj", "down_proj")
++        and kind in ("weight", "weight_scale")
++    ):
++        return f"experts.{expert}.{projection}."
++    return None
++
++
+ class FusedMoeWeightScaleSupported(Enum):
+     TENSOR = "tensor"
+     CHANNEL = "channel"
+@@ -841,12 +857,27 @@ class RoutedExperts(PluggableLayer):
+         self, weights: Iterable[tuple[str, torch.Tensor]]
+     ) -> Iterable[str]:
+         expert_mapping = self.get_expert_mapping(include_fused=True)
++        refit_index = None
++        if (
++            os.environ.get("VERL_EXPERT_REFIT_INDEX") == "1"
++            and (self.ckpt_gate_proj_name, self.ckpt_down_proj_name, self.ckpt_up_proj_name)
++            == ("gate_proj", "down_proj", "up_proj")
++            and not self.lora_base_layer_prefix
++        ):
++            refit_index = {}
++            for entry in expert_mapping:
++                refit_index.setdefault(entry[1], []).append(entry)
+         for expert_name, loaded_weight in weights:
+             qual_name = f"{self.layer_name}.{expert_name}"
+             # Fused expert weights can be identified by their 3D tensors
+             is_fused = loaded_weight.dim() == 3
+             matched = False
+-            for param_name, weight_name, expert_id, shard_id in expert_mapping:
++            candidates = expert_mapping
++            if refit_index is not None and not is_fused:
++                key = _refit_index_key(qual_name)
++                if key is not None:
++                    candidates = refit_index.get(key, expert_mapping)
++            for param_name, weight_name, expert_id, shard_id in candidates:
+                 if weight_name not in qual_name:
+                     if matched and is_fused:
+                         break
+diff --git a/vllm/v1/engine/coordinator.py b/vllm/v1/engine/coordinator.py
+index efadbfe..f8a6186 100644
+--- a/vllm/v1/engine/coordinator.py
++++ b/vllm/v1/engine/coordinator.py
+@@ -9,6 +9,7 @@ import weakref
+ import msgspec.msgpack
+ import zmq
+ 
++from vllm import envs
+ from vllm.config import ParallelConfig
+ from vllm.logger import init_logger
+ from vllm.utils.network_utils import make_zmq_socket
+@@ -58,7 +59,16 @@ class DPCoordinator:
+ 
+     def _wait_for_zmq_addrs(self, zmq_addr_pipe) -> tuple[str, str, str]:
+         try:
+-            timeout = 120
++            timeout = envs.VLLM_DP_COORDINATOR_READY_TIMEOUT_S
++            if timeout <= 0:
++                raise ValueError("VLLM_DP_COORDINATOR_READY_TIMEOUT_S must be positive")
++            started = time.monotonic()
++            logger.info(
++                "Waiting up to %s seconds for DP Coordinator pid=%s "
++                "to report ZMQ addresses",
++                timeout,
++                self.proc.pid,
++            )
+             ready = multiprocessing.connection.wait(
+                 [zmq_addr_pipe, self.proc.sentinel], timeout=timeout
+             )
+@@ -68,11 +78,17 @@ class DPCoordinator:
+                     f"within timeout={timeout} seconds during startup."
+                 )
+             try:
+-                return zmq_addr_pipe.recv()
++                addresses = zmq_addr_pipe.recv()
+             except EOFError:
+                 raise RuntimeError(
+                     "DP Coordinator process failed during startup."
+                 ) from None
++            logger.info(
++                "DP Coordinator pid=%s reported ZMQ addresses after %.3f seconds",
++                self.proc.pid,
++                time.monotonic() - started,
++            )
++            return addresses
+         finally:
+             zmq_addr_pipe.close()
+ 
+@@ -168,6 +184,10 @@ class DPCoordinatorProc:
+         min_stats_update_interval_ms: int = 100,
+         enable_wave_coordination: bool = True,
+     ):
++        logger.info(
++            "DP Coordinator child pid=%s entered its startup target",
++            multiprocessing.current_process().pid,
++        )
+         coordinator = DPCoordinatorProc(
+             engine_count=engine_count,
+             min_stats_update_interval_ms=min_stats_update_interval_ms,
+@@ -227,6 +247,11 @@ class DPCoordinatorProc:
+         ):
+             if zmq_addr_pipe is not None:
+                 try:
++                    logger.info(
++                        "DP Coordinator child pid=%s bound ZMQ sockets "
++                        "and is reporting addresses",
++                        multiprocessing.current_process().pid,
++                    )
+                     zmq_addr_pipe.send(
+                         (
+                             publish_front.getsockopt(zmq.LAST_ENDPOINT).decode(),
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index ffc9a5d..945f601 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -97,7 +97,7 @@ from vllm.version import __version__ as VLLM_VERSION
+ logger = init_logger(__name__)
+ 
+ 
+-HANDSHAKE_TIMEOUT_MINS = 5
++HANDSHAKE_TIMEOUT_MINS = envs.VLLM_RL_HANDSHAKE_TIMEOUT_MINS
+ 
+ _R = TypeVar("_R")  # Return type for collective_rpc
+ 
