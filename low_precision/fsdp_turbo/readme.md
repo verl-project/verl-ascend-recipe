@@ -78,9 +78,18 @@ bash verl-ascend-recipe/low_precision/fsdp_turbo/examples/Qwen3.5-35B-A3B/run_qw
 | 采样 | 每步 128 个 prompt，每个采样 5 次。输入上限 2048，生成上限 6144，`ignore_eos=True`，上下文上限 8192 |
 | Rollout | TP1、DP8、EP8，图模式 FULL_DECODE_ONLY，最多 320 条并发序列 |
 | Actor / Ref | FSDP8、EP8、eFSDP1，CPU offload、整层重计算、通信组拆分、on-demand 低精 AllGather。Actor 梯度归约为 BF16 |
-| 每卡微批上限 | Actor 28672，Ref 和 old log-prob 各 16384 个 token |
+| 动态模式每卡微批上限 | Actor 28672，Ref 和 old log-prob 各 16384 个 token |
 
 输入长度取决于数据。忽略 EOS 会改变采样和奖励分布，建议只在固定长度对照时使用。默认 `BYPASS_MODE=False`，Actor 重算 old log-prob，可查看 `training/rollout_logprobs_diff_mean` 和 `training/rollout_logprobs_diff_max`。设为 `True` 可跳过重算，两种模式的整步时间需分开比较。
+
+默认使用动态微批。以下命令切换到固定微批，并显式关闭推理侧设备归一化（`mm_device_do_normalize=False`），便于复现实验的图像处理配置。
+
+```bash
+MICRO_BATCH_MODE=static TOTAL_TRAINING_STEPS=1 \
+  bash verl-ascend-recipe/low_precision/fsdp_turbo/examples/Qwen3.5-35B-A3B/run_qwen3_5_35b_fsdp_turbo_mxfp8_optimized.sh
+```
+
+静态模式按样本数划分。每卡每步处理 128 × 5 ÷ 8 = 80 条，Actor 更新每微批 4 条，old log-prob 1 条，Ref 2 条，分别为 20、80 和 40 个微批。按最长 8192 tokens 计算，Actor 每微批最多 32768 tokens，可能超过动态模式的 28672。静态模式下调低 token 预算不会减小微批，显存不足时请切回动态模式。此入口不要求开启路由重放。
 
 优化入口默认打开以下开关。逐项设为 `0` 可做消融实验。
 

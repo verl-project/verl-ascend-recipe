@@ -9,6 +9,12 @@ TEST_FILE=${TEST_FILE:-"$RAY_DATA_HOME/data/geo3k/test.parquet"}
 OUT_DIR=${OUT_DIR:-"$PWD/logs/mxfp8-$(date +%Y%m%d-%H%M%S)"}
 TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-20}
 BYPASS_MODE=${BYPASS_MODE:-False}
+# Static counts are sequences per device. Dynamic mode uses token budgets.
+case "${MICRO_BATCH_MODE:-dynamic}" in
+    dynamic) dynamic_bsz=True; actor_micro_batch=2 ;;
+    static)  dynamic_bsz=False; actor_micro_batch=4 ;;
+    *) echo "MICRO_BATCH_MODE must be dynamic or static" >&2; exit 2 ;;
+esac
 # For a smaller HBM budget, set e.g. WEIGHT_CACHE_BYTES=536870912 per engine.
 WEIGHT_CACHE_BYTES=${WEIGHT_CACHE_BYTES:-9223372036854775807}
 ACTOR_MAX_TOKENS=${ACTOR_MAX_TOKENS:-28672}
@@ -76,9 +82,9 @@ ACTOR=(
     'actor_rollout_ref.actor.optim.lr=1e-6'
     'actor_rollout_ref.actor.optim.optimizer=AdamW'
     'actor_rollout_ref.actor.ppo_mini_batch_size=128'
-    'actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=2'
+    "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=$actor_micro_batch"
     "actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$ACTOR_MAX_TOKENS"
-    'actor_rollout_ref.actor.use_dynamic_bsz=True'
+    "actor_rollout_ref.actor.use_dynamic_bsz=$dynamic_bsz"
     'actor_rollout_ref.actor.use_kl_loss=True'
     'actor_rollout_ref.actor.entropy_coeff=0'
     'actor_rollout_ref.actor.kl_loss_coef=0.01'
@@ -117,7 +123,7 @@ ACTOR=(
 
 REF=(
     'actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=2'
-    'actor_rollout_ref.ref.log_prob_use_dynamic_bsz=True'
+    "actor_rollout_ref.ref.log_prob_use_dynamic_bsz=$dynamic_bsz"
     "actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=$REF_MAX_TOKENS"
     'actor_rollout_ref.ref.strategy=fsdp_turbo'
     '++actor_rollout_ref.ref.fsdp_config.strategy=fsdp_turbo'
@@ -151,7 +157,7 @@ ROLLOUT=(
     'actor_rollout_ref.rollout.ignore_eos=True'
     'actor_rollout_ref.rollout.max_model_len=8192'
     'actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1'
-    'actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=True'
+    "actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=$dynamic_bsz"
     "actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=$ROLLOUT_LOGPROB_MAX_TOKENS"
     'actor_rollout_ref.rollout.dtype=bfloat16'
     "actor_rollout_ref.rollout.tensor_model_parallel_size=$ROLLOUT_TP"
@@ -208,6 +214,10 @@ REF+=(
     "+${REF_TURBO}.quantization.quantization_plan.fsdp_low_precision_all_gather_mode=on-demand"
 )
 ROLLOUT+=('++actor_rollout_ref.rollout.engine_kwargs.vllm.quantization=ascend')
+
+if [[ $dynamic_bsz == False ]]; then
+    ROLLOUT+=('++actor_rollout_ref.rollout.engine_kwargs.vllm.mm_device_do_normalize=False')
+fi
 
 RUNTIME=('+ray_kwargs.ray_init.address=local')
 for key in VERL_MXFP8_QKV_REUSE VERL_EXPERT_REFIT_INDEX VERL_EP_LOCAL_EXPERT_EXPORT VERL_MOE_PRE_H2D_CACHE \
