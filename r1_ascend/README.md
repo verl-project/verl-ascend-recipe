@@ -58,6 +58,7 @@ Prepare the source code with the following steps:
 ```bash
 # Clone verl
 git clone https://github.com/volcengine/verl.git
+git -C verl submodule update --init recipe
 
 # Clone and setup vLLM (v0.9.1)
 git clone https://github.com/vllm-project/vllm.git
