@@ -47,10 +47,10 @@ Each script creates `train.parquet` and `test.parquet`. Launch training:
 MODEL_PATH=/path/to/Qwen2.5-7B \
 DATA_ROOT=/path/to/data \
 OUTPUT_DIR=/path/to/persistent/output \
-bash verl_ascend_recipe/verl_ascend_practice/run_qwen2_5_7b_megatron.sh
+bash verl_ascend_recipe/verl_ascend_practice/run_qwen2_5_7b_otb_megatron.sh
 ```
 
-The [launch script](../../run_qwen2_5_7b_megatron.sh)
+The [launch script](../../run_qwen2_5_7b_otb_megatron.sh)
 selects Megatron and `algorithm.adv_estimator=optimal_token_baseline`.
 Following the [OTB algorithm guide](https://github.com/verl-project/verl/blob/main/docs/algo/otb.md),
 `actor_rollout_ref.actor.calculate_sum_pi_squared=True` supplies the sum of
