@@ -1,5 +1,5 @@
 diff --git a/verl/experimental/agent_loop/agent_loop.py b/verl/experimental/agent_loop/agent_loop.py
-index 306d01e..dfb6c8f 100644
+index 306d01e..813c3ca 100644
 --- a/verl/experimental/agent_loop/agent_loop.py
 +++ b/verl/experimental/agent_loop/agent_loop.py
 @@ -63,6 +63,7 @@ from verl.utils.tokenizer import (
@@ -40,7 +40,7 @@ index 306d01e..dfb6c8f 100644
          hf_model_type = getattr(self.model_config.hf_config, "model_type", None)
          self.hf_model_type: str | None = hf_model_type if isinstance(hf_model_type, str) else None
          self.mm_processor_kwargs = config.data.get("mm_processor_kwargs", {})
-@@ -901,16 +925,44 @@ class AgentLoopWorker:
+@@ -901,16 +925,43 @@ class AgentLoopWorker:
          # processor triggers a double-expansion error. Collapsing at the token-id
          # level (using the processor-resolved placeholder ids) is model-agnostic
          # and leaves the well-behaved (special-token) placeholders untouched.
@@ -79,7 +79,6 @@ index 306d01e..dfb6c8f 100644
 +                        f"(is_special={image_token_id in getattr(self.tokenizer, 'all_special_ids', [])}), "
 +                        f"found {n_ph} placeholders for {len(images)} images. "
 +                        f"Fix: IMAGE_TOKEN_ID must be a NON-special in-vocab id. "
-+                        f"text head={current_text[:200]!r}"
 +                    )
 +        else:
 +            image_token_id = get_processor_token_id(self.processor, "image")
@@ -109,10 +108,10 @@ index 77205ca..4a3b49e 100644
                  else None
              ),
 diff --git a/verl/models/mcore/model_forward.py b/verl/models/mcore/model_forward.py
-index de512c7..55ab982 100644
+index de512c7..503c2fc 100644
 --- a/verl/models/mcore/model_forward.py
 +++ b/verl/models/mcore/model_forward.py
-@@ -113,6 +113,60 @@ def _build_mtp_loss_mask_nested(response_mask, input_ids_lengths, response_atten
+@@ -113,6 +113,59 @@ def _build_mtp_loss_mask_nested(response_mask, input_ids_lengths, response_atten
      return torch.nested.nested_tensor(pieces, layout=torch.jagged)
  
  
@@ -155,7 +154,6 @@ index de512c7..55ab982 100644
 +            h, w = (int(x) for x in vit_grid[img_idx])
 +            lh, lw = (int(x) for x in llm_grid[img_idx])
 +            n_patches, n_perm = h * w, lh * lw
-+            block_len = e - s
 +            images[b].append({
 +                "start": s,
 +                "patches": patches[pi:pi + n_patches].to(dev),
@@ -173,7 +171,7 @@ index de512c7..55ab982 100644
  def gptmodel_forward_model_engine(
      model,
      input_ids,
-@@ -209,6 +263,8 @@ def gptmodel_forward_model_engine(
+@@ -209,6 +262,8 @@ def gptmodel_forward_model_engine(
          if router_padding_mask is not None:
              model_kwargs["padding_mask"] = router_padding_mask
  
@@ -182,7 +180,7 @@ index de512c7..55ab982 100644
          output_orig = model(
              input_ids=input_ids_rmpad,
              attention_mask=attention_mask,
-@@ -306,7 +362,8 @@ def gptmodel_forward_model_engine(
+@@ -306,7 +361,8 @@ def gptmodel_forward_model_engine(
              )
          else:
              attention_mask = attention_mask_bshd
@@ -236,10 +234,10 @@ index a88e89a..2a0b0de 100644
              responses = torch.tensor(output.response_ids, dtype=torch.int64)
              input_ids = torch.cat([prompts, responses], dim=0)
 diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
-index 01723eb..c2d3996 100644
+index 01723eb..acc00ba 100644
 --- a/verl/trainer/ppo/v1/trainer_base.py
 +++ b/verl/trainer/ppo/v1/trainer_base.py
-@@ -705,6 +705,20 @@ class PPOTrainer(ABC):
+@@ -705,6 +705,18 @@ class PPOTrainer(ABC):
          # Used for multimodal LLM, could be None
          self.processor = model_config.processor
  
@@ -254,8 +252,6 @@ index 01723eb..c2d3996 100644
 +                )
 +                if self.processor is not None and not getattr(self.processor, "chat_template", None):
 +                    self.processor.chat_template = getattr(self.tokenizer, "chat_template", None)
-+                if self.processor is None:
-+                    print(f"[dsv4] data.processor={_data_processor} could not be loaded; falling back to None")
 +
      def _init_dataloader(self):
          """Initialize train and validate dataloader."""

@@ -70,35 +70,3 @@ index c87ccd5..7772ee8 100644
                      offload_params_numel += param.numel()
                      cpu_copy = True
                  if self.param_update_in_fp32 and param.dtype != torch.float32:
-diff --git a/megatron/core/transformer/moe/shared_experts.py b/megatron/core/transformer/moe/shared_experts.py
-index 8fc7876..8ddf02e 100644
---- a/megatron/core/transformer/moe/shared_experts.py
-+++ b/megatron/core/transformer/moe/shared_experts.py
-@@ -285,6 +285,15 @@ class SharedExpertMLP(MLP):
-                 if self.config.gated_linear_unit:
- 
-                     def glu(x):
-+                        if __import__("os").environ.get("DSV4_ALIGN_SHARED_SWIGLU") == "1":
-+                            if self.config.activation_func is not F.silu:
-+                                raise RuntimeError("Shared SwiGLU alignment requires silu")
-+                            gate, up = torch.chunk(x, 2, dim=-1)
-+                            limit = self.config.activation_func_clamp_value
-+                            if limit is not None:
-+                                gate = gate.clamp(max=limit)
-+                                up = up.clamp(min=-limit, max=limit)
-+                            return gate * torch.sigmoid(gate) * up
-                         x = torch.chunk(x, 2, dim=-1)
-                         return self.config.activation_func(x[0]) * x[1]
- 
-diff --git a/megatron/core/transformer/moe/token_dispatcher.py b/megatron/core/transformer/moe/token_dispatcher.py
-index d7a1772..8483173 100644
---- a/megatron/core/transformer/moe/token_dispatcher.py
-+++ b/megatron/core/transformer/moe/token_dispatcher.py
-@@ -865,6 +865,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
-             permutated_local_input_tokens,
-             self.reversed_local_input_permutation_mapping,
-             restore_shape=self.hidden_shape_before_permute,
-+            probs=None,
-             routing_map=self.routing_map,
-             fused=self.config.moe_permute_fusion,
-             drop_and_pad=self.drop_and_pad,

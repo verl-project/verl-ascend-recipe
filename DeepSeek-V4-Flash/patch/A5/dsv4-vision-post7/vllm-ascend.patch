@@ -794,7 +794,7 @@ index 8d80e2b..c06dfc1 100644
      for tensor in cache_tensors:
          assert tensor.device == device
 diff --git a/vllm_ascend/worker/v2/attn_utils.py b/vllm_ascend/worker/v2/attn_utils.py
-index 4f71e53..952b812 100644
+index 4f71e53..4bcaf42 100644
 --- a/vllm_ascend/worker/v2/attn_utils.py
 +++ b/vllm_ascend/worker/v2/attn_utils.py
 @@ -372,6 +372,7 @@ def build_attn_metadata(
@@ -913,13 +913,8 @@ index 4f71e53..952b812 100644
                      kv_caches[layer_name] = (indexer_k_cache, indexer_scale_cache)
  
                  continue
-@@ -1972,3 +2025,4 @@ def build_attn_metadata_factory(
-         yield
-     finally:
-         _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = raw  # restore
-+
 diff --git a/vllm_ascend/worker/v2/model_states/default.py b/vllm_ascend/worker/v2/model_states/default.py
-index 0784c40..f67197a 100644
+index 0784c40..35dd441 100644
 --- a/vllm_ascend/worker/v2/model_states/default.py
 +++ b/vllm_ascend/worker/v2/model_states/default.py
 @@ -284,10 +284,25 @@ class AscendModelState(DefaultModelState):
@@ -948,8 +943,3 @@ index 0784c40..f67197a 100644
              num_tokens=num_input_tokens,
              num_actual_tokens=num_actual_tokens,
              num_input_tokens=num_input_tokens,
-@@ -325,3 +340,4 @@ class AscendModelState(DefaultModelState):
-                     manager.restore_copy_sfa_tails(metadata)
-                     break
-         return self.attn_metadata
-+

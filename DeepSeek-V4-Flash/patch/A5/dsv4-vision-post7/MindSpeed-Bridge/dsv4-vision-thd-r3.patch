@@ -365,10 +365,10 @@ index 71ad871..c54188e 100644
          fused = next(value for value in fused if isinstance(value, torch.Tensor))
      if tuple(fused.shape) == (batch, sequence, streams * hidden):
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
-index ae4447a..455b69f 100644
+index ae4447a..b35ce09 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
-@@ -29,11 +29,18 @@ model forward; only layers whose table was actually loaded route by table.
+@@ -29,11 +29,17 @@ model forward; only layers whose table was actually loaded route by table.
  from __future__ import annotations
  
  import threading
@@ -382,12 +382,11 @@ index ae4447a..455b69f 100644
 +from megatron.core.transformer.moe.moe_utils import (
 +    apply_router_token_dropping,
 +    compute_routing_scores_for_aux_loss,
-+    topk_routing_with_score_function,
 +)
  
  _tls = threading.local()
  
-@@ -50,6 +57,42 @@ def _get_input_ids() -> torch.Tensor | None:
+@@ -50,6 +56,42 @@ def _get_input_ids() -> torch.Tensor | None:
      return getattr(_tls, "input_ids", None)
  
  
@@ -430,7 +429,7 @@ index ae4447a..455b69f 100644
  def _topk_probs_with_indices(logits, topk, indices, use_pre_softmax, score_function, scaling_factor):
      """Per-slot routing probabilities from precomputed top-k indices.
  
-@@ -128,10 +171,145 @@ class Dsv4HashRouter(TopKRouter):
+@@ -128,10 +170,145 @@ class Dsv4HashRouter(TopKRouter):
          if not hasattr(self, "tid2eid"):
              self.register_buffer("tid2eid", torch.zeros(config.vocab_size, self.topk, dtype=torch.long))
  
@@ -577,7 +576,7 @@ index ae4447a..455b69f 100644
          if input_ids is None:
              return super().routing(logits, padding_mask)
          # Entered with [seq, bs, E]; flatten as the original routing does
-@@ -146,6 +324,18 @@ class Dsv4HashRouter(TopKRouter):
+@@ -146,6 +323,18 @@ class Dsv4HashRouter(TopKRouter):
          if ids.numel() and bool((ids >= self.tid2eid.size(0)).any()):
              ids = torch.where(ids >= self.tid2eid.size(0), torch.zeros_like(ids), ids)
          indices = self.tid2eid[ids.long()].long()  # [T, topk]
@@ -596,7 +595,7 @@ index ae4447a..455b69f 100644
          per_slot_probs, _ = _topk_probs_with_indices(
              logits,
              self.topk,
-@@ -155,6 +345,10 @@ class Dsv4HashRouter(TopKRouter):
+@@ -155,6 +344,10 @@ class Dsv4HashRouter(TopKRouter):
              scaling_factor=self.config.moe_router_topk_scaling_factor,
          )
  
@@ -607,14 +606,6 @@ index ae4447a..455b69f 100644
          # The official table allows the SAME expert twice in a token's top-k;
          # duplicate slots would collapse in the (token, expert) routing map and
          # break the all_to_all split (T*topk rows vs fewer map entries), so
-@@ -212,3 +406,7 @@ class Dsv4HashRouter(TopKRouter):
- 
- 
- __all__ = ["Dsv4HashRouter", "stash_input_ids"]
-+
-+
-+
-+
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py
 index bb55037..5683b72 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py
