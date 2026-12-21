@@ -81,11 +81,7 @@
       "historical_head": "d7b4b4aeadb97cdc73267ba0478198c5406de832",
       "commits_above_public_base": 1,
       "tracked_worktree_paths_above_historical_head": 1,
-      "expected_candidate_tree": "7dc92c3ad7db1078dcba747120d6e5f7fcdb0673",
-      "candidate_patch_series": [
-        "vllm.patch"
-      ],
-      "candidate_patch_series_sha256": "5bd5ce43c05cd5173148e6926c5d3ba54abe6693a687f1f4ff2fc6e7c9895502"
+      "expected_candidate_tree": "22fe534b15542997d37f97a9079b4a1ac7961a18"
     },
     "vllm-ascend": {
       "repository": "https://github.com/vllm-project/vllm-ascend.git",

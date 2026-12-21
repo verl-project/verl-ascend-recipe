@@ -20,7 +20,7 @@
 | 推理源码 | vLLM 0.30.0，vLLM Ascend `83c11467` 与锁文件中的补丁 | 历史 IE3 源码和配套 wheel |
 | 源码回放 | 从本仓 `patch/A5/dsv4-vision-post7/` 回放 | 使用下方锁定的历史提交 |
 | 启动器 | 固定 post7，无需版本参数 | 切换到下方历史提交后使用 `--runtime post4` |
-| 验收 | 10 仓源码、7 份补丁可回放；模型路径已完成四机 100 步；移除 IPC/缓存保护后待运行检查 | 已记录历史四机结果及 post4 wheel 导入检查 |
+| 验收 | 10 仓源码、6 份补丁可回放；模型路径已完成四机 100 步；移除 IPC/缓存保护后待运行检查 | 已记录历史四机结果及 post4 wheel 导入检查 |
 
 根目录安装器从 [REQUIRED_VERL.txt](REQUIRED_VERL.txt) 读取 veRL 基础提交和安装命令。补丁的版本信息统一由源码清单维护。回放脚本根据 [post7 源码清单](source-lock-post7.json) 校验[仓内补丁目录](../patch/A5/dsv4-vision-post7/)的顺序、SHA-256 和预期 Git tree。使用 Linux、Python 3.12 和 Git。单独运行 `python3 replay_source_patches.py` 可离线验证清单和补丁文件；加 `--output` 会获取固定上游源码并回放补丁。
 
@@ -112,7 +112,7 @@ python ../examples/launch_dsv4_vision_a5_grpo.py --launch
 | --- | --- |
 | [README.md](README.md) | 说明四机运行步骤、默认 Geo3K 奖励与历史基线的差异，以及验证结果。 |
 | [REQUIRED_VERL.txt](REQUIRED_VERL.txt) | 记录 veRL 基础提交和通用安装器使用的版本信息。 |
-| [source-lock-post7.json](source-lock-post7.json) | 锁定 10 个仓库、7 份补丁的顺序与 SHA-256，并记录预期 Git tree。 |
+| [source-lock-post7.json](source-lock-post7.json) | 锁定 10 个仓库、6 份补丁的顺序与 SHA-256，并记录预期 Git tree。 |
 | [replay_source_patches.py](replay_source_patches.py) | 校验仓内补丁并应用到固定源码。 |
 | [launch_dsv4_vision_a5_grpo.py](../examples/launch_dsv4_vision_a5_grpo.py) | 内嵌四机 Hydra 参数，检查运行输入和 Ray 资源，启动 GRPO。 |
 | [verl-dsv4-vision-a5.patch](../patch/A5/dsv4-vision-post7/verl-dsv4-vision-a5.patch) | 提供固定 veRL 版本所需的 DSv4 Vision 训练和 Rollout 适配。 |
@@ -172,3 +172,5 @@ Megatron-Bridge 中重复的 DSv4 Layer Spec 与 mHC 配置补丁也已移除，
 HF 导出缺项时从原 checkpoint 补齐的 30 行兜底已移除，`hf_pretrained/state.py` 恢复为固定上游版本。当前四机配置为 `save_freq=-1`，训练中的 IPC 权重同步不经过该写盘函数；指定基线日志未发现补齐记录。固定基线补丁重放与文件身份检查通过，未新增 HF 导出或四机运行验收。
 
 普通权重导出的 PP 保护仅跳过固定上游异常 `Object must exist on at least one PP rank`，其他 `ValueError` 原样抛出。四机归档存在后续层 `tid2eid` 的实际跳过记录，因此保留该行为；11 项 CPU 方法级检查通过，通信为模拟，尚未重新执行真实 PP 回归。异常文本依赖固定版本，升级时需复查。
+
+vLLM core 已恢复固定上游提交的源码，不再应用 `vllm.patch`：权重加载使用原生 `copy_()`，DP Coordinator 地址握手等待恢复为 120 秒，同时撤销 Minimax 专用入口及额外 shape 提示。BF16/FP32 加载复制的 12 项 CPU 对照通过，但不覆盖 NPU 复制算子；本轮精简属于待硬件回归候选，尚未验证恢复 120 秒后的实际启动及四机训推。历史运行结果不能替代本轮验收。
