@@ -1,0 +1,437 @@
+diff --git a/fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py b/fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py
+index ee040a4..c203618 100644
+--- a/fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py
++++ b/fsdp_turbo/distributed/expert_parallel/expert_fully_shard_parallel.py
+@@ -13,9 +13,10 @@
+ # limitations under the License.
+ 
+ import logging
++from weakref import ref
+ 
+ import torch
+-from torch.distributed.tensor import Shard
++from torch.distributed.tensor import DeviceMesh, Shard
+ 
+ from fsdp_turbo.distributed.fully_shard_parallel.fully_shard_parallel import (
+     get_fsdp_hook_modules,
+@@ -63,11 +64,12 @@ def set_modules_to_prefetch_efsdp(
+ 
+ def expert_fully_shard_modules(
+     model: torch.nn.Module,
+-    efsdp_mesh,
++    efsdp_mesh: DeviceMesh,
+     ep_plan: EPPlanConfig,
+     fsdp_plan: FSDPPlanConfig,
+     enable_lp_all_gather: bool = False,
+ ) -> torch.nn.Module:
++    """Shard expert parameters and retain their hook owner for MXFP8 recomputation."""
+     efsdp_modules = get_efsdp_modules(model, ep_plan)
+     efsdp_hook_modules = get_fsdp_hook_modules(model, fsdp_plan)
+     offload_policy = get_offload_policy(fsdp_plan)
+@@ -88,17 +90,18 @@ def expert_fully_shard_modules(
+     apply_hccl_premul_sum_patch()
+     strategy = get_fsdp_strategy(fsdp_plan.fsdp_implementation)
+     fully_shard_fn = strategy.get_unified_fully_shard_fn()
++    retain_hook_owner = enable_lp_all_gather and not strategy.supports_hook_module
+ 
+     gradient_divide_factor = ep_plan.gradient_divide_factor
+     for experts in efsdp_modules:
+         hook_module = find_hook_module(experts, efsdp_hook_modules)
+-        if isinstance(experts, torch.nn.ModuleList):
+-            for expert in experts:
+-                fully_shard_fn(expert, hook_module=hook_module, **config)
+-                set_gradient_divide_factor(expert, gradient_divide_factor)
+-        else:
+-            fully_shard_fn(experts, hook_module=hook_module, **config)
+-            set_gradient_divide_factor(experts, gradient_divide_factor)
++        expert_modules = experts if isinstance(experts, torch.nn.ModuleList) else (experts,)
++        for expert in expert_modules:
++            fully_shard_fn(expert, hook_module=hook_module, **config)
++            if retain_hook_owner and hook_module is not None:
++                # Native hooks stay on the expert, but MXFP8 needs the ancestor's recompute marker.
++                expert._get_fsdp_state().hook_module = ref(hook_module)
++            set_gradient_divide_factor(expert, gradient_divide_factor)
+ 
+     enable_efsdp_prefetch = getattr(ep_plan, "enable_efsdp_prefetch", True)
+     if enable_efsdp_prefetch:
+diff --git a/fsdp_turbo/quantization/cache.py b/fsdp_turbo/quantization/cache.py
+index bfc0940..0244192 100644
+--- a/fsdp_turbo/quantization/cache.py
++++ b/fsdp_turbo/quantization/cache.py
+@@ -18,11 +18,18 @@ weight is not re-quantized every step. The cache is cleared before each
+ optimizer step via ``hook_optimizer_step``.
+ """
+ 
++import threading
+ import types
+ import warnings
+-from typing import Any, Callable
++import weakref
++from collections.abc import Callable, Iterator
++from contextlib import contextmanager
++from dataclasses import dataclass
++from functools import partial
++from typing import Any
+ 
+ import torch
++from torch._subclasses.fake_tensor import FakeTensor
+ 
+ _weight_cache: dict[int, Any] = {}
+ _num_quantized: int = 0
+@@ -92,3 +99,201 @@ def hook_optimizer_step(model, optimizer) -> None:
+ 
+     optimizer.step = types.MethodType(step_with_cache_clear, optimizer)
+     _opt_hooked = True
++
++
++QuantizedWeight = tuple[
++    torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None
++]
++WeightQuantizer = Callable[[torch.Tensor], QuantizedWeight]
++
++
++@dataclass
++class _EngineCacheEntry:
++    source: weakref.ReferenceType[torch.Tensor]
++    quantizer: WeightQuantizer
++    fingerprint: tuple[object, ...]
++    result: QuantizedWeight
++    size_bytes: int
++
++
++class EngineWeightQuantCache:
++    """Reuse read-only quantized weights within one engine call.
++
++    Each instance owns its entries. Keep optimizer updates outside window().
++    Clearing drops references without resizing storage.
++    """
++
++    def __init__(self, *, enabled: bool, max_bytes: int) -> None:
++        if max_bytes <= 0:
++            raise ValueError("max_bytes must be positive")
++        self.enabled = enabled
++        self.max_bytes = max_bytes
++        self._entries: dict[tuple[int, int, torch.device, int | None], _EngineCacheEntry] = {}
++        self._lock = threading.RLock()
++        self._active = False
++        self._window_id = 0
++        self._cached_bytes = 0
++        self._outside_calls = 0
++        self._stats = self._new_stats()
++
++    def _new_stats(self) -> dict[str, int]:
++        return dict.fromkeys(
++            (
++                "lookup_calls", "hits", "misses", "quantizer_calls",
++                "compile_quantizer_calls", "bypass_disabled", "bypass_compile",
++                "bypass_budget", "bypass_unstable_source", "peak_cached_bytes",
++            ),
++            0,
++        )
++
++    @contextmanager
++    def window(self) -> Iterator["EngineWeightQuantCache"]:
++        """Open a non-overlapping, exception-safe cache lifetime."""
++        with self._lock:
++            if self._active:
++                raise RuntimeError("Weight cache windows must not overlap")
++            self.clear()
++            self._stats = self._new_stats()
++            self._window_id += 1
++            self._active = True
++        try:
++            yield self
++        finally:
++            with self._lock:
++                self.clear()
++                self._active = False
++
++    def clear(self) -> None:
++        """Release owned references; external aliases remain valid."""
++        with self._lock:
++            self._entries.clear()
++            self._cached_bytes = 0
++
++    def snapshot(self) -> dict[str, int | bool]:
++        """Return current-window counters and owned-storage usage."""
++        with self._lock:
++            return {
++                **self._stats,
++                "managed": self.enabled,
++                "window_id": self._window_id,
++                "bypass_outside_scope": self._outside_calls,
++                "cached_bytes": self._cached_bytes,
++                "max_bytes": self.max_bytes,
++            }
++
++    def _forget(self, key, source_ref) -> None:
++        with self._lock:
++            entry = self._entries.get(key)
++            if entry is not None and entry.source is source_ref:
++                self._cached_bytes -= entry.size_bytes
++                del self._entries[key]
++
++    def _run_quantizer(self, weight, quantizer, *, compiling=False):
++        result = quantizer(weight)
++        fake_result = any(isinstance(tensor, FakeTensor) for tensor in result if tensor is not None)
++        counter = "compile_quantizer_calls" if compiling or fake_result else "quantizer_calls"
++        self._stats[counter] += 1
++        return result
++
++    def bind_cpu_weight(self, master: torch.Tensor) -> Callable[..., QuantizedWeight]:
++        """Keep the local CPU shard identity when FSDP stages its NPU copy."""
++        return partial(self.quantize, cpu_master=weakref.ref(master))
++
++    def quantize(
++        self,
++        weight: torch.Tensor,
++        quantizer: WeightQuantizer,
++        *,
++        cache_source: torch.Tensor | None = None,
++        cpu_master: weakref.ReferenceType[torch.Tensor] | None = None,
++    ) -> QuantizedWeight:
++        """Reuse the local master weight's quantized pair tuple.
++
++        cache_source must identify the local master, not a temporary cast or
++        all-gather buffer. Unsupported identities bypass caching.
++        """
++        source = weight if cache_source is None else cache_source
++        with self._lock:
++            compiling = (
++                torch.compiler.is_compiling()
++                or isinstance(weight, FakeTensor)
++                or isinstance(source, FakeTensor)
++            )
++            if not self._active:
++                self._outside_calls += 1
++                return self._run_quantizer(weight, quantizer, compiling=compiling)
++            self._stats["lookup_calls"] += 1
++            if compiling:
++                self._stats["bypass_compile"] += 1
++                return self._run_quantizer(weight, quantizer, compiling=True)
++            if not self.enabled:
++                self._stats["bypass_disabled"] += 1
++                return self._run_quantizer(weight, quantizer)
++            # The callback is copied by PreQuantWeight._to_copy. Its
++            # bound CPU tensor outlives the temporary device staging tensor.
++            if cpu_master is not None and source.device.type == "npu":
++                master = cpu_master()
++                if (
++                    master is not None
++                    and master.device.type == "cpu"
++                    and master.shape == source.shape
++                    and master.stride() == source.stride()
++                    and master.dtype == source.dtype
++                ):
++                    source = master
++
++            try:
++                storage_pointer = source.untyped_storage().data_ptr()
++                fingerprint = (
++                    storage_pointer, source.storage_offset(), tuple(source.shape),
++                    tuple(source.stride()), source.dtype, source.device, source._version,
++                    weight.dtype, tuple(weight.shape), tuple(weight.stride()),
++                )
++                if not storage_pointer:
++                    raise RuntimeError("Source has no stable storage")
++            except RuntimeError:
++                self._stats["bypass_unstable_source"] += 1
++                return self._run_quantizer(weight, quantizer)
++
++            # AllGather copy-in can move between streams. Keep each
++            # quantized result on the stream that produced it.
++            stream_id = None
++            if weight.device.type in ("npu", "cuda"):
++                stream_id = torch.get_device_module(weight.device).current_stream(weight.device).stream_id
++            key = (id(source), id(quantizer), weight.device, stream_id)
++            entry = self._entries.get(key)
++            if entry is not None:
++                if (
++                    entry.source() is source
++                    and entry.quantizer is quantizer
++                    and entry.fingerprint == fingerprint
++                ):
++                    self._stats["hits"] += 1
++                    return entry.result
++                self._cached_bytes -= entry.size_bytes
++                del self._entries[key]
++
++            self._stats["misses"] += 1
++            result = self._run_quantizer(weight, quantizer)
++            if any(isinstance(tensor, FakeTensor) for tensor in result if tensor is not None):
++                self._stats["bypass_compile"] += 1
++                return result
++            result = tuple(tensor.detach() if tensor is not None else None for tensor in result)
++            storages = {
++                (tensor.device, tensor.untyped_storage().data_ptr()): tensor.untyped_storage().nbytes()
++                for tensor in result if tensor is not None
++            }
++            size_bytes = sum(storages.values())
++            if self._cached_bytes + size_bytes > self.max_bytes:
++                self._stats["bypass_budget"] += 1
++                return result
++
++            source_ref = weakref.ref(source, lambda ref: self._forget(key, ref))
++            self._entries[key] = _EngineCacheEntry(
++                source_ref, quantizer, fingerprint, result, size_bytes
++            )
++            self._cached_bytes += size_bytes
++            self._stats["peak_cached_bytes"] = max(
++                self._stats["peak_cached_bytes"], self._cached_bytes
++            )
++            return result
+diff --git a/tests/unit/test_engine_weight_cache.py b/tests/unit/test_engine_weight_cache.py
+new file mode 100644
+index 0000000..8be00da
+--- /dev/null
++++ b/tests/unit/test_engine_weight_cache.py
+@@ -0,0 +1,149 @@
++"""CPU contract checks for an engine-owned quantization cache."""
++import gc
++import importlib.util
++from pathlib import Path
++import sys
++import unittest
++import torch
++
++module_path = Path(__file__).resolve().parents[2] / "fsdp_turbo/quantization/cache.py"
++spec = importlib.util.spec_from_file_location("weight_cache_contract_module", module_path)
++module = importlib.util.module_from_spec(spec)
++sys.modules[spec.name] = module
++spec.loader.exec_module(module)
++assert hasattr(module, "EngineWeightQuantCache"), "missing EngineWeightQuantCache lifecycle"
++Cache = module.EngineWeightQuantCache
++
++def quantizer(weight):
++    return weight + 1, torch.ones_like(weight), weight - 1, torch.ones_like(weight)
++
++class CacheContract(unittest.TestCase):
++    def new_cache(self, enabled=True, max_bytes=4096):
++        return Cache(enabled=enabled, max_bytes=max_bytes)
++
++    def test_hit_and_new_window(self):
++        cache = self.new_cache()
++        weight = torch.arange(16.0)
++        with cache.window():
++            first = cache.quantize(weight, quantizer)
++            second = cache.quantize(weight, quantizer)
++            self.assertIs(first[0], second[0])
++            self.assertEqual(cache.snapshot()["hits"], 1)
++            self.assertEqual(cache.snapshot()["quantizer_calls"], 1)
++        self.assertEqual(cache.snapshot()["cached_bytes"], 0)
++        with cache.window():
++            cache.quantize(weight, quantizer)
++            self.assertEqual(cache.snapshot()["hits"], 0)
++            self.assertEqual(cache.snapshot()["misses"], 1)
++
++    def test_disabled_and_outside(self):
++        cache = self.new_cache(enabled=False)
++        weight = torch.ones(8)
++        cache.quantize(weight, quantizer)
++        with cache.window():
++            cache.quantize(weight, quantizer)
++            cache.quantize(weight, quantizer)
++            self.assertEqual(cache.snapshot()["quantizer_calls"], 2)
++            self.assertEqual(cache.snapshot()["hits"], 0)
++            self.assertEqual(cache.snapshot()["cached_bytes"], 0)
++            self.assertEqual(cache.snapshot()["bypass_outside_scope"], 1)
++
++    def test_update_and_layout_invalidation(self):
++        cache = self.new_cache()
++        weight = torch.ones(4, 4)
++        with cache.window():
++            first = cache.quantize(weight, quantizer)
++            weight.add_(2)
++            updated = cache.quantize(weight, quantizer)
++            self.assertFalse(torch.equal(first[0], updated[0]))
++            weight.transpose_(0, 1)
++            cache.quantize(weight, quantizer)
++            self.assertEqual(cache.snapshot()["hits"], 0)
++            self.assertEqual(cache.snapshot()["misses"], 3)
++
++    def test_same_master_with_different_quantizer_input_dtypes(self):
++        cache = self.new_cache()
++        master = torch.arange(8, dtype=torch.float32)
++        with cache.window():
++            bf16_pairs = cache.quantize(master.to(torch.bfloat16), quantizer, cache_source=master)
++            fp32_pairs = cache.quantize(master.clone(), quantizer, cache_source=master)
++            self.assertEqual(bf16_pairs[0].dtype, torch.bfloat16)
++            self.assertEqual(fp32_pairs[0].dtype, torch.float32)
++            self.assertEqual(cache.snapshot()["quantizer_calls"], 2)
++
++    def test_source_identity_and_death(self):
++        cache = self.new_cache()
++        weight = torch.ones(16)
++        with cache.window():
++            cache.quantize(weight, quantizer)
++            view = weight.view_as(weight)
++            cache.quantize(view, quantizer)
++            self.assertEqual(cache.snapshot()["hits"], 0)
++            del view
++            gc.collect()
++            self.assertGreater(cache.snapshot()["cached_bytes"], 0)
++            del weight
++            gc.collect()
++            self.assertEqual(cache.snapshot()["cached_bytes"], 0)
++
++    def test_independent_owners_and_alias_survival(self):
++        actor, ref = self.new_cache(), self.new_cache()
++        weight = torch.ones(8)
++        with actor.window(), ref.window():
++            output = actor.quantize(weight, quantizer)
++            ref_output = ref.quantize(weight, quantizer)
++            storage_size = output[0].untyped_storage().nbytes()
++            actor.clear()
++            self.assertEqual(output[0].untyped_storage().nbytes(), storage_size)
++            self.assertTrue(torch.equal(output[0], weight + 1))
++            self.assertGreater(ref.snapshot()["cached_bytes"], 0)
++            self.assertTrue(torch.equal(ref_output[0], weight + 1))
++
++    def test_budget_and_no_graph_retention(self):
++        cache = self.new_cache(max_bytes=1)
++        weight = torch.ones(8, requires_grad=True)
++        with cache.window():
++            cache.quantize(weight, quantizer)
++            self.assertEqual(cache.snapshot()["bypass_budget"], 1)
++            self.assertEqual(cache.snapshot()["cached_bytes"], 0)
++        cache = self.new_cache()
++        with cache.window():
++            output = cache.quantize(weight, quantizer)
++            self.assertTrue(all(t.grad_fn is None for t in output))
++            self.assertTrue(all(not t.requires_grad for t in output))
++            self.assertLessEqual(cache.snapshot()["peak_cached_bytes"], 4096)
++
++    def test_exception_and_nested_scope(self):
++        cache = self.new_cache()
++        with self.assertRaisesRegex(ValueError, "intentional"):
++            with cache.window():
++                cache.quantize(torch.ones(8), quantizer)
++                raise ValueError("intentional")
++        self.assertEqual(cache.snapshot()["cached_bytes"], 0)
++        with cache.window():
++            with self.assertRaises(RuntimeError):
++                with cache.window():
++                    pass
++
++    def test_fake_tensor_is_never_cached(self):
++        from torch._subclasses.fake_tensor import FakeTensorMode
++        cache = self.new_cache()
++        with FakeTensorMode():
++            weight = torch.ones(8)
++            with cache.window():
++                cache.quantize(weight, quantizer)
++                self.assertEqual(cache.snapshot()["bypass_compile"], 1)
++                self.assertEqual(cache.snapshot()["quantizer_calls"], 0)
++                self.assertEqual(cache.snapshot()["cached_bytes"], 0)
++
++    def test_inference_tensor_without_version_is_bypassed(self):
++        cache = self.new_cache()
++        with torch.inference_mode():
++            weight = torch.ones(8)
++        with cache.window():
++            cache.quantize(weight, quantizer)
++            self.assertEqual(cache.snapshot()["bypass_unstable_source"], 1)
++            self.assertEqual(cache.snapshot()["cached_bytes"], 0)
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)

@@ -1,0 +1,186 @@
+diff --git a/tests/test_qkv_reuse.py b/tests/test_qkv_reuse.py
+new file mode 100644
+index 0000000..1246b13
+--- /dev/null
++++ b/tests/test_qkv_reuse.py
+@@ -0,0 +1,47 @@
++# SPDX-License-Identifier: Apache-2.0
++import importlib.util
++from pathlib import Path
++import unittest
++
++import torch
++
++
++source = Path(__file__).resolve().parents[1] / "torchao_npu/ops/npu/qkv_reuse.py"
++spec = importlib.util.spec_from_file_location("qkv_reuse", source)
++reuse = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(reuse)
++
++
++class Attention(torch.nn.Module):
++    q_proj = k_proj = v_proj = None
++
++    def forward(self, hidden_states, mutate=False):
++        def quantize(x, dtype, alg):
++            return x.clone()
++
++        def project(x, alg=0):
++            return reuse.quantize_qkv(quantize, x, None, alg)
++
++        a = project(hidden_states)
++        if mutate:
++            hidden_states.add_(1)
++        return a, project(hidden_states.view_as(hidden_states)), project(hidden_states, 1), project(hidden_states.clone())
++
++
++class TestReuse(unittest.TestCase):
++    def test_identity_and_lifetime(self):
++        model, x = Attention(), torch.ones(2, 3)
++        with reuse.reuse_qkv_inputs(model):
++            q, k, other_alg, other_storage = model(hidden_states=x)
++            self.assertIs(q, k)
++            self.assertIsNot(q, other_alg)
++            self.assertIsNot(q, other_storage)
++            self.assertIsNot(q, model(x)[0])
++            before, after, *_ = model(x, mutate=True)
++            self.assertTrue(torch.equal(before + 1, after))
++        q, k, *_ = model(x)
++        self.assertIsNot(q, k)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/torchao_npu/features/distributed/pre_quant_weight.py b/torchao_npu/features/distributed/pre_quant_weight.py
+index 8c3a4f2..db1bfb4 100644
+--- a/torchao_npu/features/distributed/pre_quant_weight.py
++++ b/torchao_npu/features/distributed/pre_quant_weight.py
+@@ -266,7 +266,15 @@ class PreQuantWeight(torch.Tensor):
+                 comm_meta.append((orig_numel, orig_dtype, orig_shape))
+             sharded_tensors = tuple(converted)
+ 
+-        metadata = (fwd_usage, bwd_usage, scale_fwd, scale_bwd, comm_meta)
++        local_pair_meta = None
++        if world_size == 1 and fwd_usage and bwd_usage:
++            # The native FSDP2 single-rank copy-out consumes input 0 only.
++            # Pack both weights without converting FP8 values. Scales stay local.
++            local_pair_meta = [(t.nbytes, t.dtype, t.shape) for t in sharded_tensors]
++            raw_weights = [t.contiguous().reshape(-1).view(torch.uint8) for t in sharded_tensors]
++            sharded_tensors = (torch.cat(raw_weights),)
++
++        metadata = (fwd_usage, bwd_usage, scale_fwd, scale_bwd, comm_meta, local_pair_meta)
+ 
+         return sharded_tensors, metadata
+ 
+@@ -278,7 +286,15 @@ class PreQuantWeight(torch.Tensor):
+         *,
+         out: Optional[torch.Tensor] = None,
+     ):
+-        fwd_usage, bwd_usage, local_scale_fwd, local_scale_bwd, comm_meta = metadata
++        fwd_usage, bwd_usage, local_scale_fwd, local_scale_bwd, comm_meta, local_pair_meta = metadata
++        output_storages = all_gather_outputs
++        if local_pair_meta is not None:
++            (packed,) = all_gather_outputs
++            byte_counts = [nbytes for nbytes, _, _ in local_pair_meta]
++            all_gather_outputs = tuple(
++                raw.view(dtype).reshape(shape)
++                for raw, (_, dtype, shape) in zip(packed.split(byte_counts), local_pair_meta)
++            )
+ 
+         # Reverse the bfloat16 reinterpretation done in fsdp_pre_all_gather.
+         if comm_meta is not None:
+@@ -325,7 +341,7 @@ class PreQuantWeight(torch.Tensor):
+                 scale_bwd,
+                 param_dtype,
+             )
+-        return out, all_gather_outputs
++        return out, output_storages if local_pair_meta is not None else all_gather_outputs
+ 
+ 
+ torch.serialization.add_safe_globals([PreQuantWeight])
+diff --git a/torchao_npu/ops/npu/mx_ops.py b/torchao_npu/ops/npu/mx_ops.py
+index b580020..be0d932 100644
+--- a/torchao_npu/ops/npu/mx_ops.py
++++ b/torchao_npu/ops/npu/mx_ops.py
+@@ -27,6 +27,8 @@ from typing import Optional, Union
+ import torch
+ import torch_npu
+ 
++from .qkv_reuse import quantize_qkv
++
+ try:
+     import cann_ops_nn  # noqa: F401  # registers torch.ops.cann_ops_nn
+ except ImportError:  # pragma: no cover - optional CANN extension package
+@@ -112,6 +114,14 @@ def dynamic_mx_quant_with_dual_axis(
+     tensor: torch.Tensor,
+     dst_type: Optional[Union[int, torch.dtype]] = None,
+     scale_alg: Optional[int] = None,
++):
++    return quantize_qkv(_dynamic_mx_quant_with_dual_axis, tensor, dst_type, scale_alg)
++
++
++def _dynamic_mx_quant_with_dual_axis(
++    tensor: torch.Tensor,
++    dst_type: Optional[Union[int, torch.dtype]] = None,
++    scale_alg: Optional[int] = None,
+ ):
+     """Dual-axis (column + row) MX quantization.
+ 
+diff --git a/torchao_npu/ops/npu/qkv_reuse.py b/torchao_npu/ops/npu/qkv_reuse.py
+new file mode 100644
+index 0000000..927911f
+--- /dev/null
++++ b/torchao_npu/ops/npu/qkv_reuse.py
+@@ -0,0 +1,52 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Reuse a dual-axis activation only within one full-attention invocation."""
++from contextlib import ExitStack, contextmanager
++from contextvars import ContextVar
++
++import torch
++
++_scopes = ContextVar("mxfp8_qkv_scopes", default=())
++
++
++def _identity(x):
++    if not isinstance(x, torch.Tensor) or not x.is_contiguous() or not x.numel():
++        return None
++    try:
++        return (x.data_ptr(), x.numel(), x.dtype, x.device, x._version)
++    except RuntimeError:
++        # Inference tensors may have no version counter.
++        return None
++
++
++def quantize_qkv(quantize, tensor, dst_type, scale_alg):
++    scopes = _scopes.get()
++    if not scopes:
++        return quantize(tensor, dst_type, scale_alg)
++    identity, results = scopes[-1]
++    if identity is None or _identity(tensor) != identity:
++        return quantize(tensor, dst_type, scale_alg)
++    key = (tensor.shape, tensor.stride(), dst_type, scale_alg)
++    if key not in results:
++        results[key] = quantize(tensor, dst_type, scale_alg)
++    return results[key]
++
++
++@contextmanager
++def reuse_qkv_inputs(model):
++    def enter(module, args, kwargs):
++        hidden = args[0] if args else kwargs.get("hidden_states")
++        _scopes.set((*_scopes.get(), (_identity(hidden), {})))
++
++    def leave(module, args, output):
++        _scopes.set(_scopes.get()[:-1])
++
++    token = _scopes.set(())
++    try:
++        with ExitStack() as handles:
++            for module in model.modules():
++                if all(hasattr(module, name) for name in ("q_proj", "k_proj", "v_proj")):
++                    handles.callback(module.register_forward_pre_hook(enter, with_kwargs=True).remove)
++                    handles.callback(module.register_forward_hook(leave, always_call=True).remove)
++            yield
++    finally:
++        _scopes.reset(token)

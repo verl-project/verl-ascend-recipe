@@ -1,0 +1,594 @@
+diff --git a/tests/workers/engine/test_ep_local_export.py b/tests/workers/engine/test_ep_local_export.py
+new file mode 100644
+index 0000000..cdfedac
+--- /dev/null
++++ b/tests/workers/engine/test_ep_local_export.py
+@@ -0,0 +1,46 @@
++"""CPU replay of the named expert tensors sent to each rollout endpoint."""
++import importlib.util
++from pathlib import Path
++import unittest
++
++import torch
++
++
++source = Path(__file__).resolve().parents[3] / "verl/workers/engine/fsdp/expert_export.py"
++spec = importlib.util.spec_from_file_location("expert_export", source)
++export = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(export)
++
++
++class ExpertExportTest(unittest.TestCase):
++    def setUp(self):
++        self.endpoints = [f"ipc://worker-{i}" for i in range(8)]
++        self.records = [(ep, list(range(i * 32, (i + 1) * 32))) for i, ep in enumerate(self.endpoints)]
++
++    def test_invalid_layout_uses_full_export(self):
++        for records in [self.records[:-1], self.records[:-1] + self.records[:1],
++                        self.records[:-1] + [(self.endpoints[-1], self.records[0][1])]]:
++            self.assertIsNone(export.validate_layout(records, self.endpoints))
++
++    def test_replay(self):
++        torch.set_num_threads(1)
++        for version in [0, 1]:
++            gate_up = torch.arange(256 * 8 * 4).reshape(256, 8, 4).float() + version
++            down = gate_up[:, :4, :].contiguous()
++            weights = [("dense.weight", torch.tensor([version]))]
++            for layer in range(40):
++                base = f"model.layers.{layer}.mlp.experts"
++                weights.extend([(base + ".gate_up_proj", gate_up), (base + ".down_proj", down)])
++            full = dict(export.unfuse_moe_params(weights, "qwen3_5_moe"))
++            layout = export.validate_layout(self.records[::-1], self.endpoints)
++            for ep in self.endpoints:
++                owned = layout[ep]
++                actual = dict(export.unfuse_moe_params(weights, "qwen3_5_moe", owned))
++                expected = [k for k in full if ".experts." not in k or int(k.split(".experts.")[1].split(".")[0]) in owned]
++                self.assertEqual(list(actual), expected)
++                self.assertEqual(len(actual), 3841)
++                self.assertTrue(all(torch.equal(actual[k], full[k]) for k in expected))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/verl/plugin/platform/platform_npu.py b/verl/plugin/platform/platform_npu.py
+index eb6d492..5aa0bd8 100644
+--- a/verl/plugin/platform/platform_npu.py
++++ b/verl/plugin/platform/platform_npu.py
+@@ -155,6 +155,11 @@ class PlatformNPU(PlatformBase):
+             # use VLLM_ASCEND_TASK_QUEUE_ENABLE to support different TASK_QUEUE_ENABLE mode for
+             # train and rollout on Ascend NPU
+             env_vars["TASK_QUEUE_ENABLE"] = os.environ["VLLM_ASCEND_TASK_QUEUE_ENABLE"]
++        if rollout_hccl_buffsize := os.environ.get("VLLM_ASCEND_HCCL_BUFFSIZE"):
++            env_vars["HCCL_BUFFSIZE"] = rollout_hccl_buffsize
++        # Apply this before vLLM spawns EngineCore so workers do not inherit a narrowed mask.
++        if rollout_cpu_affinity := os.environ.get("VLLM_ASCEND_CPU_AFFINITY_CONF"):
++            env_vars["CPU_AFFINITY_CONF"] = rollout_cpu_affinity
+         return env_vars
+ 
+     # ------------------------------------------------------------------
+diff --git a/verl/workers/config/engine.py b/verl/workers/config/engine.py
+index ea9f05a..2782f25 100644
+--- a/verl/workers/config/engine.py
++++ b/verl/workers/config/engine.py
+@@ -295,12 +295,18 @@ class FSDPEngineConfig(EngineConfig):
+     strategy: str = "fsdp"
+     pad_to_length: bool = False
+     pad_to_length_bucket: int = 1024
++    weight_quant_cache_enabled: bool = False
++    weight_quant_cache_max_bytes: int = 512 * 1024 * 1024
+     turbo_config: dict[str, Any] = field(default_factory=dict)
+     hf_export_mxfp8: bool = False
+ 
+     def __post_init__(self):
+         super().__post_init__()
+         assert self.strategy in ["fsdp", "fsdp2", "fsdp_turbo"], f"strategy {self.strategy} not supported"
++        if self.weight_quant_cache_max_bytes <= 0:
++            raise ValueError("weight_quant_cache_max_bytes must be positive")
++        if self.weight_quant_cache_enabled and self.strategy != "fsdp_turbo":
++            raise ValueError("weight quantization caching requires fsdp_turbo")
+ 
+ 
+ @dataclass
+diff --git a/verl/workers/engine/fsdp/expert_export.py b/verl/workers/engine/fsdp/expert_export.py
+new file mode 100644
+index 0000000..c2f6bd0
+--- /dev/null
++++ b/verl/workers/engine/fsdp/expert_export.py
+@@ -0,0 +1,70 @@
++# Copyright 2024 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++def unfuse_moe_params(weights, model_type: str | None = None, local_expert_ids=None):
++    """Expand Transformers 5 packed MoE expert tensors to vLLM checkpoint keys.
++
++    Transformers 5 stores Qwen-style MoE experts as packed 3D parameters:
++    ``mlp.experts.gate_up_proj`` with shape
++    ``[num_experts, 2 * intermediate_size, hidden_size]`` and
++    ``mlp.experts.down_proj`` with shape
++    ``[num_experts, hidden_size, intermediate_size]``. vLLM's Qwen MoE reload
++    path still accepts the original per-expert checkpoint keys during live
++    weight sync, so stream those keys without materializing a full dict.
++    """
++    for name, tensor in weights:
++        # GPT-OSS checkpoint weights use packed 3D expert tensors directly.
++        # Splitting them into per-expert 2D tensors makes vLLM's GPT-OSS loader
++        # index a 2D tensor as 3D during TP slicing.
++        if model_type == "gpt_oss" and ".mlp.experts." in name and tensor.dim() == 3:
++            yield name, tensor
++            continue
++
++        if name.endswith(".mlp.experts.gate_up_proj") and tensor.dim() == 3:
++            gate, up = tensor.chunk(2, dim=1)
++            base = name.removesuffix(".gate_up_proj")
++            for expert_id in range(tensor.size(0)) if local_expert_ids is None else local_expert_ids:
++                yield f"{base}.{expert_id}.gate_proj.weight", gate[expert_id].contiguous()
++                yield f"{base}.{expert_id}.up_proj.weight", up[expert_id].contiguous()
++            continue
++
++        if name.endswith(".mlp.experts.down_proj") and tensor.dim() == 3:
++            base = name.removesuffix(".down_proj")
++            for expert_id in range(tensor.size(0)) if local_expert_ids is None else local_expert_ids:
++                yield f"{base}.{expert_id}.down_proj.weight", tensor[expert_id].contiguous()
++            continue
++
++        yield name, tensor
++
++
++def validate_layout(records, endpoints):
++    """Accept only one complete, static Qwen EP8 replica."""
++    if not isinstance(records, list) or len(records) != 8 or len(set(endpoints)) != 8:
++        return None
++    layout = {}
++    blocks = set()
++    for record in records:
++        if not isinstance(record, (list, tuple)) or len(record) != 2:
++            return None
++        endpoint, ids = record
++        if not isinstance(endpoint, str) or not isinstance(ids, (list, tuple)) or len(ids) != 32:
++            return None
++        if not all(type(i) is int for i in ids) or ids[0] not in range(0, 256, 32):
++            return None
++        if list(ids) != list(range(ids[0], ids[0] + 32)):
++            return None
++        layout[endpoint] = tuple(ids)
++        blocks.add(ids[0])
++    if set(layout) != set(endpoints) or len(blocks) != 8:
++        return None
++    return layout
+diff --git a/verl/workers/engine/fsdp/expert_pre_h2d.py b/verl/workers/engine/fsdp/expert_pre_h2d.py
+new file mode 100644
+index 0000000..2858614
+--- /dev/null
++++ b/verl/workers/engine/fsdp/expert_pre_h2d.py
+@@ -0,0 +1,132 @@
++# Copyright 2026 Huawei Technologies Co., Ltd.
++# SPDX-License-Identifier: Apache-2.0
++"""Optional cache lookup before native FSDP stages a routed expert on its device.
++
++Requires the recipe patches for FSDPTurbo and torchao-ascend with torch 2.10.
++Only the two expert FSDPParam instances per layer get the specialized property.
++"""
++from functools import partial
++from weakref import ref
++
++import torch
++from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState, compiled_autograd_enabled
++from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam, ShardedState
++from torchao_npu.features.distributed import recompute_phase as phases
++from torchao_npu.features.distributed.pre_quant_weight import PreQuantWeight
++
++
++def _target(param):
++    return param.device.type == "npu" and param.device.index is not None
++
++
++def _cached_pair(cache, local, device, phase):
++    # Match EngineWeightQuantCache.quantize without fabricating a staging tensor.
++    source, quantizer = local._tensor, local._quantizer
++    callback = getattr(local.config, "weight_quant_fn", None)
++    if not isinstance(callback, partial) or callback.func != cache.quantize:
++        return None
++    master = callback.keywords.get("cpu_master")
++    if master is None or master() is not source:
++        return None
++    if source.device.type != "cpu" or source.dtype != torch.float32 or not source.is_contiguous():
++        return None
++    with cache._lock:
++        if not cache.enabled or not cache._active:
++            return None
++        stats = cache._stats
++        stats["expert_early_queries"] = stats.get("expert_early_queries", 0) + 1
++        key = "expert_early_" + phase.value
++        stats[key + "_queries"] = stats.get(key + "_queries", 0) + 1
++        stream = None
++        if device.type != "cpu":
++            stream = torch.get_device_module(device).current_stream(device).stream_id
++        entry = cache._entries.get((id(source), id(quantizer), device, stream))
++        if entry is None or entry.source() is not source or entry.quantizer is not quantizer:
++            return None
++        try:
++            ptr = source.untyped_storage().data_ptr()
++            shape, stride = tuple(source.shape), tuple(source.stride())
++            fingerprint = (ptr, source.storage_offset(), shape, stride, source.dtype,
++                           source.device, source._version, torch.bfloat16, shape, stride)
++        except RuntimeError:
++            return None
++        if not ptr or entry.fingerprint != fingerprint:
++            return None
++        fwd, scale_fwd, bwd, scale_bwd = entry.result
++        backward = phase == phases.MXFP8WeightPhase.BACKWARD
++        weight, scale = (bwd, scale_bwd) if backward else (fwd, scale_fwd)
++        if (weight is None or scale is None or weight.device != device or scale.device != device
++                or weight.shape != source.shape or not weight.is_contiguous()
++                or weight.dtype != torch.float8_e4m3fn or not scale.numel()):
++            return None
++        stats["expert_early_hits"] = stats.get("expert_early_hits", 0) + 1
++        stats[key + "_hits"] = stats.get(key + "_hits", 0) + 1
++        stats["hits"] += 1
++        stats["lookup_calls"] += 1
++        return weight, (not backward, backward, scale_fwd, scale_bwd, None, None)
++
++
++class _ExpertParam(FSDPParam):
++    @property
++    def all_gather_inputs(self):
++        group = self._expert_group()
++        if (group is None or group._training_state not in (TrainingState.FORWARD, TrainingState.PRE_BACKWARD)
++                or not group._reshard_after_forward or not self.offload_to_cpu
++                or self.sharded_state != ShardedState.SHARDED or self.shard_mesh_from_root.size() != 1
++                or torch.compiler.is_compiling() or compiled_autograd_enabled()):
++            return super().all_gather_inputs
++        local = self._sharded_local_tensor
++        cache = self._expert_cache()
++        if (cache is None or not isinstance(local, PreQuantWeight)
++                or local.size() != self.padded_sharded_param_size
++                or getattr(local.config, "quant_mode", None) != "lp_ag"
++                or getattr(local.config, "fsdp_low_precision_all_gather_mode", None) != "on-demand"):
++            return super().all_gather_inputs
++
++        state = self._module_info.module._get_fsdp_state()
++        if getattr(state, "_fsdp_param_group", None) is not group:
++            return super().all_gather_inputs
++        if self._expert_is_ref and group._training_state != TrainingState.FORWARD:
++            return super().all_gather_inputs
++        # Use torchao's own state transitions even on hits. In particular a fresh
++        # forward must reset the prior microbatch's BACKWARD marker.
++        phase = phases.select_recompute_aware_phase(state, local.config, group._training_state)
++        if phase is None and group._training_state == TrainingState.FORWARD:
++            phase = phases.MXFP8WeightPhase.FORWARD
++        if not isinstance(phase, phases.MXFP8WeightPhase):
++            return super().all_gather_inputs
++        hit = _cached_pair(cache, local, self.device, phase)
++        if hit is None:
++            return super().all_gather_inputs
++
++        # Preserve the single-rank pre/post ABI. FSDP still owns its copy-out.
++        weight, metadata = hit
++        self._extensions_data.all_gather_metadata = metadata
++        self._extensions_data.all_gather_input_sizes = [weight.size()]
++        return [weight.view(-1)]
++
++
++def install(model, cache, *, is_ref=False):
++    count = 0
++    for name, module in model.named_modules():
++        if not name.endswith("mlp.experts") or not hasattr(module, "_get_fsdp_state"):
++            continue
++        group = getattr(module._get_fsdp_state(), "_fsdp_param_group", None)
++        if group is None:
++            continue
++        for param in group.fsdp_params:
++            if type(param) is not FSDPParam or not param.offload_to_cpu or not _target(param):
++                continue
++            info = param._module_info
++            if info.module is not module or info.param_name not in ("gate_up_proj", "down_proj"):
++                continue
++            local = param._sharded_local_tensor
++            if (not isinstance(local, PreQuantWeight) or local.ndim != 3
++                    or param.shard_mesh_from_root.size() != 1):
++                continue
++            param._expert_is_ref = is_ref
++            param._expert_cache = ref(cache)
++            param._expert_group = ref(group)
++            param.__class__ = _ExpertParam
++            count += 1
++    return count
+diff --git a/verl/workers/engine/fsdp/fsdp_turbo_impl.py b/verl/workers/engine/fsdp/fsdp_turbo_impl.py
+index f84b89c..1973a63 100644
+--- a/verl/workers/engine/fsdp/fsdp_turbo_impl.py
++++ b/verl/workers/engine/fsdp/fsdp_turbo_impl.py
+@@ -12,9 +12,13 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
+-from contextlib import contextmanager
++import logging
++import os
++from collections.abc import Callable
++from contextlib import ExitStack, contextmanager
+ 
+ import torch
++from tensordict import TensorDict
+ 
+ from verl.utils.fsdp_utils import fsdp2_load_full_state_dict
+ 
+@@ -22,6 +26,9 @@ from ..base import EngineRegistry
+ from .transformer_impl import FSDPEngineWithLMHead
+ 
+ 
++logger = logging.getLogger(__name__)
++
++
+ @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
+ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+     def _init_device_mesh(self):
+@@ -78,9 +85,80 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+             offload_policy = True
+             self._uses_fsdp2_cpu_offload_policy = True
+         fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
++        if self.engine_config.weight_quant_cache_enabled:
++            self._bind_weight_quant_cache(module)
+ 
+         return module
+ 
++    def _bind_weight_quant_cache(self, module) -> None:
++        from copy import copy
++
++        from fsdp_turbo.quantization.cache import EngineWeightQuantCache
++        from torch.distributed.tensor import DTensor
++
++        self._weight_quant_cache = EngineWeightQuantCache(
++            enabled=self.engine_config.weight_quant_cache_enabled,
++            max_bytes=self.engine_config.weight_quant_cache_max_bytes,
++        )
++        copied_configs = {}
++        bound_count = 0
++        offload_bound_count = 0
++        for parameter in module.parameters():
++            local_weight = parameter._local_tensor if isinstance(parameter, DTensor) else parameter
++            config = getattr(local_weight, "config", None)
++            if (
++                config is None
++                or getattr(config, "quant_mode", None) != "lp_ag"
++                or not hasattr(local_weight, "_quantizer")
++            ):
++                continue
++            source = getattr(local_weight, "_tensor", None)
++            if self._weight_quant_cache.enabled and source is not None and source.device.type == "cpu":
++                # The NPU staging wrapper inherits this parameter's config.
++                copied_config = copy(config)
++                copied_config.weight_quant_fn = self._weight_quant_cache.bind_cpu_weight(source)
++                offload_bound_count += 1
++            else:
++                config_id = id(config)
++                if config_id not in copied_configs:
++                    copied_config = copy(config)
++                    copied_config.weight_quant_fn = self._weight_quant_cache.quantize
++                    copied_configs[config_id] = copied_config
++                copied_config = copied_configs[config_id]
++            local_weight.config = copied_config
++            bound_count += 1
++        self._weight_quant_cache_bound_count = bound_count
++        installed = 0
++        if (
++            os.getenv("VERL_MOE_PRE_H2D_CACHE") == "1"
++            and (self.engine_config.forward_only or self.engine_config.offload_policy)
++            and self._weight_quant_cache.enabled
++        ):
++            from .expert_pre_h2d import install
++
++            installed = install(module, self._weight_quant_cache, is_ref=self.engine_config.forward_only)
++        logger.info(
++            "MXFP8 cache bound to %d weights (%d offloaded, %d early expert lookups)",
++            bound_count, offload_bound_count, installed,
++        )
++
++    def forward_backward_batch(
++        self, data: TensorDict, loss_function: Callable | None, forward_only: bool = False
++    ) -> dict[str, object]:
++        """Keep quantized weights within one update, and activations within one attention call."""
++        cache = getattr(self, "_weight_quant_cache", None)
++        with ExitStack() as stack:
++            if cache is not None:
++                stack.enter_context(cache.window())
++            if os.getenv("VERL_MXFP8_QKV_REUSE") == "1" and (not forward_only or self.engine_config.forward_only):
++                from torchao_npu.ops.npu.qkv_reuse import reuse_qkv_inputs
++
++                stack.enter_context(reuse_qkv_inputs(self.module))
++            result = super().forward_backward_batch(data, loss_function, forward_only)
++        if cache is not None:
++            logger.info("MXFP8 cache stats: %s", cache.snapshot())
++        return result
++
+     def _is_ulysses_enabled(self):
+         return self._parallel_state.is_group_enable("ulysses")
+ 
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index c0f3a75..2e59f0b 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -976,7 +976,10 @@ class FSDPEngine(BaseEngine):
+                 )
+                 for name, param in params.items()
+             )
+-            per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
++            per_tensor_param = unfuse_moe_params(
++                per_tensor_param, self.model_config.hf_config.model_type,
++                kwargs.get("local_expert_ids") if quantize_for_rollout else None,
++            )
+ 
+         if (
+             quantize_for_rollout
+diff --git a/verl/workers/engine/fsdp/utils.py b/verl/workers/engine/fsdp/utils.py
+index d40d318..093b8cd 100644
+--- a/verl/workers/engine/fsdp/utils.py
++++ b/verl/workers/engine/fsdp/utils.py
+@@ -17,6 +17,7 @@ import os
+ from torch.distributed.device_mesh import init_device_mesh
+ 
+ from verl.utils.device import get_device_name, is_npu_available
++from verl.workers.engine.fsdp.expert_export import unfuse_moe_params as unfuse_moe_params
+ 
+ logger = logging.getLogger(__file__)
+ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+@@ -85,39 +86,3 @@ def get_sharding_strategy(device_mesh, zero3_enable=True):
+     else:
+         raise NotImplementedError(f"Get device mesh ndim={device_mesh.ndim}, but only support 1 or 2")
+     return sharding_strategy
+-
+-
+-def unfuse_moe_params(weights, model_type: str | None = None):
+-    """Expand Transformers 5 packed MoE expert tensors to vLLM checkpoint keys.
+-
+-    Transformers 5 stores Qwen-style MoE experts as packed 3D parameters:
+-    ``mlp.experts.gate_up_proj`` with shape
+-    ``[num_experts, 2 * intermediate_size, hidden_size]`` and
+-    ``mlp.experts.down_proj`` with shape
+-    ``[num_experts, hidden_size, intermediate_size]``. vLLM's Qwen MoE reload
+-    path still accepts the original per-expert checkpoint keys during live
+-    weight sync, so stream those keys without materializing a full dict.
+-    """
+-    for name, tensor in weights:
+-        # GPT-OSS checkpoint weights use packed 3D expert tensors directly.
+-        # Splitting them into per-expert 2D tensors makes vLLM's GPT-OSS loader
+-        # index a 2D tensor as 3D during TP slicing.
+-        if model_type == "gpt_oss" and ".mlp.experts." in name and tensor.dim() == 3:
+-            yield name, tensor
+-            continue
+-
+-        if name.endswith(".mlp.experts.gate_up_proj") and tensor.dim() == 3:
+-            gate, up = tensor.chunk(2, dim=1)
+-            base = name.removesuffix(".gate_up_proj")
+-            for expert_id in range(tensor.size(0)):
+-                yield f"{base}.{expert_id}.gate_proj.weight", gate[expert_id].contiguous()
+-                yield f"{base}.{expert_id}.up_proj.weight", up[expert_id].contiguous()
+-            continue
+-
+-        if name.endswith(".mlp.experts.down_proj") and tensor.dim() == 3:
+-            base = name.removesuffix(".down_proj")
+-            for expert_id in range(tensor.size(0)):
+-                yield f"{base}.{expert_id}.down_proj.weight", tensor[expert_id].contiguous()
+-            continue
+-
+-        yield name, tensor
+diff --git a/verl/workers/engine_workers.py b/verl/workers/engine_workers.py
+index 767f2de..8a6dc81 100644
+--- a/verl/workers/engine_workers.py
++++ b/verl/workers/engine_workers.py
+@@ -846,8 +846,16 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
+         log_gpu_memory_usage("After resume weights", logger=logger)
+ 
+         # 2. determine if we need a base weight sync (adapter path only)
++        export_kwargs = {}
++        if (
++            os.environ.get("VERL_EP_LOCAL_EXPERT_EXPORT") == "1"
++            and self.config.rollout.name == "vllm"
++            and getattr(self.actor.engine, "_rollout_weight_quantizer", None) is not None
++            and self.actor.engine.model_config.hf_config.model_type == "qwen3_5_moe"
++        ):
++            export_kwargs["local_expert_ids"] = await self.rollout.get_ep_local_export_ids()
+         per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
+-            layered_summon=self.layered_summon, base_sync_done=True
++            layered_summon=self.layered_summon, base_sync_done=True, **export_kwargs
+         )
+ 
+         do_lora_base_sync = False
+diff --git a/verl/workers/rollout/vllm_rollout/utils.py b/verl/workers/rollout/vllm_rollout/utils.py
+index 49c94e1..1a75f03 100644
+--- a/verl/workers/rollout/vllm_rollout/utils.py
++++ b/verl/workers/rollout/vllm_rollout/utils.py
+@@ -425,6 +425,36 @@ class vLLMColocateWorkerExtension:
+                     f"loaded_params: {len(param_updates)}, loaded_buffers: {loaded_buffers}"
+                 )
+ 
++    def get_ep_local_export_layout(self):
++        """Collect receiver ownership before Actor generators enter DTensor collectives."""
++        from vllm.distributed import get_ep_group
++        from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
++
++        group = get_ep_group()
++        if group.world_size != 8:
++            return None
++        record = None
++        modules = [m for m in self.model_runner.get_model().modules() if isinstance(m, RoutedExperts)]
++        config = self.model_runner.vllm_config
++        if (len(modules) == 40 and not config.parallel_config.enable_eplb
++                and not config.speculative_config and not config.lora_config):
++            ids = None
++            for mod in modules:
++                if (mod.dynamic_eplb or mod.moe_config.num_experts != 256
++                        or mod.moe_config.num_logical_experts != 256 or mod.moe_config.tp_size != 1):
++                    break
++                local = mod.expert_map_manager.get_local_expert_ids()
++                if ids is not None and local != ids:
++                    break
++                ids = local
++            else:
++                record = (self._get_zmq_handle(), ids)
++        records = [None] * group.world_size
++        torch.distributed.all_gather_object(records, record, group=group.cpu_group)
++        # The DP client returns results only from the first engine. Each of
++        # those TP workers now has the complete cross-DP layout.
++        return records
++
+     def _get_zmq_handle(self) -> str:
+         """Get ZMQ handle for communication.
+ 
+diff --git a/verl/workers/rollout/vllm_rollout/vllm_rollout.py b/verl/workers/rollout/vllm_rollout/vllm_rollout.py
+index 79a08d5..74cf412 100644
+--- a/verl/workers/rollout/vllm_rollout/vllm_rollout.py
++++ b/verl/workers/rollout/vllm_rollout/vllm_rollout.py
+@@ -26,6 +26,7 @@ When working with Megatron:
+ - After inference, all the parameters that doesn't belong to this pp rank is freed.
+ """
+ 
++import asyncio
+ import logging
+ import os
+ import time
+@@ -192,6 +193,35 @@ class ServerAdapter(BaseRollout):
+         future = self.server_handle.collective_rpc.remote(method, timeout=timeout, args=args, kwargs=kwargs)
+         return future if non_block else await future
+ 
++    async def get_ep_local_export_ids(self):
++        from verl.workers.engine.fsdp.expert_export import validate_layout
++
++        dist = torch.distributed
++        if (dist.get_world_size() != 8 or self.config.expert_parallel_size != 8
++                or (self.config.tensor_model_parallel_size, self.config.data_parallel_size) not in ((4, 2), (2, 4), (1, 8))
++                or self.config.pipeline_model_parallel_size != 1 or self._pd_role is not None):
++            return None
++
++        endpoints = [None] * 8
++        dist.all_gather_object(endpoints, self.zmq_handle)
++        result = [None, None]
++        if dist.get_rank() == 0:
++            try:
++                reports = await asyncio.wait_for(
++                    self._execute_method("get_ep_local_export_layout", timeout=60), timeout=75
++                )
++                if reports:
++                    result[0] = validate_layout(reports[0], endpoints)
++                if result[0] is None:
++                    logger.warning("EP-local export: incomplete or unsupported ownership; sending full expert weights")
++            except Exception as exc:
++                result[1] = f"{type(exc).__name__}: {exc}"
++        dist.broadcast_object_list(result, src=0)
++        layout, error = result
++        if error is not None:
++            raise RuntimeError(f"EP-local export layout query failed on rank 0: {error}")
++        return None if layout is None else layout[self.zmq_handle]
++
+     async def resume(self, tags: list[str]):
+         """Resume rollout weights or kv cache in GPU memory.
+ 
