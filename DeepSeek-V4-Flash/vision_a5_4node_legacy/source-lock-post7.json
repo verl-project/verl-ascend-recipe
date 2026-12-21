@@ -36,11 +36,11 @@
     "Megatron-Bridge": {
       "repository": "https://github.com/NVIDIA-NeMo/Megatron-Bridge.git",
       "commit": "fcbb6031103d0ca845c1a54d4fee55ecfcca17b6",
-      "expected_candidate_tree": "8cee89b0668399f19240a0bceae59d1f0142983e",
+      "expected_candidate_tree": "d2e7e38094ae6d69d07028881cc17c3a0575595f",
       "candidate_patch_series": [
         "Megatron-Bridge.patch"
       ],
-      "candidate_patch_series_sha256": "eceb9d7773376ec61d9ab53ab7ccb8a058ab31787cc7756c6173990726c22f9a"
+      "candidate_patch_series_sha256": "6f8f6a88c4531008179bcce9e464c978ccc1788f46a0c9c688d0abe8ec330035"
     },
     "Megatron-LM": {
       "repository": "https://github.com/NVIDIA/Megatron-LM.git",

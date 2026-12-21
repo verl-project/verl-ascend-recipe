@@ -22,47 +22,6 @@ index c0b37a63a04e876a7e6108cc9db4391d0997b78a..6104d773ec18a92e6b479ff12d08c77f
                  if self._detected_type is None:
                      # PP group likely has 1 member - skipping.
                      return {}
-diff --git a/src/megatron/bridge/models/hf_pretrained/state.py b/src/megatron/bridge/models/hf_pretrained/state.py
-index 58ff80cf62c5b907373c986922860f1af903994d..7f6dd9b44b7654bd8e12312575269a8a19bc1501 100644
---- a/src/megatron/bridge/models/hf_pretrained/state.py
-+++ b/src/megatron/bridge/models/hf_pretrained/state.py
-@@ -813,6 +813,36 @@ class SafeTensorsStateSource(StateSource):
-                     all_saved_keys.update(keys_for_file)
-                     del files_to_save[filename]
- 
-+        # fallback: fill keys the generator never yielded
-+        # (bias_vl / indexer.compressor.* / mtp.* — weights the Megatron model
-+        # does not carry) with the ORIGINAL checkpoint values, so every shard is
-+        # complete and no trained tensor is dropped together with a skipped shard.
-+        if files_to_save:
-+            _missing = set()
-+            for _keys in files_to_save.values():
-+                _missing |= (_keys - all_yielded_keys)
-+            _missing -= all_saved_keys
-+            _orig = {}
-+            if _missing:
-+                _loader = getattr(self, "load_tensors", None)
-+                if _loader is not None:
-+                    try:
-+                        _orig = _loader(sorted(_missing))
-+                    except Exception as _exc:  # noqa: BLE001
-+                        print("Warning: fallback load of %d unyielded keys failed: %s" % (len(_missing), _exc))
-+            if _orig:
-+                print("Info: filled %d unyielded tensors with original checkpoint values" % len(_orig))
-+                buffered_tensors.update(_orig)
-+            for filename in list(files_to_save.keys()):
-+                keys_for_file = files_to_save[filename]
-+                if keys_for_file.issubset(buffered_tensors.keys()):
-+                    tensors_to_save = {key: buffered_tensors[key] for key in keys_for_file}
-+                    save_file(tensors_to_save, output_path / filename)
-+                    for key in keys_for_file:
-+                        del buffered_tensors[key]
-+                    all_saved_keys.update(keys_for_file)
-+                    del files_to_save[filename]
-+
-         # --- Final Reporting ---
-         if files_to_save:
-             if strict:
 diff --git a/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py b/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py
 index 811d0b60501bfd71ffb5e4b2ea9a34f97c02ebfe..c9cefa195c464c283265525d486ff08c8a6947cc 100644
 --- a/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py
