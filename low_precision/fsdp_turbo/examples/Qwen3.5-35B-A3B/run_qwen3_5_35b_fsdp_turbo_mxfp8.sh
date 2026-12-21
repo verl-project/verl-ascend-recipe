@@ -242,7 +242,6 @@ ROLLOUT=(
     actor_rollout_ref.rollout.free_cache_engine=True
     actor_rollout_ref.rollout.enforce_eager=False
     actor_rollout_ref.rollout.enable_prefix_caching=False
-    actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=6144
     +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_mode="FULL_DECODE_ONLY"
     +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes="[4,8,12,16,24,32,48,56,64]"
 )
@@ -264,14 +263,15 @@ TRAINER=(
     trainer.nnodes=${NNODES}
     trainer.balance_batch=False
     trainer.resume_from_path=checkpoints/
-    trainer.val_before_train=True
+    "trainer.val_before_train=${VAL_BEFORE_TRAIN:-True}"
     trainer.save_freq=-1
-    trainer.test_freq=10
+    "trainer.test_freq=${TEST_FREQ:-10}"
     trainer.total_epochs=100
 )
 
 case "${DEVICE}" in
     gpu)
+        ROLLOUT+=(actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=6144)
         ;;
     npu)
         ROLLOUT+=(

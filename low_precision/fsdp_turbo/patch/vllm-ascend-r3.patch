@@ -1,0 +1,39 @@
+diff --git a/vllm_ascend/patch/worker/patch_routed_experts_capture.py b/vllm_ascend/patch/worker/patch_routed_experts_capture.py
+--- a/vllm_ascend/patch/worker/patch_routed_experts_capture.py
++++ b/vllm_ascend/patch/worker/patch_routed_experts_capture.py
+@@ -36,5 +36,5 @@
+     """Capture expert routing decisions for a specific layer.
+
+-    Under data parallelism, ``topk_ids`` may have four different batch
++    Under data parallelism, ``topk_ids`` may have five different batch
+     layouts depending on where the DP combine happens and whether
+     Sequence Parallelism (SP) is active for the MoE layer:
+@@ -45,4 +45,6 @@
+         happens inside ``quant_method.apply``; ``select_experts`` only
+         ever sees this rank's tokens, so we take the whole tensor.
++      - TP1 MC2 may append padding to this rank's router logits up to
++        the DP maximum. Only the local prefix represents real tokens.
+       - ``n == total_with_padding`` (padded all-gather path): tokens are
+         padded to max_tokens before all-gather across DP group; each
+@@ -100,4 +102,21 @@
+             start_loc = 0
+             end_loc = token_num_per_dp
++        elif (
++            self.tp_size == 1
++            and n == max_tokens
++            and n > token_num_per_dp
++            and _EXTRA_CTX.moe_comm_type in (MoECommType.MC2, MoECommType.FUSED_MC2)
++            and _EXTRA_CTX.padded_num_tokens == n
++        ):
++            # PrepareAndFinalizeWithMC2.prepare right-pads the local logits.
++            # No DP offset or TP gather applies to this tensor.
++            start_loc = 0
++            end_loc = token_num_per_dp
++            if not getattr(self, "_reported_local_pad", False):
++                logger.warning(
++                    "R3_LOCAL_PAD rank=%d layer=%d comm=%s rows=%d local=%d total=%d",
++                    self.dp_rank, layer_id, _EXTRA_CTX.moe_comm_type, n, token_num_per_dp, total,
++                )
++                self._reported_local_pad = True
+         elif n == total_with_padding:
+             # NOTE(Ronald1995): When all DP ranks have equal token counts,
