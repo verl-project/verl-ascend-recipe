@@ -1,0 +1,1151 @@
+diff --git a/verl/experimental/agent_loop/agent_loop.py b/verl/experimental/agent_loop/agent_loop.py
+--- a/verl/experimental/agent_loop/agent_loop.py
++++ b/verl/experimental/agent_loop/agent_loop.py
+@@ -981,7 +981,9 @@
+                 continue
+             collapsed_ids.append(token_id)
+             prev_id = token_id
+-        current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
++        # Flash requires the delimited media token when the actor rebuilds the features.
++        is_flash = self.processor.__class__.__name__ == "HYV4FlashProcessor"
++        current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=not is_flash)
+ 
+         multi_modal_inputs = build_multimodal_processor_inputs(
+             self.processor,
+diff --git a/verl/utils/tokenizer/tokenizer.py b/verl/utils/tokenizer/tokenizer.py
+--- a/verl/utils/tokenizer/tokenizer.py
++++ b/verl/utils/tokenizer/tokenizer.py
+@@ -228,6 +228,10 @@
+                 model_class = Glm46VModel
+             case "MllamaProcessor":
+                 pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
++            case "HYV4FlashProcessor":
++                # The Flash actor and vLLM each construct their own multimodal positions
++                # from the final prompt/response tokens and image grids.
++                pass
+             case "Gemma4Processor":
+                 # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
+                 # per-image-token check (which Qwen's processor lacks).
+diff --git a/verl/workers/engine/fsdp/fsdp_turbo_impl.py b/verl/workers/engine/fsdp/fsdp_turbo_impl.py
+--- a/verl/workers/engine/fsdp/fsdp_turbo_impl.py
++++ b/verl/workers/engine/fsdp/fsdp_turbo_impl.py
+@@ -13,17 +13,105 @@
+ # limitations under the License.
+ 
+ from contextlib import contextmanager
++import copy
++import json
++from pathlib import Path
+ 
+ import torch
+-
++import torch.distributed as dist
++
++from verl.utils.device import get_device_id, get_device_name
+ from verl.utils.fsdp_utils import fsdp2_load_full_state_dict
+ 
+ from ..base import EngineRegistry
+ from .transformer_impl import FSDPEngineWithLMHead
+ 
+ 
++def can_chunk_gather_shard0(tensor: torch.Tensor) -> bool:
++    """Return whether a 1D Shard(0) DTensor can stream via chunked `all_gather_into_tensor`."""
++    from torch.distributed.tensor import DTensor, Shard
++
++    return (
++        isinstance(tensor, DTensor)
++        and tensor.device_mesh.ndim == 1
++        and len(tensor.placements) == 1
++        and isinstance(tensor.placements[0], Shard)
++        and tensor.placements[0].dim == 0
++        and tensor.device_mesh.size() > 1
++        and tensor.ndim >= 1
++    )
++
++
++def gather_shard0_dtensor_cpu(
++    dt,
++    runtime_dev: torch.device,
++    chunk_bytes: int = 1024 * 1024 * 1024,
++) -> torch.Tensor:
++    """Gather a large 1D Shard(0) DTensor (even or uneven) onto CPU via bounded-HBM device chunks."""
++    mesh = dt.device_mesh
++    world = mesh.size()
++    total_rows = int(dt.shape[0])
++    out_cpu = torch.empty(tuple(dt.shape), dtype=dt.dtype, device="cpu")
++    if total_rows == 0:
++        return out_cpu
++    padded_rows = (total_rows + world - 1) // world
++    local_t = dt.to_local().detach()
++    local_rows = int(local_t.shape[0])
++    row_shape_rest = tuple(dt.shape[1:])
++    elems_per_row = 1
++    for d in row_shape_rest:
++        elems_per_row *= int(d)
++    row_bytes = max(1, elems_per_row * dt.element_size())
++    chunk_rows = max(1, (chunk_bytes // world) // row_bytes)
++    pg = mesh.get_group()
++    local_cpu = local_t.cpu() if local_t.device.type != "cpu" else local_t
++    if not local_cpu.is_contiguous():
++        local_cpu = local_cpu.contiguous()
++    for start in range(0, padded_rows, chunk_rows):
++        end = min(start + chunk_rows, padded_rows)
++        n = end - start
++        valid_n = max(0, min(local_rows - start, n))
++        if valid_n == n:
++            send_dev = local_cpu.narrow(0, start, n).to(runtime_dev, non_blocking=False)
++        else:
++            send_dev = torch.zeros((n, *row_shape_rest), dtype=dt.dtype, device=runtime_dev)
++            if valid_n > 0:
++                send_dev[:valid_n].copy_(local_cpu.narrow(0, start, valid_n), non_blocking=False)
++        recv_dev = torch.empty((world * n, *row_shape_rest), dtype=dt.dtype, device=runtime_dev)
++        dist.all_gather_into_tensor(recv_dev, send_dev, group=pg)
++        recv_cpu = recv_dev.cpu().view(world, n, *row_shape_rest)
++        del send_dev, recv_dev
++        for r in range(world):
++            r_global_start = r * padded_rows + start
++            r_global_end = min(total_rows, (r + 1) * padded_rows)
++            copy_n = max(0, min(r_global_end - r_global_start, n))
++            if copy_n > 0:
++                out_cpu.narrow(0, r_global_start, copy_n).copy_(recv_cpu[r, :copy_n])
++        del recv_cpu
++    if hasattr(torch, "npu") and torch.npu.is_available():
++        torch.npu.empty_cache()
++    return out_cpu
++
++
+ @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
+ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
++    def _is_hy4_flash(self) -> bool:
++        hf_config = getattr(self.model_config, "hf_config", None)
++        return getattr(hf_config, "model_type", None) in ("hy_v4_flash", "hy_v4_flash_text")
++
++    def _runtime_device(self):
++        dev_name = get_device_name()
++        if dev_name == "cpu":
++            return torch.device("cpu")
++        if hasattr(self, "_parallel_state"):
++            try:
++                mesh = self._parallel_state.get_device_mesh("dp_fsdp")
++                if mesh.device_type == "cpu":
++                    return torch.device("cpu")
++            except Exception:
++                pass
++        return get_device_id()
++
+     def _init_device_mesh(self):
+         super()._init_device_mesh()
+         self._init_turbo_config()
+@@ -34,8 +122,13 @@
+         from fsdp_turbo.utils.device import set_accelerator_compatible
+ 
+         set_accelerator_compatible()
+-        self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, self.engine_config.turbo_config)
+-        self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
++        raw_cfg = copy.deepcopy(self.engine_config.turbo_config or {})
++        self._hy4_kwargs = dict(raw_cfg.pop("hy4_kwargs", {}) or {})
++        if self._is_hy4_flash():
++            self._configure_hy4_parallelism(raw_cfg)
++
++        self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, raw_cfg)
++        self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = bool(
+             self.engine_config.offload_policy or self.engine_config.forward_only
+         )
+         init_parallel_state(self.fsdp_turbo_config)
+@@ -43,7 +136,67 @@
+         if self._is_ulysses_enabled():
+             self._process_ulysses_config()
+ 
++    def _configure_hy4_parallelism(self, raw_cfg):
++        if self._hy4_kwargs.get("strip_vision", False) or getattr(self.model_config, "lora_rank", 0):
++            raise ValueError("This Hy4 Flash actor requires the full vision tower and uses no LoRA adapters.")
++        distributed = raw_cfg.setdefault("distributed", {})
++        fsdp_plan = distributed.setdefault("fsdp_plan", {})
++        fsdp_plan.setdefault(
++            "apply_modules",
++            {
++                "model.language_model.layers.{*}": {"reshard_after_forward": True},
++                "model.vision_tower": {"reshard_after_forward": True},
++                "model.language_model.embed_tokens": {"reshard_after_forward": True},
++                "lm_head": {"reshard_after_forward": True},
++            },
++        )
++        fsdp_plan.setdefault("hook_modules", ["model.language_model.layers.{*}", "model.vision_tower"])
++        fsdp_plan["cast_forward_inputs"] = False
++        fsdp_plan["output_dtype"] = None
++
++        experts = ["model.language_model.layers.{*}.mlp.experts"]
++        ep_plan = distributed.setdefault("ep_plan", {})
++        ep_plan.setdefault("apply_modules", experts)
++        ep_plan.setdefault("apply_efsdp_modules", experts)
++        ep_plan.setdefault("dispatcher", "all2all")
++        ep_plan.setdefault("use_fused_ops", True)
++        ep_plan["use_swiglu"] = False
++
++        text_config = self.model_config.hf_config.text_config
++        self._hy4_host_engram = bool(text_config.engram_layer_ids and self._hy4_kwargs.get("freeze_engram", True))
++        self._hy4_train_host_engram = bool(self._hy4_kwargs.get("train_host_engram", False))
++        self._hy4_host_engram = self._hy4_host_engram or self._hy4_train_host_engram
++        if self._hy4_host_engram:
++            if distributed.get("expert_parallel_size", 1) <= 1:
++                raise ValueError("Frozen Hy4 Flash Host Engram requires an expert_parallel_size larger than one.")
++            raw_cfg.setdefault("model", {})["engram_storage_backend"] = "host_offload"
++
+     def _build_module(self):
++        if self._is_hy4_flash():
++            from fsdp_turbo.models.hunyuan.hy4_flash import build_hy4_flash_model
++            from fsdp_turbo.utils.model import set_attn_implementation
++
++            config = self.model_config.hf_config
++            set_attn_implementation(config, "eager")
++            config.text_config.use_cache = False
++            self._is_lora = False
++            module = build_hy4_flash_model(
++                config,
++                parameter_dtype=torch.bfloat16,
++                engram_storage_backend="host_offload" if self._hy4_host_engram else "device",
++                initialize_host_weights=False,
++            )
++            if self._hy4_kwargs.get("freeze_vision", True):
++                module.model.vision_tower.requires_grad_(False)
++            for layer in module.model.language_model.layers:
++                if getattr(layer.mlp, "experts", None) is not None and self._hy4_kwargs.get(
++                    "freeze_routed_experts", True
++                ):
++                    layer.mlp.experts.requires_grad_(False)
++            if self.model_config.enable_gradient_checkpointing:
++                module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
++            return module
++
+         from fsdp_turbo.models.utils import get_model_by_name
+         from fsdp_turbo.utils.model import set_fused_overrides
+ 
+@@ -69,6 +222,42 @@
+     def _build_fsdp_module(self, module):
+         from fsdp_turbo.fsdp_turbo import FSDPTurbo
+ 
++        if self._is_hy4_flash():
++            from fsdp_turbo.models.hunyuan.hy4_flash import (
++                initialize_hy4_flash_model,
++                initialize_hy4_flash_runtime,
++            )
++            from fsdp_turbo.models.hunyuan.hy4_flash.engram import iter_host_engram_tables
++            from fsdp_turbo.models.hunyuan.hy4_flash.state_dict_adapter import load_hy4_flash_weights
++
++            self._autocast_dtype = torch.bfloat16
++            self.scaler = None
++            module = FSDPTurbo(self.fsdp_turbo_config, module).model
++            if self._hy4_kwargs.get("freeze_routed_experts", True):
++                # EP installs new Parameter wrappers on the expert mesh.
++                for layer in module.model.language_model.layers:
++                    if getattr(layer.mlp, "experts", None) is not None:
++                        layer.mlp.experts.requires_grad_(False)
++            offload_policy = self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload
++            if offload_policy:
++                self._is_offload_param = False
++                self._is_offload_optimizer = False
++                self._uses_fsdp2_cpu_offload_policy = True
++
++            compute_device = torch.device(get_device_name(), get_device_id())
++            storage_device = torch.device("cpu") if offload_policy else compute_device
++            self._hy4_host_tables = iter_host_engram_tables(module)
++            for table in self._hy4_host_tables.values():
++                # The pre-FSDP hook creates owner-local storage and a separate autograd trigger.
++                table.weight.requires_grad_(False)
++                table._keepalive.requires_grad_(self._hy4_train_host_engram and not self.engine_config.forward_only)
++            initialize_hy4_flash_model(
++                module, device=storage_device, initialize_weights=False, buffer_device=compute_device
++            )
++            load_hy4_flash_weights(module, self.model_config.local_path)
++            initialize_hy4_flash_runtime(module, compute_device)
++            return module
++
+         full_state = module.state_dict()
+         module = FSDPTurbo(self.fsdp_turbo_config, module).model
+         offload_policy = None
+@@ -81,6 +270,18 @@
+ 
+         return module
+ 
++    def _build_optimizer(self, module):
++        if self._is_hy4_flash():
++            from verl.workers.config.optimizer import build_optimizer
++
++            trainable_params = [p for p in module.parameters() if p.requires_grad]
++            if self._hy4_train_host_engram:
++                from .hy4_grpo import HostEngramGRPO
++
++                self._hy4_grpo = HostEngramGRPO(self._hy4_host_tables, self._runtime_device())
++            return build_optimizer(trainable_params, self.optimizer_config)
++        return super()._build_optimizer(module)
++
+     def _is_ulysses_enabled(self):
+         return self._parallel_state.is_group_enable("ulysses")
+ 
+@@ -125,6 +326,102 @@
+         # FSDP-Turbo owns gradient synchronization.
+         yield
+ 
++    def prepare_model_inputs(self, micro_batch):
++        model_inputs, output_args = super().prepare_model_inputs(micro_batch=micro_batch)
++        if self._is_hy4_flash() and any(model_inputs.get(key) is not None for key in ("image_grid_thw", "video_grid_thw")):
++            config = self.model_config.hf_config
++            input_ids = model_inputs["input_ids"]
++            token_types = torch.zeros_like(input_ids, dtype=torch.int32)
++            for token_id, modality in ((config.image_token_id, 1), (config.video_token_id, 2)):
++                if token_id is not None:
++                    token_types.masked_fill_(input_ids == token_id, modality)
++            model_inputs["mm_token_type_ids"] = token_types
++            # HY4 derives its own three-axis positions and Engram boundaries from these inputs.
++            model_inputs.pop("position_ids", None)
++            model_inputs.pop("images_seqlens", None)
++        return model_inputs, output_args
++
++    def _hy4_checkpoint_key_map(self, state):
++        from transformers.conversion_mapping import get_checkpoint_conversion_mapping
++
++        index = Path(self.model_config.local_path) / "model.safetensors.index.json"
++        if not index.is_file():
++            from safetensors import safe_open
++
++            shard_name = "model.safetensors"
++            with safe_open(str(index.parent / shard_name), framework="pt", device="cpu") as shard:
++                checkpoint_keys = dict.fromkeys(shard.keys(), shard_name)
++        else:
++            with index.open(encoding="utf-8") as handle:
++                checkpoint_keys = json.load(handle)["weight_map"]
++
++        renamings = get_checkpoint_conversion_mapping("hy_v4_flash")
++        published = {}
++        for source_key, shard in checkpoint_keys.items():
++            native_key = source_key
++            if native_key not in state:
++                for rule in renamings:
++                    native_key, _ = rule.rename_source_key(native_key)
++            if native_key in state:
++                if native_key in published:
++                    raise ValueError(f"Duplicate published Hy4 Flash checkpoint aliases for {native_key}")
++                published[native_key] = (source_key, shard)
++        return published
++
++    def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
++        if not self._is_hy4_flash():
++            return super().get_per_tensor_param(layered_summon=layered_summon, base_sync_done=base_sync_done, **kwargs)
++
++        from safetensors import safe_open
++        from torch.distributed.tensor import DTensor
++
++        runtime_dev = self._runtime_device()
++        include_frozen = kwargs.get("include_frozen")
++        if include_frozen is None:
++            include_frozen = not base_sync_done or not self._hy4_kwargs.get("skip_frozen_on_resync", True)
++
++        state = self.module.state_dict(keep_vars=True)
++        published = self._hy4_checkpoint_key_map(state)
++        host_weight_names = {f"{name}.weight" for name in self._hy4_host_tables}
++
++        def export():
++            grpo = getattr(self, "_hy4_grpo", None)
++            for native_key, (published_key, shard_name) in published.items():
++                tensor = state[native_key]
++                if grpo is not None:
++                    if native_key in host_weight_names:
++                        yield from grpo.export(published_key, native_key.removesuffix(".weight"))
++                        continue
++                    if not grpo.steps and ".mlp.experts." in native_key:
++                        # Compare both converted layouts with cold vLLM on one actual MoE layer.
++                        if not published_key.startswith("model.layers.1.mlp.experts."):
++                            continue
++                        published_key += ".grpo_cold"
++                if not include_frozen and not tensor.requires_grad:
++                    continue
++                if native_key in host_weight_names:
++                    # Frozen host tables are byte-identical to the cold weights. They have no global DTensor view.
++                    with safe_open(
++                        str(Path(self.model_config.local_path) / shard_name), framework="pt", device="cpu"
++                    ) as shard:
++                        yield published_key, shard.get_tensor(published_key)
++                elif isinstance(tensor, DTensor):
++                    nbytes = tensor.numel() * tensor.element_size()
++                    if nbytes >= (1 << 30) and str(runtime_dev) != "cpu" and can_chunk_gather_shard0(tensor):
++                        block = 128 << 20 if grpo is not None else 1 << 30
++                        yield published_key, gather_shard0_dtensor_cpu(tensor, runtime_dev, chunk_bytes=block)
++                    else:
++                        yield published_key, tensor.detach().to(runtime_dev, non_blocking=True).full_tensor()
++                else:
++                    yield published_key, tensor.detach().clone()
++
++        return export(), None
++
++    def optimizer_zero_grad(self):
++        super().optimizer_zero_grad()
++        if hasattr(self, "_hy4_grpo"):
++            self._hy4_grpo.optimizer.zero_grad()
++
+     def optimizer_step(self):
+         """
+         Clip gradients, skip update if non-finite, and step optimizer.
+@@ -133,6 +430,8 @@
+             grad_norm (float): Norm of gradients before clipping.
+         """
+         assert self.optimizer_config.clip_grad is not None
++        if hasattr(self, "_hy4_grpo"):
++            return self._hy4_grpo.step(self.module, self.optimizer, self.optimizer_config.clip_grad)
+ 
+         # getattr fallback: some subclasses (e.g. VeOmniEngine) bypass FSDPEngine.__init__.
+         scaler = getattr(self, "scaler", None)
+diff --git a/verl/workers/engine/fsdp/hy4_grpo.py b/verl/workers/engine/fsdp/hy4_grpo.py
+new file mode 100644
+--- /dev/null
++++ b/verl/workers/engine/fsdp/hy4_grpo.py
+@@ -0,0 +1,102 @@
++"""CPU Engram updates and bounded sparse rollout sync for Hy4 Flash GRPO."""
++import math
++
++import torch
++import torch.distributed as dist
++from torch.distributed.tensor import DTensor
++
++from fsdp_turbo.models.hunyuan.hy4_flash.engram_optimizer import Hy4FlashHostEngramAdamW
++from fsdp_turbo.training.clip_grads import clip_grad_by_norm, compute_grad_norm
++
++
++class HostEngramGRPO:
++    def __init__(self, tables, device):
++        if not tables:
++            raise ValueError("GRPO with Host Engram requires initialized tables")
++        self.tables = tables
++        self.device = device
++        self.optimizer = Hy4FlashHostEngramAdamW(
++            tables, lr=3e-4, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0
++        )
++        self.pending_rows = {name: torch.empty(0, dtype=torch.long) for name in tables}
++        self.steps = 0
++
++    @torch.no_grad()
++    def step(self, model, optimizer, clip_norm):
++        gradients = {name: table.row_gradients() for name, table in self.tables.items()}
++        squared_rows = torch.tensor(
++            sum(float(values.square().sum()) for _, values in gradients.values()), device=self.device
++        )
++        dist.all_reduce(squared_rows)
++        dense_params = list(model.parameters())
++        grad_norm = math.hypot(compute_grad_norm(dense_params), math.sqrt(squared_rows.item()))
++        if not math.isfinite(grad_norm):
++            raise RuntimeError(f"Non-finite GRPO gradient norm: {grad_norm}")
++        clip_grad_by_norm(dense_params, clip_norm, grad_norm)
++        scale = min(1.0, clip_norm / (grad_norm + 1e-6))
++        for _, values in gradients.values():
++            values.mul_(scale)
++
++        probes = {}
++        for group, marker in (("routed", ".mlp.experts."), ("vision", ".vision_tower.")):
++            params = [p for name, p in model.named_parameters() if marker in name]
++            if not params or any(not p.requires_grad for p in params):
++                raise RuntimeError(f"Frozen or absent GRPO parameter group {group}")
++            probe_list = []
++            for param in params:
++                local = param.to_local() if isinstance(param, DTensor) else param
++                if local.numel() and local.is_contiguous():
++                    flat = local.detach().view(-1)
++                    view = flat[::max(1, flat.numel() // 8192)][:8192]
++                    probe_list.append((view, view.clone()))
++            probes[group] = (sum(p.grad is not None for p in params), probe_list)
++
++        optimizer.step()
++        self.optimizer.step()
++        self.steps += 1
++        for name, (ids, values) in gradients.items():
++            if ids.numel():
++                self.pending_rows[name] = torch.cat((self.pending_rows[name], ids)).unique(sorted=True)
++
++        audit = []
++        for grad_count, samples in probes.values():
++            audit.extend((grad_count, sum(int((now != before).sum()) for now, before in samples)))
++        audit.append(sum(self.optimizer.last_updated_rows.values()))
++        all_ranks = torch.tensor(audit, dtype=torch.int32, device=self.device)
++        dist.all_reduce(all_ranks)
++        if dist.get_rank() == 0:
++            print(
++                f"HY4 GRPO optimizer={self.steps} grad_norm={grad_norm:.8g} "
++                f"routed_grad_tensors/routed_changed/vision_grad_tensors/vision_changed/engram_changed="
++                f"{all_ranks.tolist()} engram_rank0={self.optimizer.last_max_abs_updates}",
++                flush=True,
++            )
++        return grad_norm
++
++    def export(self, published_key, name):
++        if not self.steps:
++            return
++        table = self.tables[name]
++        rows = self.pending_rows[name]
++        world = dist.get_world_size()
++        count = torch.tensor([rows.numel()], device=self.device, dtype=torch.int32)
++        counts = torch.empty(world, device=self.device, dtype=count.dtype)
++        dist.all_gather_into_tensor(counts, count)
++        for start in range(0, int(counts.max()), 2048):
++            chunk = rows[start:start + 2048]
++            global_ids = torch.full((2048,), -1, dtype=torch.int64, device=self.device)
++            vectors = torch.zeros((2048, table.embedding_dim), dtype=table.weight.dtype, device=self.device)
++            global_ids[:chunk.numel()].copy_(chunk + table.row_start)
++            vectors[:chunk.numel()].copy_(table.weight.detach().index_select(0, chunk))
++            gathered_ids = torch.empty(world * 2048, dtype=global_ids.dtype, device=self.device)
++            gathered_vectors = torch.empty(
++                (world * 2048, table.embedding_dim), dtype=vectors.dtype, device=self.device
++            )
++            dist.all_gather_into_tensor(gathered_ids, global_ids)
++            dist.all_gather_into_tensor(gathered_vectors, vectors)
++            gathered_ids = gathered_ids.cpu()
++            gathered_vectors = gathered_vectors.cpu()
++            valid = gathered_ids >= 0
++            key = f"{published_key}.grpo_rows.{start}"
++            yield f"{key}.ids", gathered_ids[valid]
++            yield f"{key}.values", gathered_vectors[valid]
+diff --git a/verl/workers/engine_workers.py b/verl/workers/engine_workers.py
+--- a/verl/workers/engine_workers.py
++++ b/verl/workers/engine_workers.py
+@@ -868,6 +868,12 @@
+             per_tensor_param, peft_config=peft_config, base_sync_done=True, global_steps=global_steps
+         )
+ 
++        grpo = getattr(self.actor.engine, "_hy4_grpo", None)
++        if grpo is not None:
++            for name, ids in grpo.pending_rows.items():
++                grpo.pending_rows[name] = ids.new_empty(0)
++            if torch.distributed.get_rank() == 0:
++                print(f"HY4 GRPO rollout sync acknowledged global_steps={global_steps}", flush=True)
+         log_gpu_memory_usage("After update_weights", logger=logger)
+ 
+         # 3. offload model to cpu
+diff --git a/verl/workers/rollout/vllm_rollout/bucketed_weight_transfer.py b/verl/workers/rollout/vllm_rollout/bucketed_weight_transfer.py
+--- a/verl/workers/rollout/vllm_rollout/bucketed_weight_transfer.py
++++ b/verl/workers/rollout/vllm_rollout/bucketed_weight_transfer.py
+@@ -19,6 +19,7 @@
+ 
+ import logging
+ import os
++import pickle
+ from multiprocessing import shared_memory
+ from typing import Callable, TypedDict
+ 
+@@ -26,7 +27,25 @@
+ import zmq
+ from torch.multiprocessing.reductions import reduce_tensor
+ 
+-from verl.utils.device import get_device_id, get_device_name, get_torch_device, is_support_ipc
++from verl.utils.device import get_device_id, get_device_name, get_torch_device, is_device_available, is_support_ipc
++
++
++def _recv_ack_or_raise(sock: zmq.Socket) -> None:
++    ack = sock.recv()
++    if ack:
++        raise RuntimeError(f"BucketedWeightReceiver error: {ack.decode('utf-8', errors='replace')}")
++
++
++def _sync_device_if_needed(device=None) -> None:
++    if (device is None or torch.device(device).type != "cpu") and is_device_available():
++        get_torch_device().synchronize()
++
++
++def _cleanup_device_cache(device=None) -> None:
++    if (device is None or torch.device(device).type != "cpu") and is_device_available():
++        if is_support_ipc():
++            get_torch_device().ipc_collect()
++        get_torch_device().empty_cache()
+ 
+ logger = logging.getLogger(__file__)
+ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+@@ -37,7 +56,7 @@
+     shape: torch.Size
+     dtype: torch.dtype
+     offset: int
+-    handle: tuple
++    handle: tuple | dict | None
+ 
+ 
+ # copy from https://github.com/vllm-project/vllm/blob/main/examples/offline_inference/rlhf_utils.py
+@@ -91,7 +110,7 @@
+     ):
+         self.zmq_handle = zmq_handle
+         self.bucket_size_mb = bucket_size_mb
+-        self.bucket_size = int(bucket_size_mb) << 20
++        self.bucket_size = int(float(bucket_size_mb) * (1 << 20))
+         self.use_shm = use_shm
+ 
+         self.zmq_context = zmq.Context.instance()
+@@ -124,27 +143,22 @@
+                 # transfer volume.
+                 # weight = weight.to(dtype, non_blocking=True)
+ 
+-                # Align each tensor before the receiver views the byte buffer
+-                # using that tensor's dtype.
+-                alignment = weight.element_size()
+-                offset = (offset + alignment - 1) // alignment * alignment
+-
+                 # fill the tensor bucket
+-                if offset + weight.nbytes > self.bucket_size and len(bucket_meta) > 0:
+-                    get_torch_device().synchronize()
++                weight = weight.contiguous()
++                aligned_offset = (offset + 15) & ~15
++                if aligned_offset + weight.nbytes > self.bucket_size and len(bucket_meta) > 0:
++                    _sync_device_if_needed()
+                     self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": False})
+-                    self.socket.recv()
++                    _recv_ack_or_raise(self.socket)
+                     bucket_meta = {}
+                     offset = 0
+-
+-                if offset + weight.nbytes > self.bucket_size:
+-                    assert not self.use_shm, (
+-                        f"Weight {name}({weight.shape}, {weight.dtype}) is too large to fit in the bucket."
+-                        f"Please increase rollout.update_weights_bucket_megabytes({self.bucket_size_mb} MB)."
+-                    )
++                    aligned_offset = 0
++
++                if weight.nbytes > self.bucket_size:
+                     self._direct_send_large_weight(name, weight)
+                     continue
+ 
++                offset = aligned_offset
+                 bucket_meta[name] = {
+                     "name": name,
+                     "shape": weight.shape,
+@@ -159,9 +173,9 @@
+ 
+             # send the last bucket
+             name = weight = None
+-            get_torch_device().synchronize()
++            _sync_device_if_needed()
+             self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": True})
+-            self.socket.recv()
++            _recv_ack_or_raise(self.socket)
+         finally:
+             self._cleanup()
+ 
+@@ -173,7 +187,11 @@
+                 os.remove(ipc_path)
+             except OSError:
+                 pass
++        timeout_ms = int(os.environ.get("VERL_WEIGHT_SYNC_ZMQ_TIMEOUT_MS", "300000"))
+         self.socket = self.zmq_context.socket(zmq.REQ)
++        self.socket.setsockopt(zmq.RCVTIMEO, timeout_ms)
++        self.socket.setsockopt(zmq.SNDTIMEO, timeout_ms)
++        self.socket.setsockopt(zmq.LINGER, 0)
+         self.socket.bind(self.zmq_handle)
+ 
+     def _init_buffer(self):
+@@ -194,9 +212,9 @@
+             comm_metadata = {"name": shm_name, "size": self.bucket_size}
+             self.socket.send_pyobj(comm_metadata)
+ 
+-        self.socket.recv()
+         self.buffer = buffer
+         self.shm = shm
++        _recv_ack_or_raise(self.socket)
+ 
+     def _cleanup(self):
+         """clean up"""
+@@ -216,14 +234,44 @@
+             self.shm.unlink()
+             del self.shm
+             self.shm = None
+-        if is_support_ipc():
+-            get_torch_device().ipc_collect()
+-        get_torch_device().empty_cache()
++        _cleanup_device_cache()
+ 
+     def _direct_send_large_weight(self, name: str, weight: torch.Tensor):
+         """Send a weight larger than the bucket size via cuda ipc or share memory."""
+         logger.debug(f"Direct sending large weight {name}({weight.shape}, {weight.dtype})")
+-        # TODO: support fallback to shared memory
++        if self.use_shm or weight.device.type == "cpu":
++            import uuid
++            shm_name = f"verl_large_{os.getpid()}_{uuid.uuid4().hex}"
++            shm = create_shared_memory(weight.nbytes, shm_name)
++            shm_buf = None
++            try:
++                src_cpu = (
++                    weight.detach()
++                    if (weight.device.type == "cpu" and weight.is_contiguous())
++                    else weight.detach().contiguous().cpu()
++                )
++                shm_buf = torch.frombuffer(shm.buf, dtype=torch.uint8)[: weight.nbytes]
++                shm_buf.view(dtype=weight.dtype).view(weight.shape).copy_(src_cpu)
++                del src_cpu
++                bucket_meta: dict[str, TensorMetadata] = {
++                    name: {
++                        "name": name,
++                        "shape": weight.shape,
++                        "dtype": weight.dtype,
++                        "offset": 0,
++                        "handle": {"shm_name": shm.name, "size": weight.nbytes},
++                    }
++                }
++                self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": False})
++                _recv_ack_or_raise(self.socket)
++            finally:
++                shm_buf = None
++                shm.close()
++                try:
++                    shm.unlink()
++                except FileNotFoundError:
++                    pass
++            return
+         handle = reduce_tensor(weight)
+         bucket_meta: dict[str, TensorMetadata] = {}
+         bucket_meta[name] = {
+@@ -234,7 +282,7 @@
+             "handle": handle,
+         }
+         self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": False})
+-        self.socket.recv()
++        _recv_ack_or_raise(self.socket)
+ 
+ 
+ class BucketedWeightReceiver:
+@@ -283,23 +331,57 @@
+ 
+             # receive bucket and update weights
+             while True:
+-                metadata = self.socket.recv_pyobj()
++                raw_meta = self.socket.recv()
++                opened_shms = []
+                 weights, tensor = [], None
+-                for name, meta in metadata["bucket_meta"].items():
+-                    shape, dtype, offset, handle = meta["shape"], meta["dtype"], meta["offset"], meta["handle"]
+-                    if handle is not None:
+-                        tensor = rebuild_ipc(handle, self.device.index)
++                tmp_buf = tmp_shm = None
++                try:
++                    metadata = pickle.loads(raw_meta)
++                    for name, meta in metadata["bucket_meta"].items():
++                        shape, dtype, offset, handle = meta["shape"], meta["dtype"], meta["offset"], meta["handle"]
++                        if handle is not None:
++                            if isinstance(handle, dict) and "shm_name" in handle:
++                                tmp_buf, tmp_shm = rebuild_shared_memory(handle["shm_name"], handle["size"], dtype=torch.uint8)
++                                if self.device.type == "cpu":
++                                    try:
++                                        tensor = tmp_buf.view(dtype=dtype).view(shape).clone()
++                                    finally:
++                                        tmp_buf = None
++                                        tmp_shm.close()
++                                        tmp_shm = None
++                                else:
++                                    # Keep zero-copy CPU shm view open across weight_loader so only local 1/TP shard moves to NPU
++                                    tensor = tmp_buf.view(dtype=dtype).view(shape)
++                                    opened_shms.append((tmp_buf, tmp_shm))
++                                    tmp_buf = tmp_shm = None
++                            else:
++                                tensor = rebuild_ipc(handle, self.device.index)
++                            weights.append((name, tensor))
++                            continue
++                        size = dtype.itemsize * shape.numel()
++                        tensor = self.buffer[offset : offset + size].view(dtype=dtype).view(shape)
++                        if self.use_shm and self.device.type != "cpu":
++                            tensor = tensor.to(self.device)
+                         weights.append((name, tensor))
+-                        continue
+-                    size = dtype.itemsize * shape.numel()
+-                    tensor = self.buffer[offset : offset + size].view(dtype=dtype).view(shape)
+-                    if self.use_shm:
+-                        tensor = tensor.to(self.device)
+-                    weights.append((name, tensor))
+-                is_last = metadata["is_last"]
+-                on_bucket_received(weights, is_last)
+-                get_torch_device().synchronize()
+-                del weights, tensor
++                    is_last = metadata["is_last"]
++                    on_bucket_received(weights, is_last)
++                    _sync_device_if_needed(self.device)
++                except Exception as exc:
++                    try:
++                        self.socket.send(f"ERR:{type(exc).__name__}:{exc}".encode("utf-8")[:1024])
++                    except Exception:
++                        pass
++                    self._ack_pending = False
++                    raise
++                finally:
++                    weights.clear()
++                    tensor = None
++                    tmp_buf = None
++                    tmp_shm = None
++                    while opened_shms:
++                        tb, ts = opened_shms.pop()
++                        del tb
++                        ts.close()
+                 if not is_last:
+                     self.socket.send(b"")
+                 else:
+@@ -310,21 +392,33 @@
+ 
+     def _init_socket(self):
+         """Initialize ZMQ REP socket and connect."""
++        timeout_ms = int(os.environ.get("VERL_WEIGHT_SYNC_ZMQ_TIMEOUT_MS", "300000"))
+         self.socket = self.zmq_context.socket(zmq.REP)
++        self.socket.setsockopt(zmq.RCVTIMEO, timeout_ms)
++        self.socket.setsockopt(zmq.SNDTIMEO, timeout_ms)
++        self.socket.setsockopt(zmq.LINGER, 0)
+         self.socket.connect(self.zmq_handle)
+ 
+     def _init_buffer(self):
+         """Receive and rebuild communication buffer from sender."""
+-        comm_metadata = self.socket.recv_pyobj()
++        raw_comm = self.socket.recv()
+         buffer, shm = None, None
+-        if not self.use_shm:
+-            handle = comm_metadata
+-            buffer = rebuild_ipc(handle, self.device.index)
+-            assert buffer.dtype == torch.uint8
+-        else:
+-            shm_name = comm_metadata["name"]
+-            shm_size = comm_metadata["size"]
+-            buffer, shm = rebuild_shared_memory(shm_name, shm_size, dtype=torch.uint8)
++        try:
++            comm_metadata = pickle.loads(raw_comm)
++            if not self.use_shm:
++                handle = comm_metadata
++                buffer = rebuild_ipc(handle, self.device.index)
++                assert buffer.dtype == torch.uint8
++            else:
++                shm_name = comm_metadata["name"]
++                shm_size = comm_metadata["size"]
++                buffer, shm = rebuild_shared_memory(shm_name, shm_size, dtype=torch.uint8)
++        except Exception as exc:
++            try:
++                self.socket.send(f"ERR:{type(exc).__name__}:{exc}".encode("utf-8")[:1024])
++            except Exception:
++                pass
++            raise
+         self.socket.send(b"")
+         self.buffer = buffer
+         self.shm = shm
+@@ -333,16 +427,14 @@
+         """clean up"""
+         # Synchronize before releasing the buffer to ensure all async ops
+         # referencing it (e.g. clone, .to()) have completed.
+-        get_torch_device().synchronize()
++        _sync_device_if_needed(self.device)
+         del self.buffer
+         self.buffer = None
+         if self.shm is not None:
+             self.shm.close()
+             del self.shm
+             self.shm = None
+-        if is_support_ipc():
+-            get_torch_device().ipc_collect()
+-        get_torch_device().empty_cache()
++        _cleanup_device_cache(self.device)
+         # Ack last, after the buffer is released: the sender reclaims its bucket
+         # buffer the moment this ack returns, and CUDA IPC only frees the sender's
+         # block once our ref counter reaches zero. Acking earlier strands it in
+diff --git a/verl/workers/rollout/vllm_rollout/hy4_grpo_rows.py b/verl/workers/rollout/vllm_rollout/hy4_grpo_rows.py
+new file mode 100644
+--- /dev/null
++++ b/verl/workers/rollout/vllm_rollout/hy4_grpo_rows.py
+@@ -0,0 +1,111 @@
++"""Apply authoritative Host Engram rows into live, TP-sharded vLLM storage."""
++import logging
++import re
++
++import torch
++
++logger = logging.getLogger(__name__)
++ROW_KEY = re.compile(
++    r"model\.layers\.(\d+)\.engram_layer\.multi_head_embedding\.embedding\.weight"
++    r"\.grpo_rows\.(\d+)\.(ids|values)"
++)
++
++
++class HostEngramRowReceiver:
++    def __init__(self, model):
++        self.language = model.language_model.model
++        self.pending = {}
++        self.applied = {}
++
++    @torch.no_grad()
++    def load(self, name, value):
++        match = ROW_KEY.fullmatch(name)
++        if match is None:
++            raise ValueError(f"Invalid Engram row key: {name}")
++        layer, chunk, field = match.groups()
++        key = (int(layer), int(chunk))
++        if field == "ids":
++            if key in self.pending or value.dtype != torch.int64 or value.ndim != 1:
++                raise ValueError(f"Invalid Engram row ids: {name}")
++            self.pending[key] = value.detach().to(device="cpu", copy=True)
++            return
++
++        row_ids = self.pending.pop(key)
++        embedding = self.language.layers[key[0]].engram_layer.multi_head_embedding
++        weight = embedding.embedding.weight
++        if embedding.fp8 or weight.dtype != torch.bfloat16 or weight.device.type != "cpu":
++            raise ValueError("GRPO sparse sync requires live BF16 CPU rollout Engram storage")
++        if (
++            value.dtype != weight.dtype
++            or value.shape != (row_ids.numel(), weight.shape[1])
++            or bool(((row_ids < 0) | (row_ids >= embedding.num_embeddings)).any())
++            or row_ids.unique().numel() != row_ids.numel()
++        ):
++            raise ValueError(f"Invalid Engram row payload: {name}")
++        relevant = (row_ids >= embedding.vocab_start) & (row_ids < embedding.vocab_end)
++        local_rows = row_ids[relevant] - embedding.vocab_start
++        expected = value.detach().cpu()[relevant]
++        weight.index_copy_(0, local_rows, expected)
++        if not torch.equal(weight.index_select(0, local_rows), expected):
++            raise RuntimeError(f"Rollout Engram row readback mismatch: {name}")
++        self.applied[key[0]] = self.applied.get(key[0], 0) + local_rows.numel()
++
++    @torch.no_grad()
++    def load_expert(self, name, source):
++        # Cold-load transforms packed expert weights to [local_E, in_dim, out_dim].
++        # Keep those live buffers and graph addresses while updating the values.
++        from vllm_ascend.utils import is_internal_npu_format
++
++        match = re.fullmatch(
++            r"model\.layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)(\.grpo_cold)?", name
++        )
++        if match is None:
++            raise ValueError(f"Unsupported packed expert update: {name}")
++        layer, projection, cold = match.groups()
++        param_name = "w13_weight" if projection == "gate_up_proj" else "w2_weight"
++        module_name = f"layers.{layer}.mlp.experts.routed_experts"
++        routed = self.language.get_submodule(module_name)
++        weight = getattr(routed, param_name)
++        expert_map = routed.expert_map_manager.expert_map
++        if (
++            expert_map is None
++            or routed.moe_config.moe_parallel_config.tp_size != 1
++            or source.ndim != 3
++            or source.shape[0] != expert_map.numel()
++            or source.dtype != torch.bfloat16
++            or weight.dtype != source.dtype
++            or not weight.is_contiguous()
++            or is_internal_npu_format(weight)
++        ):
++            raise ValueError(f"Unsupported GRPO expert shard layout: {name}, {source.shape}, {weight.shape}")
++        expert_map = expert_map.cpu()
++        owned = (expert_map >= 0).nonzero(as_tuple=True)[0]
++        local_order = expert_map[owned].argsort()
++        if not torch.equal(expert_map[owned[local_order]].long(), torch.arange(weight.shape[0])):
++            raise ValueError(f"Invalid packed expert map: {name}")
++        local_src = source.index_select(0, owned[local_order].to(source.device)).transpose(1, 2).contiguous()
++        if weight.shape != local_src.shape:
++            raise ValueError(f"Packed expert weight shape mismatch: {name}, {local_src.shape}, {weight.shape}")
++
++        sample = (slice(None, None, 7), slice(None, None, 19), slice(None, None, 23))
++        if cold and not torch.equal(weight[sample].cpu(), local_src[sample].cpu()):
++            raise RuntimeError(f"Cold rollout expert disagrees with actor export: {name}")
++        if not cold:
++            weight.copy_(local_src)
++            if not torch.equal(weight[sample].cpu(), local_src[sample].cpu()):
++                raise RuntimeError(f"Hot rollout expert disagrees with actor export: {name}")
++        return f"language_model.model.{module_name}.{param_name}"
++
++    def finish(self, loaded):
++        if self.pending:
++            raise ValueError(f"Incomplete GRPO Engram row messages: {list(self.pending)}")
++        expert_count = sum(".routed_experts." in name for name in loaded)
++        vision_count = sum(name.startswith("visual.") for name in loaded)
++        if self.applied and (not expert_count or not vision_count):
++            raise RuntimeError(
++                f"Missing GRPO rollout updates: experts={expert_count}, vision={vision_count}"
++            )
++        logger.info(
++            "HY4 GRPO rollout update experts=%s vision=%s Engram local rows=%s",
++            expert_count, vision_count, self.applied,
++        )
+diff --git a/verl/workers/rollout/vllm_rollout/utils.py b/verl/workers/rollout/vllm_rollout/utils.py
+--- a/verl/workers/rollout/vllm_rollout/utils.py
++++ b/verl/workers/rollout/vllm_rollout/utils.py
+@@ -266,6 +266,71 @@
+             # vLLM workers may leave self.device unset on non-CUDA platforms (e.g. NPU);
+             # fall back to the worker's local rank on the current accelerator.
+             self.device = torch.device(f"{get_device_name()}:{self.local_rank}")
++
++        model = self.model_runner.get_model()
++        flash_loader = getattr(model, "rl_weight_loading_session", None)
++        if flash_loader is not None:
++            if peft_config is not None or is_quantized_model(self.model_runner.vllm_config):
++                raise ValueError("Flash incremental sync requires unquantized base weights.")
++            config = self.model_runner.vllm_config
++            if config.speculative_config is not None or config.load_config.load_format == "dummy":
++                raise ValueError("Flash incremental sync requires a real checkpoint and speculation disabled.")
++            additional = config.additional_config
++            graph_sync = (
++                not config.model_config.enforce_eager
++                and getattr(config.compilation_config.cudagraph_mode, "name", None) == "FULL_DECODE_ONLY"
++            )
++            if (
++                not (config.model_config.enforce_eager or graph_sync)
++                or additional.get("weight_nz_mode", 0) != 0
++                or additional.get("hy4flash_cannbot_mla_prolog", False)
++            ):
++                raise ValueError("Flash incremental sync requires eager or full decode graphs with ND weights and CANNBot MLA disabled.")
++            graph_addresses = (
++                {name: tensor.data_ptr() for name, tensor in model.named_parameters()} if graph_sync else None
++            )
++            receiver = BucketedWeightReceiver(
++                zmq_handle=self._get_zmq_handle(), device=self.device, use_shm=use_shm,
++            )
++            loaded = set()
++            from os import environ
++
++            unfrozen = environ.get("HY4_GRPO_UNFROZEN") == "1"
++            if unfrozen:
++                from .hy4_grpo_rows import HostEngramRowReceiver
++
++                rows = HostEngramRowReceiver(model)
++            with flash_loader() as load:
++                def load_bucket(weights, is_last):
++                    dense = []
++                    for name, value in weights:
++                        if unfrozen and ".grpo_rows." in name:
++                            rows.load(name, value)
++                            continue
++                        if unfrozen and ".mlp.experts." in name:
++                            loaded.add(rows.load_expert(name, value))
++                            continue
++                        if (
++                            ".engram_layer.multi_head_embedding." in name or name.endswith(".lookup_table")
++                            or (not unfrozen and (name.startswith(("vit.", "visual.")) or ".mlp.experts." in name))
++                        ):
++                            raise ValueError(f"Unexpected Flash weight in incremental sync: {name}")
++                        dense.append((name, value))
++                    if dense:
++                        loaded.update(load(dense))
++                    if is_last:
++                        if not loaded:
++                            raise ValueError("Flash incremental sync received no model weights.")
++                        if unfrozen:
++                            rows.finish(loaded)
++
++                receiver.receive_weights(on_bucket_received=load_bucket)
++            if graph_addresses is not None:
++                after = {name: tensor.data_ptr() for name, tensor in model.named_parameters()}
++                if graph_addresses != after:
++                    raise RuntimeError("Flash incremental sync changed parameter addresses used by decode graphs.")
++            logger.info("Flash incremental sync loaded %s tensors (graph=%s)", len(loaded), graph_sync)
++            return
+ 
+         # =========================== step 1: prepare for weight loading ===========================
+         quant_reload_states = None
+diff --git a/verl/workers/rollout/vllm_rollout/vllm_async_server.py b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
+--- a/verl/workers/rollout/vllm_rollout/vllm_async_server.py
++++ b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
+@@ -1198,7 +1198,15 @@
+             #    MooncakeStoreConnector) is invalidated along with the
+             #    local prefix cache — RL-correct hard-reset at every
+             #    weight update boundary, no extra kwargs needed.
+-            if _VLLM_VERSION >= version.parse("0.32.0"):
++            # A backported engine may expose a different API from its package metadata.
++            try:
++                params = inspect.signature(self.engine.pause_generation).parameters
++            except (TypeError, ValueError):
++                params = {}
++            use_mode = "mode" in params or (
++                "wait_for_inflight_requests" not in params and _VLLM_VERSION >= version.parse("0.32.0")
++            )
++            if use_mode:
+                 await self.engine.pause_generation(mode="abort", clear_cache=reset_prefix_cache)
+             else:
+                 await self.engine.pause_generation(
+diff --git a/tests/utils/test_bucketed_weight_transfer.py b/tests/utils/test_bucketed_weight_transfer.py
+--- a/tests/utils/test_bucketed_weight_transfer.py
++++ b/tests/utils/test_bucketed_weight_transfer.py
+@@ -72,6 +72,67 @@
+ class _FakeTorchDevice:
+     def synchronize(self):
+         pass
++
++
++def test_oversized_shm_weight_between_buckets(monkeypatch):
++    import threading
++    from multiprocessing import shared_memory
++
++    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer as transfer
++
++    monkeypatch.setattr(transfer, "is_device_available", lambda: False)
++    monkeypatch.setenv("VERL_WEIGHT_SYNC_ZMQ_TIMEOUT_MS", "10000")
++    address = _unique_zmq_handle()
++    sender = transfer.BucketedWeightSender(address, bucket_size_mb=1, use_shm=True)
++    receiver = transfer.BucketedWeightReceiver(address, torch.device("cpu"), use_shm=True)
++    large = torch.arange(513 * 512, dtype=torch.float32).reshape(513, 512).T
++    weights = [("before", torch.ones(3)), ("large", large), ("after", torch.zeros(2))]
++    received = []
++    segments = []
++    create = transfer.create_shared_memory
++
++    def track_segment(size, name):
++        segments.append(name)
++        return create(size, name)
++
++    def collect(bucket, is_last):
++        received.append(([(name, value.clone()) for name, value in bucket], is_last))
++
++    monkeypatch.setattr(transfer, "create_shared_memory", track_segment)
++    thread = threading.Thread(target=receiver.receive_weights, args=(collect,), daemon=True)
++    thread.start()
++    asyncio.run(sender.async_send_weights(iter(weights)))
++    thread.join(timeout=PROCESS_TIMEOUT)
++    assert not thread.is_alive()
++    assert [last for _, last in received] == [False, False, True]
++    actual = [item for bucket, _ in received for item in bucket]
++    for (name, value), (expected_name, expected) in zip(actual, weights, strict=True):
++        assert name == expected_name
++        torch.testing.assert_close(value, expected)
++    assert len(segments) == 2
++    for name in segments:
++        with pytest.raises(FileNotFoundError):
++            shared_memory.SharedMemory(name=name)
++
++
++def test_oversized_shm_released_on_send_failure(monkeypatch):
++    from multiprocessing import shared_memory
++
++    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer as transfer
++
++    sender = transfer.BucketedWeightSender(_unique_zmq_handle(), bucket_size_mb=1, use_shm=True)
++    segments = []
++
++    def fail(message):
++        segments.append(message["bucket_meta"]["large"]["handle"]["shm_name"])
++        raise RuntimeError("send failed")
++
++    sender.socket = _FakeSocket()
++    monkeypatch.setattr(sender.socket, "send_pyobj", fail)
++    with pytest.raises(RuntimeError, match="send failed"):
++        sender._direct_send_large_weight("large", torch.ones(300_000))
++    with pytest.raises(FileNotFoundError):
++        shared_memory.SharedMemory(name=segments[0])
+ 
+ 
+ def test_sender_accepts_strided_tensor(monkeypatch):
+diff --git a/tests/workers/rollout/rollout_vllm/test_submitter_gate_on_cpu.py b/tests/workers/rollout/rollout_vllm/test_submitter_gate_on_cpu.py
+--- a/tests/workers/rollout/rollout_vllm/test_submitter_gate_on_cpu.py
++++ b/tests/workers/rollout/rollout_vllm/test_submitter_gate_on_cpu.py
+@@ -152,6 +152,25 @@
+     asyncio.run(main())
+ 
+ 
++@pytest.mark.parametrize("modern", [True, False])
++def test_abort_prefers_explicit_pause_signature_over_package_version(monkeypatch, modern):
++    server = _make_server()
++    # Deliberately report the opposite API generation.
++    version = vllm_async_server.version.parse("0.29.0" if modern else "0.32.0")
++    monkeypatch.setattr(vllm_async_server, "_VLLM_VERSION", version)
++    calls = []
++
++    async def new_pause(*, mode, clear_cache):
++        calls.append((mode, clear_cache))
++
++    async def old_pause(*, wait_for_inflight_requests, clear_cache):
++        calls.append((wait_for_inflight_requests, clear_cache))
++
++    server.engine.pause_generation = new_pause if modern else old_pause
++    asyncio.run(server.abort_all_requests(reset_prefix_cache=False))
++    assert calls == [("abort" if modern else False, False)]
++
++
+ def test_submission_parks_while_gate_closed_and_wakes_on_resume():
+     async def main():
+         server = _make_server()
