@@ -2,10 +2,7 @@
 
 模型代码基于已完成 100 步完整 BF16 验收的 post7 THD/R3 源码；移除 A5 IPC 快路径和环境缓存保护后的运行稳定性尚待验证。训练使用 Megatron PP4，Rollout 使用 vLLM 0.30.0、TP1/DP32/EP32、BF16 KV 和 sleep level 2。默认目标环境为标准 A5 CANN 9.2.1、torch-npu 2.10.0.post7 和 Transformers 5.14.1。
 
-| Profile | 评测 | Checkpoint |
-| --- | --- | --- |
-| `baseline50`（默认，沿用历史名称） | 每 10 步 | 100 步，关闭保存和恢复 |
-| `checkpoint` | 每 5 步 | 每 20 步保存，默认关闭恢复 |
+启动器固定使用 post7，默认训练 100 步、每 10 步评测，不保存或恢复 checkpoint；不再提供 runtime 或 profile 选择。
 
 训练使用固定版本 veRL 的默认 Geo3K 奖励、batch 32、每题采样 8 次。原始版本和指标见 [验证记录](#验证)。
 
@@ -22,7 +19,7 @@
 | 运行环境 | 标准 A5 CANN 9.2.1，torch-npu 2.10.0.post7 | CANN 9.2.0，torch-npu 2.10.0.post4 |
 | 推理源码 | vLLM 0.30.0，vLLM Ascend `83c11467` 与锁文件中的补丁 | 历史 IE3 源码和配套 wheel |
 | 源码回放 | 从本仓 `patch/A5/dsv4-vision-post7/` 回放 | 使用下方锁定的历史提交 |
-| 启动器 | 默认或 `--runtime post7` | `--runtime post4` |
+| 启动器 | 固定 post7，无需版本参数 | 切换到下方历史提交后使用 `--runtime post4` |
 | 验收 | 10 仓源码、7 份补丁可回放；模型路径已完成四机 100 步；移除 IPC/缓存保护后待运行检查 | 已记录历史四机结果及 post4 wheel 导入检查 |
 
 根目录安装器从 [REQUIRED_VERL.txt](REQUIRED_VERL.txt) 读取 veRL 基础提交和安装命令。补丁的版本信息统一由源码清单维护。回放脚本根据 [post7 源码清单](source-lock-post7.json) 校验[仓内补丁目录](../patch/A5/dsv4-vision-post7/)的顺序、SHA-256 和预期 Git tree。使用 Linux、Python 3.12 和 Git。单独运行 `python3 replay_source_patches.py` 可离线验证清单和补丁文件；加 `--output` 会获取固定上游源码并回放补丁。
@@ -103,8 +100,8 @@ export RAY_NODE_IPS=192.0.2.10,192.0.2.11,192.0.2.12,192.0.2.13
 export EXTENSIONS_DIR=/shared/dsv4/extensions/run-01
 export OUTPUT_ROOT=/shared/dsv4/runs/run-01
 
-python ../examples/launch_dsv4_vision_a5_grpo.py --profile baseline50 --check-config
-python ../examples/launch_dsv4_vision_a5_grpo.py --profile baseline50 --launch
+python ../examples/launch_dsv4_vision_a5_grpo.py --check-config
+python ../examples/launch_dsv4_vision_a5_grpo.py --launch
 ```
 
 [启动脚本](../examples/launch_dsv4_vision_a5_grpo.py) 内含训练、Rollout、HCCL／TransferQueue 和数值对齐参数。已移除固定源码和历史加载路径均未使用的相关性转储与不匹配暂停开关。`--example` 可查看启动参数示例，`--dry-run` 可预览实际参数。

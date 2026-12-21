@@ -15,8 +15,8 @@ from string import Template
 
 ROOT = Path(__file__).resolve().parent
 WORKER_ENV = "ray_kwargs.ray_init.runtime_env.env_vars."
-TORCH_NPU_VERSIONS = {"post7": "2.10.0.post7", "post4": "2.10.0.post4"}
-POST4_ONLY_WORKER_ENV = {
+TORCH_NPU_VERSION = "2.10.0.post7"
+LEGACY_WORKER_ENV = {
     "DSV4_XFER_SENDER_EXPERT_FILTER",
     "DSV4_FIXED_TILE_GEMM",
     "DSV4_MHC_PRE_BLOCK",
@@ -29,11 +29,6 @@ POST4_ONLY_WORKER_ENV = {
     "DSV4_SORT_EXPERT_COMBINE",
     "DSV4_ALIGN_MC2_COMBINE",
     "DSV4_FAST_GRAD_GEMM",
-}
-BASELINE_50_OVERRIDES = {
-    "trainer.experiment_name": "geo3k-full-bs32n8-p1024r512-thd-r3-100step",
-    "trainer.save_freq": "-1",
-    "trainer.test_freq": "10",
 }
 INPUTS = (
     "MODEL_PATH",
@@ -50,7 +45,13 @@ INPUTS = (
 )
 
 
-def plan(example=False, output_override=None, *, profile="baseline50", runtime="post7"):
+def quote_hydra(value):
+    # Hydra only unescapes backslashes before a quote or the closing delimiter.
+    value = re.sub(r'\\(?=\\*(?:"|$))', r"\\\\", value)
+    return '"' + value.replace('"', '\\"') + '"'
+
+
+def build_launch_config(example=False, output_override=None):
     values = {key: os.environ.get(key, "") for key in INPUTS}
     if example:
         values = {key: "/legacy/" + key.lower() for key in INPUTS}
@@ -60,37 +61,26 @@ def plan(example=False, output_override=None, *, profile="baseline50", runtime="
     missing = [key for key, value in values.items() if not value]
     if missing:
         raise ValueError("Missing environment variables: " + ", ".join(missing))
-    for key, value in values.items():
-        if not re.fullmatch(r"[A-Za-z0-9_./:-]+", value):
-            raise ValueError(f"Unsupported characters in {key}")
     values["OUTPUT_ROOT"] = str(Path(values["OUTPUT_ROOT"]).resolve()) if not example else values["OUTPUT_ROOT"]
     steps = int("100" if example else os.environ.get("TRAINING_STEPS", "100"))
     if steps < 1:
         raise ValueError("TRAINING_STEPS must be positive")
     values.update(TRAINING_STEPS=str(steps), RUN_TOKEN="example-run" if example else str(uuid.uuid4()))
-    lines = GRPO_OVERRIDES.strip().splitlines()
-    if runtime == "post7":
-        lines = [
-            line for line in lines
-            if line.partition("=")[0].removeprefix(f"++{WORKER_ENV}") not in POST4_ONLY_WORKER_ENV
-        ]
-    if profile == "baseline50":
-        keys = {line.partition("=")[0] for line in lines}
-        if BASELINE_50_OVERRIDES.keys() - keys:
-            raise ValueError("The baseline50 profile no longer matches the embedded GRPO overrides")
-        for index, line in enumerate(lines):
-            key = line.partition("=")[0]
-            if key in BASELINE_50_OVERRIDES:
-                lines[index] = f"{key}={BASELINE_50_OVERRIDES[key]}"
-    overrides = [Template(line).substitute(values) for line in lines]
+    overrides = []
     env = dict(os.environ)
-    if runtime == "post7":
-        for key in POST4_ONLY_WORKER_ENV:
-            env.pop(key, None)
-    for override in overrides:
-        key, value = override.lstrip("+").split("=", 1)
-        if key.startswith(WORKER_ENV):
-            env[key.removeprefix(WORKER_ENV)] = json.loads(value)
+    for key in LEGACY_WORKER_ENV:
+        env.pop(key, None)
+    for line in GRPO_OVERRIDES.strip().splitlines():
+        key, value = line.split("=", 1)
+        if key.lstrip("+").startswith(WORKER_ENV):
+            value = Template(json.loads(value)).substitute(values)
+            env[key.lstrip("+").removeprefix(WORKER_ENV)] = value
+            value = quote_hydra(value)
+        elif "${" in value and value != "${TRAINING_STEPS}":
+            value = quote_hydra(Template(value).substitute(values))
+        else:
+            value = Template(value).substitute(values)
+        overrides.append(f"{key}={value}")
     output = Path(values["OUTPUT_ROOT"])
     env.update(
         XDG_CACHE_HOME=str(output / "cache"),
@@ -169,25 +159,17 @@ def main():
     modes.add_argument("--dry-run", action="store_true")
     modes.add_argument("--check-config", action="store_true")
     modes.add_argument("--launch", action="store_true")
-    parser.add_argument(
-        "--profile",
-        choices=("checkpoint", "baseline50"),
-        default="baseline50",
-        help="Use baseline50 for the 100-step no-checkpoint profile (historical name).",
-    )
-    parser.add_argument("--runtime", choices=TORCH_NPU_VERSIONS, default="post7")
     mode = parser.parse_args()
-    values, env, args = plan(mode.example, profile=mode.profile, runtime=mode.runtime)
+    values, env, args = build_launch_config(mode.example)
     if mode.example or mode.dry_run:
         print(json.dumps(args, indent=2))
         return 0
     check_files(values)
-    expected_torch_npu = TORCH_NPU_VERSIONS[mode.runtime]
-    if version("torch-npu") != expected_torch_npu:
-        raise ValueError(f"The {mode.runtime} runtime requires torch-npu {expected_torch_npu}")
+    if version("torch-npu") != TORCH_NPU_VERSION:
+        raise ValueError(f"This recipe requires torch-npu {TORCH_NPU_VERSION}")
     if mode.check_config:
         with tempfile.TemporaryDirectory(prefix="c05-compose-") as scratch:
-            values, env, args = plan(output_override=scratch, profile=mode.profile, runtime=mode.runtime)
+            values, env, args = build_launch_config(output_override=scratch)
             make_run_dirs(Path(scratch))
             return subprocess.run([*args, "--cfg", "job"], env=env, cwd=values["VERL_DIR"]).returncode
     output = Path(values["OUTPUT_ROOT"])
@@ -342,17 +324,17 @@ actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=1536
 +actor_rollout_ref.rollout.engine_kwargs.vllm.block_size=128
 trainer.logger=["console"]
 trainer.project_name=verl_deepseek_v4_ie2
-trainer.experiment_name=geo3k-full-bs64n8-p1024r512-100step-c05
+trainer.experiment_name=geo3k-full-bs32n8-p1024r512-thd-r3-100step
 trainer.nnodes=4
 trainer.n_gpus_per_node=8
 trainer.balance_batch=False
 trainer.val_before_train=False
 trainer.rollout_data_dir=${OUTPUT_ROOT}/rollout-text
 trainer.resume_mode=disable
-trainer.save_freq=20
+trainer.save_freq=-1
 trainer.max_actor_ckpt_to_keep=1
 trainer.max_critic_ckpt_to_keep=1
-trainer.test_freq=5
+trainer.test_freq=10
 trainer.total_epochs=4
 trainer.total_training_steps=${TRAINING_STEPS}
 trainer.default_local_dir=${OUTPUT_ROOT}/checkpoints
@@ -378,7 +360,6 @@ transfer_queue.backend.SimpleStorage.num_data_storage_units=8
 ++ray_kwargs.ray_init.runtime_env.env_vars.KIMI_RUN_TOKEN="${RUN_TOKEN}"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_FORCE_MOE_ALLTOALL="0"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_VLLM_SLEEP_LEVEL="2"
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_XFER_SENDER_EXPERT_FILTER="0"
 ++ray_kwargs.ray_init.runtime_env.env_vars.SMLA_VALIDATE="0"
 ++ray_kwargs.ray_init.runtime_env.env_vars.SMLA_DISABLE_ORI_SPARSE="0"
 ++ray_kwargs.ray_init.runtime_env.env_vars.SMLA_DENSE_CMP_IDX="1"
@@ -420,27 +401,16 @@ transfer_queue.backend.SimpleStorage.num_data_storage_units=8
 ++ray_kwargs.ray_init.runtime_env.env_vars.HF_HOME="${OUTPUT_ROOT}/runtime/hf"
 ++ray_kwargs.ray_init.runtime_env.env_vars.TMPDIR="/tmp"
 ++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_RPC_BASE_PATH="/tmp"
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_FIXED_TILE_GEMM="1"
 ++actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.mode=0
 ++actor_rollout_ref.actor.megatron.override_transformer_config.use_fused_experts_glu=True
 ++actor_rollout_ref.ref.megatron.override_transformer_config.use_fused_experts_glu=True
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_MHC_PRE_BLOCK="128"
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ALIGN_COMPRESSOR="1"
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_COMPRESSOR_PER_REQUEST="1"
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_SORT_EXPERT_COMBINE="1"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ALIGN_ROUTER_MATH="1"
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ALIGN_MC2_COMBINE="1"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ALIGN_HC_HEAD="1"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ALIGN_LOGSOFTMAX="1"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_SELECTED_ONLY="1"
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_COMPRESSOR_CHUNK="256"
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_COMPRESSOR_CHUNK_CSA="64"
 global_profiler.steps=[]
 actor_rollout_ref.actor.profiler.enable=False
 actor_rollout_ref.rollout.profiler.enable=False
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ALLOW_CLAMPED_GMM="1"
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_FAST_GRAD_GEMM="1"
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_VERIFY_GMM_FORWARD_ONCE="1"
 ++ray_kwargs.ray_init.runtime_env.env_vars.PYTHONDONTWRITEBYTECODE="1"
 ++ray_kwargs.ray_init.runtime_env.env_vars.TORCH_EXTENSIONS_DIR="${EXTENSIONS_DIR}"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_GLOO_SERIALIZE="1"
