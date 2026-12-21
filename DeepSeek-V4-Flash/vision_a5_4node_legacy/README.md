@@ -170,3 +170,5 @@ Megatron-Bridge 补丁已移除量化导出保护和 E8M0 scale 转换，仅保�
 Megatron-Bridge 中重复的 DSv4 Layer Spec 与 mHC 配置补丁也已移除，复用固定 MindSpeed-Bridge 视觉 Bridge 的 `_apply_text_provider_defaults()`。24 组 CPU 配置对照的最终字段一致；该检查提取真实函数并使用轻量 Provider 对象，不覆盖完整模型构造或 NPU 前向。
 
 HF 导出缺项时从原 checkpoint 补齐的 30 行兜底已移除，`hf_pretrained/state.py` 恢复为固定上游版本。当前四机配置为 `save_freq=-1`，训练中的 IPC 权重同步不经过该写盘函数；指定基线日志未发现补齐记录。固定基线补丁重放与文件身份检查通过，未新增 HF 导出或四机运行验收。
+
+普通权重导出的 PP 保护仅跳过固定上游异常 `Object must exist on at least one PP rank`，其他 `ValueError` 原样抛出。四机归档存在后续层 `tid2eid` 的实际跳过记录，因此保留该行为；11 项 CPU 方法级检查通过，通信为模拟，尚未重新执行真实 PP 回归。异常文本依赖固定版本，升级时需复查。

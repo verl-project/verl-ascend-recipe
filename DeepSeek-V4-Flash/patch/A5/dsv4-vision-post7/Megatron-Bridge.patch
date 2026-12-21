@@ -1,15 +1,17 @@
 diff --git a/src/megatron/bridge/models/conversion/param_mapping.py b/src/megatron/bridge/models/conversion/param_mapping.py
-index c0b37a63a04e876a7e6108cc9db4391d0997b78a..6104d773ec18a92e6b479ff12d08c77f9803aa75 100644
+index c0b37a63a04e876a7e6108cc9db4391d0997b78a..50591bc550a33e3e3a05a3314bf6244b5a511836 100644
 --- a/src/megatron/bridge/models/conversion/param_mapping.py
 +++ b/src/megatron/bridge/models/conversion/param_mapping.py
-@@ -1567,7 +1567,18 @@ class AutoMapping(MegatronParamMapping[torch.Tensor]):
+@@ -1567,7 +1567,20 @@ class AutoMapping(MegatronParamMapping[torch.Tensor]):
                  self._detected_type = self.broadcast_obj_from_pp_rank(self._detected_type, "detected_type")
              else:
                  # Receive from owning rank
 -                self._detected_type = self.broadcast_obj_from_pp_rank(None, "detected_type")
 +                try:
 +                    self._detected_type = self.broadcast_obj_from_pp_rank(None, "detected_type")
-+                except ValueError:
++                except ValueError as exc:
++                    if str(exc) != "Object must exist on at least one PP rank":
++                        raise
 +                    # No PP rank owns this param (e.g. tid2eid buffer absent from
 +                    # checkpoint on pruned/full models, or MoE modules on dense
 +                    # layers from moe_layer_freq): skip export gracefully, which
