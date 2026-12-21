@@ -22,35 +22,6 @@ index c0b37a63a04e876a7e6108cc9db4391d0997b78a..6104d773ec18a92e6b479ff12d08c77f
                  if self._detected_type is None:
                      # PP group likely has 1 member - skipping.
                      return {}
-diff --git a/src/megatron/bridge/models/deepseek/deepseek_v4_bridge.py b/src/megatron/bridge/models/deepseek/deepseek_v4_bridge.py
-index 89dc4ef5fb293620afd0e5b0849c4e923ee91a75..ab0e10f56bd5770015db7c3febd994503572d507 100644
---- a/src/megatron/bridge/models/deepseek/deepseek_v4_bridge.py
-+++ b/src/megatron/bridge/models/deepseek/deepseek_v4_bridge.py
-@@ -388,7 +388,23 @@ class DeepSeekV4Bridge(MegatronModelBridge):
-         # override the default transformer_engine_layer_spec with the experimental
-         # attention variant block spec builder.
-         # GPTModelProvider IS the TransformerConfig (not cfg.transformer)
--        provider.transformer_layer_spec = _get_exp_attn_spec
-+        try:
-+            from mindspeed_bridge.models.deepseek_v4_flash.modelling_dsv4_hybrid.spec import (
-+                get_dsv4_hybrid_block_spec as _get_dsv4_hybrid_block_spec,
-+            )
-+            provider.transformer_layer_spec = _get_dsv4_hybrid_block_spec
-+        except ImportError:
-+            provider.transformer_layer_spec = _get_exp_attn_spec
-+        # --- mirror mindspeed_bridge MHC provider fields (required by
-+        # get_dsv4_hybrid_block_spec at spec.py:131; logic copied from
-+        # mindspeed_bridge deepseek_v4_flash_bridge.py provider_bridge) ---
-+        _text_config = getattr(hf_config, "text_config", hf_config)
-+        _hc_mult = int(getattr(_text_config, "hc_mult", getattr(hf_config, "hc_mult", 1)) or 1)
-+        provider.enable_mhc_connections = _hc_mult > 1
-+        provider.mhc_num_residual_streams = _hc_mult
-+        provider.mhc_sinkhorn_iterations = int(
-+            getattr(_text_config, "hc_sinkhorn_iters", getattr(hf_config, "hc_sinkhorn_iters", 20))
-+        )
-         provider.qk_layernorm = True
-         provider.normalization = "RMSNorm"
-         provider.add_bias_linear = False
 diff --git a/src/megatron/bridge/models/hf_pretrained/state.py b/src/megatron/bridge/models/hf_pretrained/state.py
 index 58ff80cf62c5b907373c986922860f1af903994d..7f6dd9b44b7654bd8e12312575269a8a19bc1501 100644
 --- a/src/megatron/bridge/models/hf_pretrained/state.py

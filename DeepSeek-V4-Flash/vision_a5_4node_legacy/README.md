@@ -166,3 +166,5 @@ MindSpeed-Bridge 补丁另移除了当前固定调用链未启用的 `vision_act
 上面的 100 步运行使用了本地缓存保护与 A5 IPC 早返回。原 IPC 路径此前出现过外部 npu-smi 查询退出码 206；移除早返回后该风险尚未重新验收。上游初始化在扩展目录存在锁文件时可能删除整个目录；撤销保护后的冷启动、多 worker 并发初始化与热启动尚未验收，不能将这些结果表述为清理后环境已通过整机验证。模型数值修复保持不变。
 
 Megatron-Bridge 补丁已移除量化导出保护和 E8M0 scale 转换，仅保留当前 BF16 recipe 所需候选。固定普通导出仍会按源权重中的配对 `.scale` 决定是否重新量化；当前基线索引的 36,915 个键中没有 `.scale`。两项 CPU 分支检查和固定提交上的补丁应用检查通过，但此次删减尚未进行四机回归，不代表量化权重路径已验证。
+
+Megatron-Bridge 中重复的 DSv4 Layer Spec 与 mHC 配置补丁也已移除，复用固定 MindSpeed-Bridge 视觉 Bridge 的 `_apply_text_provider_defaults()`。24 组 CPU 配置对照的最终字段一致；该检查提取真实函数并使用轻量 Provider 对象，不覆盖完整模型构造或 NPU 前向。
