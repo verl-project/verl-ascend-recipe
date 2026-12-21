@@ -27,11 +27,11 @@
         "MindSpeed-Ops": "d8a496617404245c02d2f91fb65fafffda9072dd",
         "TransformerEngineNPU": "87b4ded237b18cddb87aecb57c366016766411a4"
       },
-      "expected_candidate_tree": "a92dc6c53aed97409fb971533698c20f51b8b641",
+      "expected_candidate_tree": "729b1c035cce56788ae4f933a3c1f89efcd9aaf7",
       "candidate_patch_series": [
         "MindSpeed-Bridge/dsv4-vision-thd-r3.patch"
       ],
-      "candidate_patch_series_sha256": "f94a8edd0d64aa53ee8c1baf810efb307c2cb82613d1af6a7887e15c33deaafb"
+      "candidate_patch_series_sha256": "50be3c0140cff1a32f4b2be41dd0376d209af3b8a00525d977fdfb12a722454f"
     },
     "Megatron-Bridge": {
       "repository": "https://github.com/NVIDIA-NeMo/Megatron-Bridge.git",

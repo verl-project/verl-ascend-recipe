@@ -1,72 +1,3 @@
-diff --git a/mindspeed_bridge/features/feature_list.py b/mindspeed_bridge/features/feature_list.py
-index 2208842..15fadbf 100644
---- a/mindspeed_bridge/features/feature_list.py
-+++ b/mindspeed_bridge/features/feature_list.py
-@@ -25,6 +25,7 @@ from mindspeed.features_manager.transformer.flash_attention.fusion_attention_v1_
- 
- from mindspeed_bridge.features.data.vlm_datasets.shuffle_control import PreloadedVLMShuffleControlFeature
- from mindspeed_bridge.features.megatron.common.dsa_index_share_recompute import DSAIndexShareRecomputeFeature
-+from mindspeed_bridge.features.megatron.deepseek_v4_flash.vision_router_ids import VisionRouterIDsFeature
- from mindspeed_bridge.features.megatron.glm.dsa_indexer_loss_scale import DSAIndexerLossScaleFeature
- from mindspeed_bridge.features.megatron.common.fast_multi_tensor_scale import FastMultiTensorScaleFeature
- from mindspeed_bridge.features.megatron.deepseek_v4_flash.moe_fb_overlap import MoEFwdBwdOverlapFeature
-@@ -84,6 +85,7 @@ def create_bridge_features_list() -> list:
-         GDNFeature(),
-         NPUProfilingFeature(),
-         DSAIndexShareRecomputeFeature(),
-+        VisionRouterIDsFeature(),
-         DSAIndexerLossScaleFeature(),
-         OptimizeSendRecvCommFeature(),
-         MHCFeature(),
-diff --git a/mindspeed_bridge/features/megatron/deepseek_v4_flash/vision_router_ids.py b/mindspeed_bridge/features/megatron/deepseek_v4_flash/vision_router_ids.py
-new file mode 100644
-index 0000000..2965b61
---- /dev/null
-+++ b/mindspeed_bridge/features/megatron/deepseek_v4_flash/vision_router_ids.py
-@@ -0,0 +1,43 @@
-+# Copyright 2026 Huawei Technologies Co., Ltd.
-+#
-+#
-+# Licensed under the Apache License, Version 2.0 (the "License");
-+# you may not use this file except in compliance with the License.
-+# You may obtain a copy of the License at
-+#
-+#     http://www.apache.org/licenses/LICENSE-2.0
-+#
-+# Unless required by applicable law or agreed to in writing, software
-+# distributed under the License is distributed on an "AS IS" BASIS,
-+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-+# See the License for the specific language governing permissions and
-+# limitations under the License.
-+
-+# Licensed under the Apache License, Version 2.0.
-+"""Preserve DSv4 vision routing IDs during BF16 recomputation."""
-+
-+from megatron_adaptor.features_manager.mindspeed_feature import MindSpeedFeature
-+
-+from mindspeed_bridge.features.adaptor import get_bridge_model_config
-+
-+
-+class VisionRouterIDsFeature(MindSpeedFeature):
-+    def __init__(self):
-+        super().__init__(feature_name="dsv4_vision_router_ids", optimization_level=0)
-+
-+    def is_need_apply(self, args):
-+        from mindspeed_bridge.models.deepseek_v4_flash_vision.deepseek_v4_flash_vision_provider import (
-+            DeepSeekV4FlashVisionModelProvider,
-+        )
-+
-+        return isinstance(get_bridge_model_config(args), DeepSeekV4FlashVisionModelProvider)
-+
-+    def register_patches(self, patch_manager, args):
-+        from mindspeed_bridge.models.deepseek_v4_flash.modelling_deepseek_v4_flash.router import (
-+            checkpoint_forward_vision_ids_wrapper,
-+        )
-+
-+        patch_manager.register_patch(
-+            "megatron.core.tensor_parallel.random.CheckpointFunction.forward",
-+            checkpoint_forward_vision_ids_wrapper,
-+        )
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py
 index ff9166f..a34baad 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py
@@ -107,18 +38,10 @@ index ff9166f..a34baad 100644
          assert attention_bias is None, "Attention bias should not be passed into DSv4HybridAttention."
          assert rotary_pos_cos is None and rotary_pos_sin is None, "DSv4HybridAttention does not support Flash Decoding"
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
-index 9124060..38e4a5c 100644
+index 9124060..5211484 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
-@@ -875,6 +875,7 @@ class Compressor(MegatronModule):
-             nvtx_range_pop("compressor")
-             return None
- 
-+
-         kv = self._eager_compressed_kv(x)
-         n_compressed = sq // ratio
- 
-@@ -1319,7 +1320,7 @@ class CompressedSparseAttention(MegatronModule):
+@@ -1319,7 +1319,7 @@ class CompressedSparseAttention(MegatronModule):
          x_prefix = not_none(x) if self.compress_ratio > 1 else None
          return self._forward_sequence(query, key.squeeze(-2), x, qr, x_prefix)
  
@@ -127,7 +50,7 @@ index 9124060..38e4a5c 100644
          """One document's local queries and complete causal prefix; no collectives.
  
          Global packed boundaries are consumed by forward_csa_kvallgather. These buffers
-@@ -1355,7 +1356,9 @@ class CompressedSparseAttention(MegatronModule):
+@@ -1355,7 +1355,9 @@ class CompressedSparseAttention(MegatronModule):
          # no query-offset input, so its compressed-causal mask would be wrong.
  
          # --- Step 3: Window indices ---
@@ -365,17 +288,10 @@ index 71ad871..c54188e 100644
          fused = next(value for value in fused if isinstance(value, torch.Tensor))
      if tuple(fused.shape) == (batch, sequence, streams * hidden):
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
-index ae4447a..b35ce09 100644
+index ae4447a..2a91405 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
-@@ -29,11 +29,17 @@ model forward; only layers whose table was actually loaded route by table.
- from __future__ import annotations
- 
- import threading
-+from contextlib import contextmanager
-+from functools import wraps
- 
- import torch
+@@ -34,6 +34,10 @@ import torch
  import torch.nn.functional as F
  
  from megatron.core.transformer.moe.router import TopKRouter
@@ -386,50 +302,7 @@ index ae4447a..b35ce09 100644
  
  _tls = threading.local()
  
-@@ -50,6 +56,42 @@ def _get_input_ids() -> torch.Tensor | None:
-     return getattr(_tls, "input_ids", None)
- 
- 
-+@contextmanager
-+def vision_router_input_ids(input_ids):
-+    """Scope token IDs to one vision forward."""
-+    previous = _get_input_ids()
-+    active = getattr(_tls, "vision_active", False)
-+    _tls.input_ids = input_ids.detach()
-+    _tls.vision_active = True
-+    try:
-+        yield
-+    finally:
-+        if previous is None:
-+            del _tls.input_ids
-+        else:
-+            _tls.input_ids = previous
-+        _tls.vision_active = active
-+
-+
-+def checkpoint_forward_vision_ids_wrapper(fn):
-+    """Capture IDs when MCore creates a checkpoint, not when it replays it."""
-+
-+    @wraps(fn)
-+    def wrapper(ctx, run_function, distribute_saved_activations, *args):
-+        if not getattr(_tls, "vision_active", False):
-+            return fn(ctx, run_function, distribute_saved_activations, *args)
-+        saved_ids = _get_input_ids().detach().clone()
-+
-+        @wraps(run_function)
-+        def replay(*inputs):
-+            with vision_router_input_ids(saved_ids):
-+                return run_function(*inputs)
-+
-+        return fn(ctx, replay, distribute_saved_activations, *args)
-+
-+    return wrapper
-+
-+
- def _topk_probs_with_indices(logits, topk, indices, use_pre_softmax, score_function, scaling_factor):
-     """Per-slot routing probabilities from precomputed top-k indices.
- 
-@@ -128,10 +170,145 @@ class Dsv4HashRouter(TopKRouter):
+@@ -128,10 +132,145 @@ class Dsv4HashRouter(TopKRouter):
          if not hasattr(self, "tid2eid"):
              self.register_buffer("tid2eid", torch.zeros(config.vocab_size, self.topk, dtype=torch.long))
  
@@ -576,7 +449,7 @@ index ae4447a..b35ce09 100644
          if input_ids is None:
              return super().routing(logits, padding_mask)
          # Entered with [seq, bs, E]; flatten as the original routing does
-@@ -146,6 +323,18 @@ class Dsv4HashRouter(TopKRouter):
+@@ -146,6 +285,18 @@ class Dsv4HashRouter(TopKRouter):
          if ids.numel() and bool((ids >= self.tid2eid.size(0)).any()):
              ids = torch.where(ids >= self.tid2eid.size(0), torch.zeros_like(ids), ids)
          indices = self.tid2eid[ids.long()].long()  # [T, topk]
@@ -595,7 +468,7 @@ index ae4447a..b35ce09 100644
          per_slot_probs, _ = _topk_probs_with_indices(
              logits,
              self.topk,
-@@ -155,6 +344,10 @@ class Dsv4HashRouter(TopKRouter):
+@@ -155,6 +306,10 @@ class Dsv4HashRouter(TopKRouter):
              scaling_factor=self.config.moe_router_topk_scaling_factor,
          )
  
@@ -638,25 +511,9 @@ index ac09715..8586ff1 100644
          model.freeze(
              self.freeze_language_model,
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
-index 1da460d..936811b 100644
+index 1da460d..5d8fa91 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
-@@ -26,7 +26,6 @@ layer zero-masks out-of-range ids and the encoded block is written into ``h``.
- 
- from __future__ import annotations
- 
--
- import torch
- import torch.nn.functional as F
- from torch import nn
-@@ -34,6 +33,7 @@ from torch import nn
- from megatron.core import tensor_parallel
- from megatron.core.transformer import MegatronModule
- 
-+
- from . import attn_fused, rmsnorm_fused, rope_fused, swiglu_fused
- 
- 
 @@ -224,8 +224,11 @@ class DeepSeekAligner(nn.Module):
  class DeepSeekV4FlashVisionModel(MegatronModule):
      """Official DeepSeek vision tower + aligner + DeepSeek-V4-Flash text backbone."""
