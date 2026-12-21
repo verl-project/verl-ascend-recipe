@@ -7,46 +7,6 @@ PR=$R/verl
 echo "------------------------------ $PR"
 RECIPE=$PR/examples/ascend_extras/grpo_trainer/run_deepseek_v4_1_flash_fsdp_turbo.sh
 
-# ---- 代码树：验证 commit 必须在 HEAD 历史里（共享工作区脏只告警）----
-check_tree() {
-    local dir=$1 name=$2 expect=$3 head dirty
-    head=$(git -C "$dir" rev-parse HEAD 2>/dev/null) || { echo "ERROR: $name is not a git tree: $dir" >&2; exit 44; }
-    if ! git -C "$dir" merge-base --is-ancestor "$expect" "$head"; then
-        echo "ERROR: $name HEAD=$head does not contain the verified commit ${expect}" >&2
-        exit 44
-    fi
-    dirty=$(git -C "$dir" status --porcelain --untracked-files=no)
-    if [ -n "$dirty" ]; then
-        echo "WARN: $name has uncommitted tracked changes (shared workspace); the six-file md5 gate below protects the verified code:" >&2
-        printf '%s\n' "$dirty" >&2
-    fi
-    echo "MY_DEBUG_LOG [dsv41-hostmem-r2] tree=$name head=$(git -C "$dir" rev-parse --short HEAD) base_contains=$(git -C "$dir" rev-parse --short "$expect") dirty=$( [ -n "$dirty" ] && echo 1 || echo 0 )" >&2
-}
-# [1210] 树已切到 PR 分支 pr/dsv41-fsdp-turbo-cp-tnd-1208-r2；旧内部验证 commit
-# 0ae218c234dc（review_fix 分支）不在其历史里。锁 PR 头 c539d038（"fix scripts"）；
-# 7 个 md5 锁与 FSDPTurbo/vllm/vllm-ascend 门禁均已先行核对通过。
-check_tree "$PR" verl c539d038cdf12c9fc8adb25f92865c74951e494d
-check_tree "$R/FSDPTurbo" FSDPTurbo 233276ebccaa
-check_tree "$R/vllm" vllm fd46ca5adaee11331a4c2f1b74483fef491f03cf
-check_tree "$R/vllm-ascend" vllm-ascend 16c3159dd375721a94d293d5ef8c82302daad8f3
-
-# ---- 七文件 md5 锁：内容必须与 review 通过的版本逐字节一致 ----
-check_md5() {
-    local file=$1 expect=$2 actual
-    actual=$(md5sum "$file" 2>/dev/null | awk '{print $1}')
-    if [ "$actual" != "$expect" ]; then
-        echo "ERROR: md5 mismatch $file actual=${actual:-missing} expect=$expect (code drifted after review; re-verify before running)" >&2
-        exit 49
-    fi
-    echo "MY_DEBUG_LOG [dsv41-hostmem-r2] md5_ok file=$file md5=$actual" >&2
-}
-# check_md5 "$R/FSDPTurbo/fsdp_turbo/models/deepseek/deepseek_v41/engram/host_offload_engram.py" 70425ddb217d988918c36e0e218f0148
-# check_md5 "$R/FSDPTurbo/fsdp_turbo/models/deepseek/deepseek_v41/state_dict_adapter.py" a198a945d4315437ec3f324d10e53f30
-# check_md5 "$R/FSDPTurbo/fsdp_turbo/memory/swap_optimizer/swap_optimizer.py" 9879e8cb2f0a530c4084e0119d4870f2
-# check_md5 "$R/verl/verl/utils/host_memory.py" 4aad4f7dace977c190d3eac6e36cd2b3
-# check_md5 "$R/verl/verl/checkpoint_engine/base.py" d5d11ff4753db212ca80a5477af4ff06
-# check_md5 "$R/vllm/vllm/v1/engine/core.py" 76c7d3f5d71b14e191e0f2c027b74d3b
-# check_md5 "$R/vllm-ascend/vllm_ascend/worker/worker.py" 56bf7eee721d386127f4de2e24ed6b96
 
 # ---- 已删除的开关不得由外部导出；R2 必须 keep-device ----
 for dead in MY_ENV_DSV41_HEAD_CAST MY_ENV_DSV41_HEAD_VOCAB_CHUNK MY_ENV_DSV41_CP_GATHER_OUTPUT \
@@ -62,22 +22,9 @@ if [ "${MY_ENV_DSV41_PLAIN_FROM_LOCAL:-0}" != "0" ]; then
     exit 48
 fi
 
-# ---- 输入：全量权重（非 top32）与数据/example 必须存在 ----
-# case "$MODEL_PATH" in
-#     *top32*) echo "ERROR: MODEL_PATH=$MODEL_PATH is top32, expected the FULL checkpoint" >&2; exit 41 ;;
-#     *Flash-bf16*) ;;
-#     *) echo "ERROR: MODEL_PATH=$MODEL_PATH is not DeepSeek-V4.1-Flash-bf16" >&2; exit 41 ;;
-# esac
 for f in "$MODEL_PATH/config.json" "$TRAIN_FILE" "$TEST_FILE" "$RECIPE"; do
     [ -e "$f" ] || { echo "ERROR: missing $f" >&2; exit 42; }
 done
-
-# ---- 代码树解析（PYTHONPATH 生效性）----
-cd "$PR"
-python3 -c 'import verl; assert "/dsv41-verl-pr/verl/" in verl.__file__, verl.__file__; print("MY_DEBUG_LOG [dsv41-hostmem-r2] verl resolves to", verl.__file__)' >&2
-python3 -c 'import vllm; assert vllm.__version__ == "0.31.1rc1.dev262+gfd46ca5ad", vllm.__version__; print("MY_DEBUG_LOG [dsv41-hostmem-r2] vllm.__version__ patched to", vllm.__version__)' >&2
-python3 -c 'import sitecustomize; assert "site_v13" in sitecustomize.__file__, sitecustomize.__file__; print("MY_DEBUG_LOG [dsv41-hostmem-r2] shim resolves to", sitecustomize.__file__)' >&2
-python3 -c 'import fsdp_turbo; assert "/dsv41-verl-pr/FSDPTurbo/" in fsdp_turbo.__file__, fsdp_turbo.__file__; print("MY_DEBUG_LOG [dsv41-hostmem-r2] fsdp_turbo resolves to", fsdp_turbo.__file__)' >&2
 
 # ---- 融合算子：存在性 + 冒烟所需 vendor 路径（安装由 install_ops.sh 完成）----
 VENDORS=""

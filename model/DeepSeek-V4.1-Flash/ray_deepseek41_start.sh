@@ -91,8 +91,8 @@ unset HCCL_HOST_SOCKET_PORT_RANGE HCCL_NPU_SOCKET_PORT_RANGE
 export VERL_DSV41_RL_TND_DEBUG=1             # engine TND packing evidence line
 export MY_ENV_DSV41_DISABLE_THP=1            # vllm-ascend host_numa prctl THP off
 export MY_ENV_VLLM_SLEEP_PIN_MEMORY=0        # engine sleep: pages stay swappable (no devmm pin)
-export MY_ENV_DSV41_ENGRAM_SHARE_MODEL=1     # actor/ref share the frozen Engram tables
-export MY_ENV_DSV41_SWAP_HOST_PINNED=0       # host optimizer moments pageable, no devmm pin
+export FSDP_TURBO_ENGRAM_SHARE_MODEL=1       # actor/ref share the frozen Engram tables
+export FSDP_TURBO_SWAP_HOST_PINNED=0         # host optimizer moments pageable, no devmm pin
 export MY_ENV_VLLM_SLEEP_TRACE=1             # sleep/wake handshake trace
 export MY_ENV_VLLM_VIT_ATTN_OP=fa            # vision tower attention: FA (not FIA)
 
