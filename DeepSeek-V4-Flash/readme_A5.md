@@ -156,3 +156,9 @@ bash ../verl-ascend-recipe/DeepSeek-V4-Flash/examples/ray_start_A5.sh
 
 减层性能效果示例：
 ![deepseekv4-4layer-a5](./src/run_deepseek_v4_4layer-a5.PNG)
+
+### Flash Vision 四机 THD/R3 验证进展
+
+完整 BF16、BS32、32 张 A5 已完成 100 步实验，使用 veRL 原生 Geo3K 奖励。Step 100 测试准确率 67.6872%，Pearson 0.998528，log_ppl_diff mean 0.00069144。最后 20 步平均 231.27 秒/步，全机有效 token 吞吐 592.55 tokens/s。
+
+本次整理保留 THD/R3 与视觉注意力修复，删除三项已通过回归的对齐覆盖；补丁以仓内 7 份文件和 10 仓源码锁维护。100 步运行包含现已移除的 IPC/缓存保护，精简后的运行稳定性仍待验收。完整配置、吞吐定义及验证边界见 [四机说明](vision_a5_4node_legacy/README.md#验证)。

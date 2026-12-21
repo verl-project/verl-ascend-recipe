@@ -1,15 +1,15 @@
 {
-  "status": "post7_minimal_source_replay_pending_a5",
-  "recipe_runtime": "boundary05_ckptpp4",
+  "status": "post7_100step_model_code_ipc_and_cache_cleanup_pending_runtime_check",
+  "recipe_runtime": "thd_r3_bs32_pp4_tp1",
   "sources": {
     "verl": {
       "repository": "https://github.com/verl-project/verl.git",
       "commit": "5b550b0c3dad8c7bb7aab834a3fe195f8cdfc517",
-      "expected_candidate_tree": "0ce8473778650671ea23d10d8ca0d5c7e6a677e1",
+      "expected_candidate_tree": "07d9e6638832f2ca1913ebd9b77e4d5269651b65",
       "candidate_patch_series": [
         "verl-dsv4-vision-a5.patch"
       ],
-      "candidate_patch_series_sha256": "bb225b8ae01751c889b3881ffb57efde2a2ae85c5a885eadc8721ce3119c56fb"
+      "candidate_patch_series_sha256": "ab6b5703b812c8ee4be3bddc30963d840c9864320812ab649f28f091dca05eb8"
     },
     "MindSpeed-Bridge": {
       "repository": "https://gitcode.com/Ascend/MindSpeed-Bridge",
@@ -27,16 +27,11 @@
         "MindSpeed-Ops": "d8a496617404245c02d2f91fb65fafffda9072dd",
         "TransformerEngineNPU": "87b4ded237b18cddb87aecb57c366016766411a4"
       },
-      "expected_candidate_tree": "ba5c1bb84c272f96477443427207664e9751da0e",
+      "expected_candidate_tree": "5f2a56447c6890a3da7c93dc21ecd10253251e5f",
       "candidate_patch_series": [
-        "MindSpeed-Bridge/0001-vision-checkpoint.patch",
-        "MindSpeed-Bridge/0002-vision-routing-bias.patch",
-        "MindSpeed-Bridge/mindSpeed-bridge-transformers514-recipe.patch",
-        "MindSpeed-Bridge/0003-baseline-moe-numerics.patch",
-        "MindSpeed-Bridge/0004-baseline-attention-mhc-compressor.patch",
-        "MindSpeed-Bridge/0005-c05-smla-forward-backward.patch"
+        "MindSpeed-Bridge/dsv4-vision-thd-r3.patch"
       ],
-      "candidate_patch_series_sha256": "73a4dd82a4a3b0db11b334762beb2c08fab7c63c7265f4f958553f3b11fc235d"
+      "candidate_patch_series_sha256": "458724a4556bfd14a093b55f868388a832bc8408c33992ab94d4415f2d6fda45"
     },
     "Megatron-Bridge": {
       "repository": "https://github.com/NVIDIA-NeMo/Megatron-Bridge.git",
@@ -50,20 +45,16 @@
     "Megatron-LM": {
       "repository": "https://github.com/NVIDIA/Megatron-LM.git",
       "commit": "ba7b5ebce12af60627a80985792a1449ce45f46c",
-      "expected_candidate_tree": "2262871c049b77cc8273dcf60a24fa566e6f577e",
+      "expected_candidate_tree": "d4c871ab5864b0d6934225c26b0b0afbbf182898",
       "candidate_patch_series": [
         "Megatron-LM.patch"
       ],
-      "candidate_patch_series_sha256": "a7bd9fab03e250bfb8cef65fd23d0573d359e38b2a6a1b715a236f00283a3133"
+      "candidate_patch_series_sha256": "f42de22f35cc5b843dcc73a1ae14a3b9048cad829ff917e2cdcd0490aa6e1cef"
     },
     "MindSpeed": {
       "repository": "https://gitcode.com/Ascend/MindSpeed.git",
       "commit": "83654268ad10020d332a40718eee1a49f9c5178c",
-      "expected_candidate_tree": "8bd9499deadc1486dca4198a1cab05d3a2e20e9e",
-      "candidate_patch_series": [
-        "MindSpeed.patch"
-      ],
-      "candidate_patch_series_sha256": "588412263cef5fa96fee22ca765ebf1eea85d0954325733f1ccde72fc3cb3d51"
+      "expected_candidate_tree": "211f7673154a7b255a31c7f89e0696cf6b016373"
     },
     "TransformerEngineNPU": {
       "repository": "https://gitcode.com/Ascend/TransformerEngineNPU.git",
@@ -99,11 +90,11 @@
     "vllm-ascend": {
       "repository": "https://github.com/vllm-project/vllm-ascend.git",
       "commit": "83c11467418f6ace4ba8fb4c1b86ffd487fe5fbc",
-      "expected_candidate_tree": "7aa91f0de7a298e89801a6bf69363cb967d597c4",
+      "expected_candidate_tree": "1f4091ef824f845e84e2c91b6828df78e5b7c939",
       "candidate_patch_series": [
         "vllm-ascend.patch"
       ],
-      "candidate_patch_series_sha256": "18bf22ea2601bb7705b4ce9b8701a8e726bf0d5451b940a1a0dc400be7610a36",
+      "candidate_patch_series_sha256": "48f95e6a72866ca76a8854a449ea494243849e43e4a8776dd818f8305bbeca20",
       "ref": "releases/v0.30.0"
     }
   },

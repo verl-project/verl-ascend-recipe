@@ -1,4 +1,4 @@
-"""Replay the recorded c05 launch arguments on the selected A5 runtime."""
+"""Launch the validated full-BF16 THD/R3 four-node A5 profile."""
 
 import argparse
 import ipaddress
@@ -31,7 +31,7 @@ POST4_ONLY_WORKER_ENV = {
     "DSV4_FAST_GRAD_GEMM",
 }
 BASELINE_50_OVERRIDES = {
-    "trainer.experiment_name": "geo3k-full-bs64n8-p1024r512-100step-c05-2net-head26-eval10-nockpt",
+    "trainer.experiment_name": "geo3k-full-bs32n8-p1024r512-thd-r3-100step",
     "trainer.save_freq": "-1",
     "trainer.test_freq": "10",
 }
@@ -50,7 +50,7 @@ INPUTS = (
 )
 
 
-def plan(example=False, output_override=None, *, profile="checkpoint", runtime="post7"):
+def plan(example=False, output_override=None, *, profile="baseline50", runtime="post7"):
     values = {key: os.environ.get(key, "") for key in INPUTS}
     if example:
         values = {key: "/legacy/" + key.lower() for key in INPUTS}
@@ -156,7 +156,6 @@ def make_run_dirs(output):
         "runtime/hf",
         "cache",
         "ray-data",
-        "level3-evidence",
         "triton",
         "ascend-logs",
     ):
@@ -173,8 +172,8 @@ def main():
     parser.add_argument(
         "--profile",
         choices=("checkpoint", "baseline50"),
-        default="checkpoint",
-        help="Use baseline50 for the historical run with checkpoint saves disabled.",
+        default="baseline50",
+        help="Use baseline50 for the 100-step no-checkpoint profile (historical name).",
     )
     parser.add_argument("--runtime", choices=TORCH_NPU_VERSIONS, default="post7")
     mode = parser.parse_args()
@@ -211,7 +210,7 @@ data.train_files=${TRAIN_FILE}
 data.val_files=${VAL_FILE}
 data.image_key=images
 +data.processor=${PROCESSOR_DIR}
-data.train_batch_size=64
+data.train_batch_size=32
 data.max_prompt_length=1024
 data.max_response_length=512
 data.filter_overlong_prompts=False
@@ -222,7 +221,7 @@ data.validation_shuffle=False
 data.trust_remote_code=True
 actor_rollout_ref.model.path=${MODEL_PATH}
 actor_rollout_ref.model.trust_remote_code=True
-actor_rollout_ref.model.use_remove_padding=False
+actor_rollout_ref.model.use_remove_padding=True
 actor_rollout_ref.model.use_fused_kernels=False
 actor_rollout_ref.actor.optim.lr=1e-6
 actor_rollout_ref.actor.optim.lr_decay_style=constant
@@ -256,7 +255,7 @@ actor_rollout_ref.actor.megatron.use_remove_padding=True
 +actor_rollout_ref.actor.optim.override_optimizer_config.store_param_remainders=True
 +actor_rollout_ref.actor.optim.override_optimizer_config.overlap_cpu_optimizer_d2h_h2d=True
 +actor_rollout_ref.actor.optim.override_optimizer_config.overlap_param_gather=True
-actor_rollout_ref.actor.ppo_mini_batch_size=64
+actor_rollout_ref.actor.ppo_mini_batch_size=32
 actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1
 actor_rollout_ref.actor.ppo_max_token_len_per_gpu=1536
 actor_rollout_ref.actor.use_dynamic_bsz=False
@@ -285,7 +284,7 @@ actor_rollout_ref.ref.log_prob_use_dynamic_bsz=False
 actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=1536
 actor_rollout_ref.ref.use_torch_compile=False
 actor_rollout_ref.ref.megatron.use_mbridge=True
-actor_rollout_ref.ref.megatron.use_remove_padding=False
+actor_rollout_ref.ref.megatron.use_remove_padding=True
 actor_rollout_ref.ref.megatron.tensor_model_parallel_size=1
 actor_rollout_ref.ref.megatron.pipeline_model_parallel_size=4
 actor_rollout_ref.ref.megatron.context_parallel_size=1
@@ -323,8 +322,8 @@ actor_rollout_ref.rollout.gpu_memory_utilization=0.65
 +actor_rollout_ref.rollout.engine_kwargs.vllm.kv_cache_dtype=bfloat16
 actor_rollout_ref.rollout.max_model_len=4096
 actor_rollout_ref.rollout.max_num_seqs=8
-actor_rollout_ref.rollout.max_num_batched_tokens=1024
-actor_rollout_ref.rollout.enable_chunked_prefill=True
+actor_rollout_ref.rollout.max_num_batched_tokens=4096
+actor_rollout_ref.rollout.enable_chunked_prefill=False
 actor_rollout_ref.rollout.enable_prefix_caching=False
 actor_rollout_ref.rollout.enforce_eager=False
 actor_rollout_ref.rollout.free_cache_engine=True
@@ -381,7 +380,7 @@ transfer_queue.backend.SimpleStorage.num_data_storage_units=8
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_VLLM_SLEEP_LEVEL="2"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_XFER_SENDER_EXPERT_FILTER="0"
 ++ray_kwargs.ray_init.runtime_env.env_vars.SMLA_VALIDATE="0"
-++ray_kwargs.ray_init.runtime_env.env_vars.SMLA_DISABLE_ORI_SPARSE="1"
+++ray_kwargs.ray_init.runtime_env.env_vars.SMLA_DISABLE_ORI_SPARSE="0"
 ++ray_kwargs.ray_init.runtime_env.env_vars.SMLA_DENSE_CMP_IDX="1"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_IE2_VISION_OVERLAY="0"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_IE2_DSPARK_OVERLAY="0"
@@ -412,16 +411,15 @@ transfer_queue.backend.SimpleStorage.num_data_storage_units=8
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ALIGN_SMLA_FORWARD="1"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ALIGN_MHC_FP32="1"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ALIGN_HC_POST="1"
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ALIGN_ROPE_FP32="1"
+++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ALIGN_ROPE_FP32="0"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ALIGN_SWA_YARN="1"
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ALIGN_MOE_COMBINE="1"
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ALIGN_SHARED_SWIGLU="1"
+++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ALIGN_MOE_COMBINE="0"
+++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ALIGN_SHARED_SWIGLU="0"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_HC_POST_LIBRARY="${HC_POST_LIBRARY}"
 ++ray_kwargs.ray_init.runtime_env.env_vars.MEGATRON_CONFIG_LOCK_DIR="${OUTPUT_ROOT}/runtime/config-locks"
 ++ray_kwargs.ray_init.runtime_env.env_vars.HF_HOME="${OUTPUT_ROOT}/runtime/hf"
 ++ray_kwargs.ray_init.runtime_env.env_vars.TMPDIR="/tmp"
 ++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_RPC_BASE_PATH="/tmp"
-++ray_kwargs.ray_init.runtime_env.env_vars.MINDSPEED_PRESERVE_EXTENSION_CACHE="1"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_FIXED_TILE_GEMM="1"
 ++actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.mode=0
 ++actor_rollout_ref.actor.megatron.override_transformer_config.use_fused_experts_glu=True
@@ -443,8 +441,6 @@ actor_rollout_ref.rollout.profiler.enable=False
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ALLOW_CLAMPED_GMM="1"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_FAST_GRAD_GEMM="1"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_VERIFY_GMM_FORWARD_ONCE="1"
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_LEVEL3_VERIFY="0"
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_LEVEL3_EVIDENCE="${OUTPUT_ROOT}/level3-evidence"
 ++ray_kwargs.ray_init.runtime_env.env_vars.PYTHONDONTWRITEBYTECODE="1"
 ++ray_kwargs.ray_init.runtime_env.env_vars.TORCH_EXTENSIONS_DIR="${EXTENSIONS_DIR}"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_GLOO_SERIALIZE="1"
@@ -454,6 +450,11 @@ actor_rollout_ref.actor.megatron.use_dist_checkpointing=True
 ++ray_kwargs.ray_init.runtime_env.env_vars.TRITON_CACHE_DIR="${OUTPUT_ROOT}/triton"
 ++actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.ascend_log_path=${OUTPUT_ROOT}/ascend-logs
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ASCEND_LOG_DIR="${OUTPUT_ROOT}/ascend-logs"
+actor_rollout_ref.actor.megatron.router_replay.mode=R3
+actor_rollout_ref.rollout.enable_rollout_routing_replay=True
+++actor_rollout_ref.actor.megatron.override_transformer_config.mtp_num_layers=0
+++actor_rollout_ref.ref.megatron.override_transformer_config.mtp_num_layers=0
+++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_USE_V2_MODEL_RUNNER="1"
 hydra.run.dir=${OUTPUT_ROOT}/hydra
 """
 

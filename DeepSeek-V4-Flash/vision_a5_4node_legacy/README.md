@@ -1,29 +1,29 @@
 # DeepSeek-V4 Flash Vision 四机 A5 GRPO
 
-沿用 c05 四机基线的拓扑和训练规模，默认使用经过短程回归筛选的 post7 源码候选。训练使用 Megatron PP4，Rollout 使用 vLLM 0.30.0、TP1/DP32/EP32、BF16 KV 和 sleep level 2。默认目标环境为标准 A5 CANN 9.2.1、torch-npu 2.10.0.post7 和 Transformers 5.14.1。
+模型代码基于已完成 100 步完整 BF16 验收的 post7 THD/R3 源码；移除 A5 IPC 快路径和环境缓存保护后的运行稳定性尚待验证。训练使用 Megatron PP4，Rollout 使用 vLLM 0.30.0、TP1/DP32/EP32、BF16 KV 和 sleep level 2。默认目标环境为标准 A5 CANN 9.2.1、torch-npu 2.10.0.post7 和 Transformers 5.14.1。
 
 | Profile | 评测 | Checkpoint |
 | --- | --- | --- |
-| `baseline50` | 每 10 步 | 关闭保存和恢复，对照历史前 50 步。保留历史配置的 100 步上限 |
+| `baseline50`（默认，沿用历史名称） | 每 10 步 | 100 步，关闭保存和恢复 |
 | `checkpoint` | 每 5 步 | 每 20 步保存，默认关闭恢复 |
 
-训练使用固定版本 veRL 的默认 Geo3K 奖励、batch 64、每题采样 8 次。原始版本和指标见 [验证记录](#验证)。
+训练使用固定版本 veRL 的默认 Geo3K 奖励、batch 32、每题采样 8 次。原始版本和指标见 [验证记录](#验证)。
 
 ### Geo3K 奖励与历史基线的差异
 
 默认奖励为 **90% 答案准确率 + 10% 格式分**。历史 c05 四机基线只取同一个答案判分器的准确率。答对但格式不通过时，默认得 0.9，历史基线得 1.0。答错但格式通过时，默认得 0.1，历史基线得 0.0。 [固定版本的 veRL Geo3K 实现](https://github.com/verl-project/verl/blob/5b550b0c3dad8c7bb7aab834a3fe195f8cdfc517/verl/utils/reward_score/geo3k.py)
 
-本 recipe 保留历史训练配置的其他参数。更换奖励后，训练奖励和由此产生的更新轨迹可能变化。历史奖励和后续训推指标仅供参考，使用默认奖励的四机指标需重新测量。
+当前验收使用默认 Geo3K 奖励，完整 BF16、THD 和 R3。历史 c05 的奖励、batch 和运行路径不同，不应直接比较 reward 或吞吐。
 
 ## 1. 准备源码和运行环境
 
 | | 默认 post7 候选 | 历史 post4 |
 | --- | --- | --- |
 | 运行环境 | 标准 A5 CANN 9.2.1，torch-npu 2.10.0.post7 | CANN 9.2.0，torch-npu 2.10.0.post4 |
-| 推理源码 | vLLM 0.30.0，vLLM Ascend `83c11467` 与 14 个源码文件的补丁（+296 / −87） | 历史 IE3 源码和配套 wheel |
+| 推理源码 | vLLM 0.30.0，vLLM Ascend `83c11467` 与锁文件中的补丁 | 历史 IE3 源码和配套 wheel |
 | 源码回放 | 从本仓 `patch/A5/dsv4-vision-post7/` 回放 | 使用下方锁定的历史提交 |
 | 启动器 | 默认或 `--runtime post7` | `--runtime post4` |
-| 验收 | 10 仓源码和 13 份补丁可回放。配套 wheel、A5 训推和四机指标待验收 | 已记录历史四机结果及 post4 wheel 导入检查 |
+| 验收 | 10 仓源码、7 份补丁可回放；模型路径已完成四机 100 步；移除 IPC/缓存保护后待运行检查 | 已记录历史四机结果及 post4 wheel 导入检查 |
 
 根目录安装器从 [REQUIRED_VERL.txt](REQUIRED_VERL.txt) 读取 veRL 基础提交和安装命令。补丁的版本信息统一由源码清单维护。回放脚本根据 [post7 源码清单](source-lock-post7.json) 校验[仓内补丁目录](../patch/A5/dsv4-vision-post7/)的顺序、SHA-256 和预期 Git tree。使用 Linux、Python 3.12 和 Git。单独运行 `python3 replay_source_patches.py` 可离线验证清单和补丁文件；加 `--output` 会获取固定上游源码并回放补丁。
 
@@ -37,7 +37,7 @@ export LEGACY_PYTHONPATH="$VERL_DIR:$bridge:$third_party/Megatron-LM:$third_part
 
 按 [vLLM Ascend 0.30.0 发布说明](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0.post2) 准备 post7 的 A5 构建环境，从回放后的 `sources/vllm` 和 `sources/vllm-ascend` 构建并安装配套 wheel。将 `HC_POST_LIBRARY` 指向这套环境对应的 HC post 原生共享库。扩展缓存也应由该环境独立准备。
 
-post7 保留完整 BF16 的 Vision 接入和当前正式配置所需的数值路径。候选已通过 10 仓源码回放；配套原生扩展、完整 BF16 权重同步和四机 Geo3K 训练仍待验收。
+post7 保留完整 BF16 的 Vision 接入、THD/R3 路由接线和视觉注意力修复。已删除验收通过的 Shared SwiGLU、FP32 RoPE 和 MoE combine 对齐覆盖；保留模型自身的 clamp 语义。补丁不包含 Top16 测试适配、wheel、原生共享库或扩展缓存。
 
 <details>
 <summary>历史 post4 源码与 wheel</summary>
@@ -115,13 +115,41 @@ python ../examples/launch_dsv4_vision_a5_grpo.py --profile baseline50 --launch
 | --- | --- |
 | [README.md](README.md) | 说明四机运行步骤、默认 Geo3K 奖励与历史基线的差异，以及验证结果。 |
 | [REQUIRED_VERL.txt](REQUIRED_VERL.txt) | 记录 veRL 基础提交和通用安装器使用的版本信息。 |
-| [source-lock-post7.json](source-lock-post7.json) | 锁定 10 个仓库、13 份补丁的顺序与 SHA-256，并记录预期 Git tree。 |
+| [source-lock-post7.json](source-lock-post7.json) | 锁定 10 个仓库、7 份补丁的顺序与 SHA-256，并记录预期 Git tree。 |
 | [replay_source_patches.py](replay_source_patches.py) | 校验仓内补丁并应用到固定源码。 |
 | [launch_dsv4_vision_a5_grpo.py](../examples/launch_dsv4_vision_a5_grpo.py) | 内嵌四机 Hydra 参数，检查运行输入和 Ray 资源，启动 GRPO。 |
 | [verl-dsv4-vision-a5.patch](../patch/A5/dsv4-vision-post7/verl-dsv4-vision-a5.patch) | 提供固定 veRL 版本所需的 DSv4 Vision 训练和 Rollout 适配。 |
 | [readme_A5.md](../readme_A5.md) | 在现有 A5 指南中添加这套四机 Vision recipe 的入口。 |
 
 ## 验证
+
+### 清理前 post7 完整权重验收
+
+四机 32 张 A5，训练/Reference TP1、PP4、EP8、CP1；Rollout TP1、DP32、EP32、sleep2。
+BS32、每题 8 个响应、输入上限 1024、输出上限 512，100 steps、4 epochs，每 10 步评测、不保存 checkpoint。
+训练与 Reference 使用 THD，Rollout Routing Replay 开启，MTP 关闭。推理 token budget 4096、最大并发 8、chunked prefill 关闭。
+
+| 指标 | 结果 |
+| --- | ---: |
+| 完成步数 / 主进程退出码 | 100 / 0 |
+| Step 100 reward | 0.678516 |
+| Step 100 测试集准确率 | 67.6872% |
+| Step 100 Pearson | 0.998528 |
+| Step 100 log_ppl_diff mean | 0.00069144 |
+| 100 步最低 Pearson | 0.998518 |
+| 100 步内最大的逐步 log_ppl_diff mean | 0.00129035 |
+| 最后 20 步平均 step 时间 | 231.27 s |
+| 最后 20 步全机 / 每卡吞吐 | 592.55 / 18.52 tokens/s |
+| 全程训练 step 全机 / 每卡吞吐 | 566.42 / 17.70 tokens/s |
+
+吞吐定义为累计 `perf/total_num_tokens` 除以累计 `timing_s/step`，每卡值再除以 32；不含单独评测时间，不是纯生成吞吐或 MFU。
+每一步均满足 Pearson ≥ 0.99、log_ppl_diff mean ≤ 0.01。平均 step 尚未达到 200 秒目标。
+最终评测后有 DataLoader worker 清理警告，主进程正常退出；本轮没有验证 checkpoint 保存与恢复。
+
+发布补丁按实际运行覆盖合并回源码，并从锁定上游提交重新应用、验证 Git tree。MindSpeed-Bridge 原六份顺序补丁合并为一份，避免保留已撤销的中间实现。
+100 步实测版本包含 A5 IPC 早返回和扩展缓存保护。当前提交已移除这两类运行环境改动，恢复上游 IPC 与缓存检查；模型计算代码保持相同，不能把此前结果视为精简版本已完成 100 步验收。
+
+### 历史参考
 
 | 历史四机实验 | Actor/Rollout Pearson | 保存与评测 |
 | --- | ---: | --- |
@@ -131,3 +159,9 @@ python ../examples/launch_dsv4_vision_a5_grpo.py --profile baseline50 --launch
 - CPU 已通过公开源码补丁重放、固定 veRL 的 Geo3K 视觉输入检查、两个 profile 的 Hydra 配置对照，以及两份 IE3 wheel 的配对导入和 `npu_hc_post` 注册。
 - post4 公开候选镜像固定为 `quay.io/ascend/vllm-ascend@sha256:9d9f92deae77ad3a71081b3b7a6d087751c8856f0a777ffaf29ee6f58949e25a`。镜像运行、A5 原生算子执行、完整 BF16 加载及使用默认奖励的四机 50 步指标对照仍待实测。
 - 历史源码版本、脚本指纹和 wheel 构建记录见[完整验证记录](https://github.com/RiceOnlyPig/verl-ascend-recipe/blob/d8b7a95b104e3bc467d16c62dc90aa026b16eda8/DeepSeek-V4-Flash/vision_a5_4node_legacy/validation.json)。
+
+### 环境准备代码的范围
+
+正式补丁不再修改 MindSpeed 和 MindSpeed-Bridge 的扩展缓存清理函数，也不包含定位数据目录与 level3 诊断开关。源码回放和版本锁保留，用于验证模型补丁的来源。
+
+上面的 100 步运行使用了本地缓存保护与 A5 IPC 早返回。原 IPC 路径此前出现过外部 npu-smi 查询退出码 206；移除早返回后该风险尚未重新验收。上游初始化在扩展目录存在锁文件时可能删除整个目录；撤销保护后的冷启动、多 worker 并发初始化与热启动尚未验收，不能将这些结果表述为清理后环境已通过整机验证。模型数值修复保持不变。

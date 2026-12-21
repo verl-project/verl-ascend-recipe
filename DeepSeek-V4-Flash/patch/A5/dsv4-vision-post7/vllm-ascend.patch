@@ -1,5 +1,5 @@
 diff --git a/vllm_ascend/attention/dsa_v1.py b/vllm_ascend/attention/dsa_v1.py
-index cc6bdd03a38a2d8ec35b0c463815850a60853763..c619752d9deff08d06dd087b4191c58a064043ca 100644
+index cc6bdd0..4e2299a 100644
 --- a/vllm_ascend/attention/dsa_v1.py
 +++ b/vllm_ascend/attention/dsa_v1.py
 @@ -1,4 +1,5 @@
@@ -16,7 +16,39 @@ index cc6bdd03a38a2d8ec35b0c463815850a60853763..c619752d9deff08d06dd087b4191c58a
  
  
  @dataclass
-@@ -1146,6 +1148,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+@@ -954,6 +956,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+         ori_win_left: int,
+         ori_win_right: int,
+         dspark_swa: bool,
++        vision_topk: int = 0,
++        vision_topk_length: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+         # DSpark widens the SWA window to include the whole draft block.
+         # Metadata and execution must use the same window so split-G cores
+@@ -973,6 +977,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+             kv_plan = get_dsa_attn_kv_plan(self.vllm_config, self.compressor_ratio)
+             metadata_op = kv_plan.get_dsa_sparse_attn_metadata_op()
+             metadata_kwargs = kv_plan.get_dsa_sparse_attn_metadata_kwargs(self.seqused_q.device)
++            if vision_topk:
++                metadata_kwargs.update(ori_topk=vision_topk, ori_topk_length=vision_topk_length)
+             # Explicit DSpark indices give every query in a draft block the
+             # same visible KV set. Plan it as non-causal attention over that
+             # set, including when a short context crosses an S2 tile boundary.
+@@ -995,10 +1001,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+                 batch_size=len(seq_lens),
+                 cmp_topk=index_topk if self.compressor_ratio == 4 else 0,
+                 cmp_ratio=cmp_ratio,
+-                ori_mask_mode=0 if dspark_swa else 4,
++                ori_mask_mode=0 if dspark_swa or vision_topk else 4,
+                 cmp_mask_mode=3,  # 3:causal
+-                ori_win_left=ori_win_left,
+-                ori_win_right=ori_win_right,
++                ori_win_left=-1 if vision_topk else ori_win_left,
++                ori_win_right=-1 if vision_topk else ori_win_right,
+                 layout_q="TND",
+                 layout_kv=_dsa_layout_kv(self.vllm_config),
+                 has_ori_kv=True,
+@@ -1146,6 +1152,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
          cu_seqlens_cmp_kv = None
          dspark_swa_indices = None
          vision_swa_indices = None
@@ -24,16 +56,36 @@ index cc6bdd03a38a2d8ec35b0c463815850a60853763..c619752d9deff08d06dd087b4191c58a
          ori_win_left, ori_win_right = self.model_config.hf_config.sliding_window - 1, 0
          if (
              not has_prefill
-@@ -1188,7 +1191,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+@@ -1188,8 +1195,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
          )
          if has_prefill and max_image_tokens > 0 and mm_ranges:
              actual_reqs = num_reqs if num_actual_reqs is None else num_actual_reqs
 -            vision_swa_indices, _ = build_vision_bidirectional_swa_indices(
+-                block_table=self.block_table[:actual_reqs],
 +            vision_swa_indices, vision_visible_lens = build_vision_bidirectional_swa_indices(
-                 block_table=self.block_table[:actual_reqs],
++                block_table=(torch.arange(self.block_table.shape[1], device=self.block_table.device, dtype=self.block_table.dtype).expand(actual_reqs, -1) if get_dsa_attn_kv_plan(self.vllm_config).uses_sparse_flash_mla and self.compressor_ratio <= 4 else self.block_table[:actual_reqs]),
                  window_size=self.model_config.hf_config.sliding_window,
                  max_image_tokens=max_image_tokens,
-@@ -1325,6 +1328,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+                 block_size=self.storage_block_size,
+@@ -1226,6 +1233,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+                     ori_win_left=ori_win_left,
+                     ori_win_right=ori_win_right,
+                     dspark_swa=dspark_swa_indices is not None,
++                    vision_topk=vision_swa_indices.shape[-1] if self.compressor_ratio <= 4 and vision_swa_indices is not None and os.environ.get("SMLA_DISABLE_ORI_SPARSE", "0") != "1" else 0,
++                    vision_topk_length=vision_visible_lens.unsqueeze(-1) if vision_visible_lens is not None else None,
+                 )
+ 
+             def build_qli_metadata() -> None:
+@@ -1262,6 +1271,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+                 ori_win_left=ori_win_left,
+                 ori_win_right=ori_win_right,
+                 dspark_swa=dspark_swa_indices is not None,
++                vision_topk=vision_swa_indices.shape[-1] if self.compressor_ratio <= 4 and vision_swa_indices is not None and os.environ.get("SMLA_DISABLE_ORI_SPARSE", "0") != "1" else 0,
++                vision_topk_length=vision_visible_lens.unsqueeze(-1) if vision_visible_lens is not None else None,
+             )
+             qli_metadata = (
+                 self._build_qli_metadata(
+@@ -1325,6 +1336,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
              ori_win_right=ori_win_right,
              dspark_swa_indices=dspark_swa_indices,
              vision_swa_indices=vision_swa_indices,
@@ -41,13 +93,14 @@ index cc6bdd03a38a2d8ec35b0c463815850a60853763..c619752d9deff08d06dd087b4191c58a
          )
          if self._device_metadata_enabled and self.compressor_metadata_buffers is not None:
              assert num_compressed_tokens is not None
-@@ -2355,11 +2359,13 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+@@ -2355,11 +2367,14 @@ class AscendDSAImpl(AttentionImplBase[Any]):
          # Vision prefill uses explicit original-KV indices so tokens inside an
          # image span can see the complete span bidirectionally. Compressed KV
          # selection remains active and is supplied independently below.
 -        if swa_req_metadata.vision_swa_indices is not None:
 +        if os.environ.get("SMLA_DISABLE_ORI_SPARSE", "0") != "1" and swa_req_metadata.vision_swa_indices is not None:
              attn_kwargs["ori_sparse_indices"] = swa_req_metadata.vision_swa_indices
++            attn_kwargs.update(ori_mask_mode=0, ori_win_left=-1, ori_win_right=-1)
 +            if swa_req_metadata.vision_visible_lens is not None:
 +                attn_kwargs["ori_topk_length"] = swa_req_metadata.vision_visible_lens.unsqueeze(-1)
  
@@ -57,7 +110,7 @@ index cc6bdd03a38a2d8ec35b0c463815850a60853763..c619752d9deff08d06dd087b4191c58a
                  attn_kwargs["ori_sparse_indices"] = swa_req_metadata.dspark_swa_indices
          else:
              assert compressor_metadata is not None
-@@ -2370,6 +2376,50 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+@@ -2370,10 +2385,92 @@ class AscendDSAImpl(AttentionImplBase[Any]):
              )
              if self.compress_ratio == 4:
                  assert compress_topk_idxs is not None
@@ -108,8 +161,50 @@ index cc6bdd03a38a2d8ec35b0c463815850a60853763..c619752d9deff08d06dd087b4191c58a
                  attn_kwargs["cmp_sparse_indices"] = compress_topk_idxs
  
          if self.turboquant is not None:
+             q = self.turboquant.forward(q)
++        if kv_plan.uses_sparse_flash_mla and self.compress_ratio == 128 and swa_req_metadata.vision_swa_indices is not None and os.environ.get("SMLA_DISABLE_ORI_SPARSE", "0") != "1":
++            return vision_hca_reference(q, swa_kv_cache, compress_kv_cache, swa_req_metadata.vision_swa_indices, swa_req_metadata.vision_visible_lens, actual_seq_lengths_query, actual_seq_lengths_key, common_metadata.block_table, self.attn_sink, self.softmax_scale, ori_block_table=swa_req_metadata.block_table)
+         with attention_transfer_window():
+             result = attn_op(q, **attn_kwargs)[0]
+         return self.turboquant.inverse(result) if self.turboquant is not None else result
++
++
++def vision_hca_reference(q, ori_kv, cmp_kv, physical_indices, visible_lens, cu_seqlens, seq_lens, cmp_block_table, sinks, scale, ratio=128, *, ori_block_table):
++    """Bounded-memory BF16 vision prefill reference; decode retains fused attention."""
++    out = torch.zeros_like(q)
++    original = ori_kv.reshape(-1, q.shape[-1])
++    compressed = cmp_kv.reshape(-1, q.shape[-1])
++    boundaries = cu_seqlens.tolist()
++    used = seq_lens.tolist()
++    for req, (start, end) in enumerate(zip(boundaries[:-1], boundaries[1:])):
++        if end <= start:
++            continue
++        count = used[req] // ratio
++        positions = torch.arange(count, device=q.device, dtype=torch.long)
++        cslots = cmp_block_table[req, positions // cmp_kv.shape[1]].long() * cmp_kv.shape[1] + positions % cmp_kv.shape[1]
++        ckeys = compressed[cslots].float()
++        for lo in range(start, end, 16):
++            hi = min(lo + 16, end)
++            ix = physical_indices[lo:hi, 0].long()
++            valid = torch.arange(ix.shape[-1], device=q.device)[None, :] < visible_lens[lo:hi, None]
++            # Paired SWA metadata supplies request-logical indices to SparseFlashMLA.
++            # This reference gathers the physical cache and must apply that request's table.
++            safe = ix.clamp_min(0)
++            slots = ori_block_table[req, safe // ori_kv.shape[1]].long() * ori_kv.shape[1] + safe % ori_kv.shape[1]
++            keys = original[slots].float()
++            if count:
++                keys = torch.cat((keys, ckeys[None].expand(hi-lo, -1, -1)), dim=1)
++                absolute = used[req] - (end-start) + torch.arange(lo-start, hi-start, device=q.device)
++                valid = torch.cat((valid, positions[None, :] < ((absolute+1)//ratio)[:, None]), dim=1)
++            keys = keys.masked_fill(~valid[:, :, None], 0)
++            scores = torch.bmm(q[lo:hi].float(), keys.transpose(1, 2)) * scale
++            scores = scores.masked_fill(~valid[:, None, :], float('-inf'))
++            sink = sinks.float().reshape(1, -1, 1).expand(hi-lo, -1, -1)
++            probs = torch.softmax(torch.cat((scores, sink), dim=-1), dim=-1)[..., :-1]
++            out[lo:hi] = torch.bmm(probs, keys).to(q.dtype)
++    return out
 diff --git a/vllm_ascend/attention/indexer.py b/vllm_ascend/attention/indexer.py
-index 04d8c281c8a35c6681fc900137ee7072c9c2cafe..d7ad0fe3522f43ca48b93d9cc6aa9a9de7044e33 100644
+index 04d8c28..d7ad0fe 100644
 --- a/vllm_ascend/attention/indexer.py
 +++ b/vllm_ascend/attention/indexer.py
 @@ -186,7 +186,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
@@ -226,7 +321,7 @@ index 04d8c281c8a35c6681fc900137ee7072c9c2cafe..d7ad0fe3522f43ca48b93d9cc6aa9a9d
          sin = sin[:num_input_tokens]
          cum_query_lens = common_attn_metadata.query_start_loc[1 : num_reqs + 1]
 diff --git a/vllm_ascend/attention/sfa_v1.py b/vllm_ascend/attention/sfa_v1.py
-index 5fbfab5ae35dab9373f7750b064898fc5364ba9c..dad908b5d4ba44f68779f5c686a3b0541815a45d 100644
+index 5fbfab5..dad908b 100644
 --- a/vllm_ascend/attention/sfa_v1.py
 +++ b/vllm_ascend/attention/sfa_v1.py
 @@ -521,6 +521,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
@@ -247,7 +342,7 @@ index 5fbfab5ae35dab9373f7750b064898fc5364ba9c..dad908b5d4ba44f68779f5c686a3b054
          cos, sin, slot_mapping, parallel_metadata = self._prepare_parallel_metadata(
              common_attn_metadata,
 diff --git a/vllm_ascend/core/kv_cache_interface.py b/vllm_ascend/core/kv_cache_interface.py
-index c057af8d26180145a22e5c12a6dc1a00e9e2d5c7..19a9648c02d50be8e2148f010267d03c09ad3345 100644
+index c057af8..19a9648 100644
 --- a/vllm_ascend/core/kv_cache_interface.py
 +++ b/vllm_ascend/core/kv_cache_interface.py
 @@ -238,6 +238,15 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
@@ -280,7 +375,7 @@ index c057af8d26180145a22e5c12a6dc1a00e9e2d5c7..19a9648c02d50be8e2148f010267d03c
      @classmethod
      def merge(cls, specs: list[Self]) -> Self:
 diff --git a/vllm_ascend/device_allocator/camem.py b/vllm_ascend/device_allocator/camem.py
-index 70bdbc3a2f1229f8ea20f06dec409fd73410e464..382062a27472758f53f9ff74ad9bfc963f8e36c2 100644
+index 70bdbc3..382062a 100644
 --- a/vllm_ascend/device_allocator/camem.py
 +++ b/vllm_ascend/device_allocator/camem.py
 @@ -24,7 +24,7 @@ from contextlib import contextmanager
@@ -306,7 +401,7 @@ index 70bdbc3a2f1229f8ea20f06dec409fd73410e464..382062a27472758f53f9ff74ad9bfc96
                      cpu_backup_tensor = data.cpu_backup_tensor
                      if cpu_backup_tensor is not None:
 diff --git a/vllm_ascend/models/deepseek_v4/mm_preprocess.py b/vllm_ascend/models/deepseek_v4/mm_preprocess.py
-index 84da0a16fa41f7797ee69e3953c3e2dcf7f810a2..a8f7532cf0322613aad6317b5decc5ad3a5ee9da 100644
+index 84da0a1..a8f7532 100644
 --- a/vllm_ascend/models/deepseek_v4/mm_preprocess.py
 +++ b/vllm_ascend/models/deepseek_v4/mm_preprocess.py
 @@ -20,9 +20,7 @@ vision/sentinel vectors before the decoder layers see it, exactly like the
@@ -373,7 +468,7 @@ index 84da0a16fa41f7797ee69e3953c3e2dcf7f810a2..a8f7532cf0322613aad6317b5decc5ad
          self,
          prompt_text: str,
 diff --git a/vllm_ascend/models/deepseek_v4/model.py b/vllm_ascend/models/deepseek_v4/model.py
-index f65af8f3c4755a55b43f5ed79c25ef200cc8492b..34be2441c6011fe5f76b1c6300e8078ed036ef72 100644
+index f65af8f..34be244 100644
 --- a/vllm_ascend/models/deepseek_v4/model.py
 +++ b/vllm_ascend/models/deepseek_v4/model.py
 @@ -791,6 +791,17 @@ class DeepseekV4DecoderLayer(nn.Module):
@@ -467,7 +562,7 @@ index f65af8f3c4755a55b43f5ed79c25ef200cc8492b..34be2441c6011fe5f76b1c6300e8078e
                          weight_loader = getattr(param, "weight_loader", default_weight_loader)
                          weight_loader(param, loaded_weight)
 diff --git a/vllm_ascend/models/deepseek_v4/vision.py b/vllm_ascend/models/deepseek_v4/vision.py
-index 2e93646a9ff2c941ff12eb0fdb385809e39e059a..074b459628f924f39d460b58ae7d260fd60150aa 100644
+index 2e93646..074b459 100644
 --- a/vllm_ascend/models/deepseek_v4/vision.py
 +++ b/vllm_ascend/models/deepseek_v4/vision.py
 @@ -11,6 +11,7 @@ from functools import lru_cache
@@ -556,7 +651,7 @@ index 2e93646a9ff2c941ff12eb0fdb385809e39e059a..074b459628f924f39d460b58ae7d260f
  
  class DeepseekV4VisionBlock(nn.Module):
 diff --git a/vllm_ascend/ops/fused_moe/routed_experts.py b/vllm_ascend/ops/fused_moe/routed_experts.py
-index 7ce08c31a63294134f805290aa66d48bdad1c580..5d31376f8f700e29a3fc72ccccbd66a61bb851f3 100644
+index 7ce08c3..5d31376 100644
 --- a/vllm_ascend/ops/fused_moe/routed_experts.py
 +++ b/vllm_ascend/ops/fused_moe/routed_experts.py
 @@ -105,7 +105,7 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
@@ -589,7 +684,7 @@ index 7ce08c31a63294134f805290aa66d48bdad1c580..5d31376f8f700e29a3fc72ccccbd66a6
      def update_expert_map(self, new_expert_map: torch.Tensor | None = None) -> None:
          """Update the upstream map or preserve the legacy Ascend update API."""
 diff --git a/vllm_ascend/ops/fused_moe/router/fused_topk_router.py b/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
-index a90cfafa9810d4af8637f48bc849bd8fa08dd924..8e81b15fe6467ad0dd169d1ada706543024a7d1a 100644
+index a90cfaf..8e81b15 100644
 --- a/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
 +++ b/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
 @@ -180,7 +180,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
@@ -602,7 +697,7 @@ index a90cfafa9810d4af8637f48bc849bd8fa08dd924..8e81b15fe6467ad0dd169d1ada706543
                      router_logits=router_logits,
                      input_ids=input_ids,
 diff --git a/vllm_ascend/ops/rotary_embedding.py b/vllm_ascend/ops/rotary_embedding.py
-index 5b7b4a93652d950830cefdc7bba45397ff89b04a..c0e4a776116445f4e388a9ae8a8560c89fe026b9 100644
+index 5b7b4a9..c0e4a77 100644
 --- a/vllm_ascend/ops/rotary_embedding.py
 +++ b/vllm_ascend/ops/rotary_embedding.py
 @@ -91,12 +91,16 @@ def set_cos_and_sin(vllm_config, max_num_reqs, decode_token_per_req, dtype, devi
@@ -624,7 +719,7 @@ index 5b7b4a93652d950830cefdc7bba45397ff89b04a..c0e4a776116445f4e388a9ae8a8560c8
      # Do not copy indexer RoPE (last dim 32) into a 0-width MLA buffer.
      if _cos_mla is not None and _cos_mla.shape[-1] == 0:
 diff --git a/vllm_ascend/worker/model_runner_v1.py b/vllm_ascend/worker/model_runner_v1.py
-index 30c76975b5ec629e97a95f274e1765f5483efd21..6676ef12982891a3b0d6d557592fa20dcb5180e3 100644
+index 30c7697..6676ef1 100644
 --- a/vllm_ascend/worker/model_runner_v1.py
 +++ b/vllm_ascend/worker/model_runner_v1.py
 @@ -5260,7 +5260,24 @@ class NPUModelRunner(GPUModelRunner):
@@ -654,7 +749,7 @@ index 30c76975b5ec629e97a95f274e1765f5483efd21..6676ef12982891a3b0d6d557592fa20d
                  elif use_compressed_cache and layer_name not in kv_cache_raw_tensors:
                      if self.vllm_config.kv_transfer_config is None:
 diff --git a/vllm_ascend/worker/utils.py b/vllm_ascend/worker/utils.py
-index 8d80e2b0589dde5ed6115e36b508d2d240262646..c06dfc18c3268ae1dcd13ea52e875b7bba4c37e7 100644
+index 8d80e2b..c06dfc1 100644
 --- a/vllm_ascend/worker/utils.py
 +++ b/vllm_ascend/worker/utils.py
 @@ -51,6 +51,40 @@ def copy_kv_cache_blocks_inplace(
@@ -699,10 +794,26 @@ index 8d80e2b0589dde5ed6115e36b508d2d240262646..c06dfc18c3268ae1dcd13ea52e875b7b
      for tensor in cache_tensors:
          assert tensor.device == device
 diff --git a/vllm_ascend/worker/v2/attn_utils.py b/vllm_ascend/worker/v2/attn_utils.py
-index 4f71e53e676aa43cd4509812e3767ea13a72c94c..9c89b568d80f95cfdb1d9302428a5072128cb320 100644
+index 4f71e53..952b812 100644
 --- a/vllm_ascend/worker/v2/attn_utils.py
 +++ b/vllm_ascend/worker/v2/attn_utils.py
-@@ -1159,7 +1159,8 @@ def _allocate_kv_cache(
+@@ -372,6 +372,7 @@ def build_attn_metadata(
+     attn_groups: list[list[AttentionGroup]],
+     num_reqs: int,
+     num_actual_reqs: int | None = None,
++    mm_req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None,
+     num_tokens: int,
+     query_start_loc_gpu: torch.Tensor,
+     query_start_loc_cpu: torch.Tensor,
+@@ -511,6 +512,7 @@ def build_attn_metadata(
+         )
+         common_attn_metadata = AscendCommonAttentionMetadata(
+             query_start_loc=query_start_loc_gpu,
++            mm_req_doc_ranges=mm_req_doc_ranges,
+             query_start_loc_cpu=query_start_loc_cpu,
+             seq_lens_cpu=seq_lens_cpu,
+             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+@@ -1159,7 +1161,8 @@ def _allocate_kv_cache(
      # once here; allocating tensor.size for every descriptor duplicates the
      # full cache pool and can OOM before the second tensor is initialized.
      hybrid_backing: torch.Tensor | None = None
@@ -712,7 +823,7 @@ index 4f71e53e676aa43cd4509812e3767ea13a72c94c..9c89b568d80f95cfdb1d9302428a5072
          tensor_sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
          if len(tensor_sizes) != 1:
              raise ValueError("Hybrid KV cache tensors must share one backing allocation.")
-@@ -1633,6 +1634,21 @@ def _reshape_kv_cache_v2(
+@@ -1633,6 +1636,21 @@ def _reshape_kv_cache_v2(
              if isinstance(group_spec, AscendSFAIndexerCacheSpec):
                  assert kv_cache_config is not None
                  raw_cache = kv_cache_raw_tensors[layer_name]
@@ -734,7 +845,7 @@ index 4f71e53e676aa43cd4509812e3767ea13a72c94c..9c89b568d80f95cfdb1d9302428a5072
                  assert isinstance(raw_cache, tuple)
  
                  if group_spec.scale_dim:
-@@ -1647,26 +1663,61 @@ def _reshape_kv_cache_v2(
+@@ -1647,26 +1665,61 @@ def _reshape_kv_cache_v2(
                  num_blocks = sum_page_size_bytes // group_spec.page_size_bytes
                  assert num_blocks >= kv_cache_config.num_blocks
  
@@ -802,3 +913,43 @@ index 4f71e53e676aa43cd4509812e3767ea13a72c94c..9c89b568d80f95cfdb1d9302428a5072
                      kv_caches[layer_name] = (indexer_k_cache, indexer_scale_cache)
  
                  continue
+@@ -1972,3 +2025,4 @@ def build_attn_metadata_factory(
+         yield
+     finally:
+         _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = raw  # restore
++
+diff --git a/vllm_ascend/worker/v2/model_states/default.py b/vllm_ascend/worker/v2/model_states/default.py
+index 0784c40..f67197a 100644
+--- a/vllm_ascend/worker/v2/model_states/default.py
++++ b/vllm_ascend/worker/v2/model_states/default.py
+@@ -284,10 +284,25 @@ class AscendModelState(DefaultModelState):
+         build_metadata: Callable[..., Any] = build_attn_metadata
+         if self.device_metadata is not None:
+             build_metadata = partial(self.device_metadata.run_build, build_attn_metadata)
++        mm_req_doc_ranges = None
++        span_modulus = getattr(self.model_config.hf_text_config, "mm_prefix_span_leading_pad_modulus", 0)
++        if self.supports_mm_inputs and self.encoder_cache is not None and self.model_config.is_mm_prefix_lm and span_modulus:
++            mm_req_doc_ranges = {}
++            for req_idx, req_id in enumerate(input_batch.req_ids[:num_actual_reqs]):
++                ranges = []
++                for feature in self.encoder_cache.mm_features.get(req_id, ()):
++                    if feature.modality not in ("image", "video"):
++                        continue
++                    pos = feature.mm_position
++                    pad = span_modulus - 1 - pos.offset % span_modulus
++                    ranges.append((pos.offset + pad, pos.offset + pos.length - 1))
++                if ranges:
++                    mm_req_doc_ranges[req_idx] = ranges
+         self.attn_metadata = build_metadata(
+             attn_groups=attn_groups,
+             num_reqs=num_reqs,
+             num_actual_reqs=num_actual_reqs,
++            mm_req_doc_ranges=mm_req_doc_ranges,
+             num_tokens=num_input_tokens,
+             num_actual_tokens=num_actual_tokens,
+             num_input_tokens=num_input_tokens,
+@@ -325,3 +340,4 @@ class AscendModelState(DefaultModelState):
+                     manager.restore_copy_sfa_tails(metadata)
+                     break
+         return self.attn_metadata
++
