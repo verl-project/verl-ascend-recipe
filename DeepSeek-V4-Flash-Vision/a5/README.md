@@ -4,6 +4,8 @@
 
 训练 batch 为 32，每题采样 8 次。复用固定 veRL 的默认 Geo3K 奖励：90% 答案准确率＋10% 格式分。
 
+以下命令从 `DeepSeek-V4-Flash-Vision/a5/` 目录执行。
+
 ## 1. 准备源码和运行环境
 
 | 组件 | 固定版本或配置 |
@@ -12,13 +14,13 @@
 | A5 运行环境 | CANN 9.2.1，torch-npu 2.10.0.post7 |
 | Transformers | 5.14.1 |
 | veRL 基础版本 | [`5b550b0c3dad8c7bb7aab834a3fe195f8cdfc517`](https://github.com/verl-project/verl/commit/5b550b0c3dad8c7bb7aab834a3fe195f8cdfc517) |
-| veRL 配套补丁 | [verl-dsv4-vision-a5.patch](../patch/A5/dsv4-vision-post7/verl-dsv4-vision-a5.patch)，必须应用到上述基础提交 |
+| veRL 配套补丁 | [verl-dsv4-vision-a5.patch](../patch/verl-dsv4-vision-a5.patch)，必须应用到上述基础提交 |
 | 推理 | vLLM 0.30.0，vLLM Ascend `83c11467`，应用锁文件中的补丁 |
 | 源码 | 10 个仓库的精确提交、6 份补丁，见 `source-lock-post7.json` |
 
 实际运行的 veRL 为上述基础提交加配套补丁，不能只安装基础提交；应用后的预期 Git tree 和补丁 SHA-256 由 `source-lock-post7.json` 校验。
 
-根目录安装器从 [REQUIRED_VERL.txt](REQUIRED_VERL.txt) 读取 veRL 基础提交和安装命令。补丁的版本信息统一由源码清单维护。回放脚本根据 [post7 源码清单](source-lock-post7.json) 校验[仓内补丁目录](../patch/A5/dsv4-vision-post7/)的顺序、SHA-256 和预期 Git tree。使用 Linux、Python 3.12 和 Git。单独运行 `python3 replay_source_patches.py` 可离线验证清单和补丁文件；加 `--output` 会获取固定上游源码并回放补丁。
+根目录安装器从 [REQUIRED_VERL.txt](REQUIRED_VERL.txt) 读取 veRL 基础提交和安装命令。补丁的版本信息统一由源码清单维护。回放脚本根据 [post7 源码清单](source-lock-post7.json) 校验[仓内补丁目录](../patch/)的顺序、SHA-256 和预期 Git tree。使用 Linux、Python 3.12 和 Git。单独运行 `python3 replay_source_patches.py` 可离线验证清单和补丁文件；加 `--output` 会获取固定上游源码并回放补丁。
 
 ```bash
 python3 replay_source_patches.py --output "$PWD/sources"
@@ -73,11 +75,11 @@ export RAY_NODE_IPS=192.0.2.10,192.0.2.11,192.0.2.12,192.0.2.13
 export EXTENSIONS_DIR=/shared/dsv4/extensions/run-01
 export OUTPUT_ROOT=/shared/dsv4/runs/run-01
 
-python ../examples/launch_dsv4_vision_a5_grpo.py --check-config
-python ../examples/launch_dsv4_vision_a5_grpo.py --launch
+python launch_dsv4_vision_a5_grpo.py --check-config
+python launch_dsv4_vision_a5_grpo.py --launch
 ```
 
-[启动脚本](../examples/launch_dsv4_vision_a5_grpo.py) 内含训练、Rollout、HCCL／TransferQueue 和数值对齐参数。已移除固定源码和历史加载路径均未使用的相关性转储与不匹配暂停开关。`--example` 可查看启动参数示例，`--dry-run` 可预览实际参数。
+[启动脚本](launch_dsv4_vision_a5_grpo.py) 内含训练、Rollout、HCCL／TransferQueue 和数值对齐参数。已移除固定源码和历史加载路径均未使用的相关性转储与不匹配暂停开关。`--example` 可查看启动参数示例，`--dry-run` 可预览实际参数。
 
 ## 文件说明
 
@@ -87,9 +89,9 @@ python ../examples/launch_dsv4_vision_a5_grpo.py --launch
 | [REQUIRED_VERL.txt](REQUIRED_VERL.txt) | 记录 veRL 基础提交和通用安装器使用的版本信息。 |
 | [source-lock-post7.json](source-lock-post7.json) | 锁定 10 个仓库、6 份补丁的顺序与 SHA-256，并记录预期 Git tree。 |
 | [replay_source_patches.py](replay_source_patches.py) | 校验仓内补丁并应用到固定源码。 |
-| [launch_dsv4_vision_a5_grpo.py](../examples/launch_dsv4_vision_a5_grpo.py) | 内嵌四机 Hydra 参数，检查运行输入和 Ray 资源，启动 GRPO。 |
-| [verl-dsv4-vision-a5.patch](../patch/A5/dsv4-vision-post7/verl-dsv4-vision-a5.patch) | 提供固定 veRL 版本所需的 DSv4 Vision 训练和 Rollout 适配。 |
-| [readme_A5.md](../readme_A5.md) | 在现有 A5 指南中添加这套四机 Vision recipe 的入口。 |
+| [launch_dsv4_vision_a5_grpo.py](launch_dsv4_vision_a5_grpo.py) | 内嵌四机 Hydra 参数，检查运行输入和 Ray 资源，启动 GRPO。 |
+| [verl-dsv4-vision-a5.patch](../patch/verl-dsv4-vision-a5.patch) | 提供固定 veRL 版本所需的 DSv4 Vision 训练和 Rollout 适配。 |
+| [readme_A5.md](../../DeepSeek-V4-Flash/readme_A5.md) | 在现有 A5 指南中添加这套四机 Vision recipe 的入口。 |
 | [training-100steps.png](training-100steps.png) | 完整 BF16 四机 100 步的 reward、准确率和训推一致性趋势图。 |
 | [training-100steps.csv](training-100steps.csv) | 趋势图对应的逐步指标，包含评测点和 step 耗时。 |
 

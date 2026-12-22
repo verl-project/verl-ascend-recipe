@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 
 RECIPE_DIR = Path(__file__).resolve().parent.parent
-PATCH_DIR = RECIPE_DIR / "patch/A5/dsv4-vision-post7"
+PATCH_DIR = RECIPE_DIR / "patch"
 LOCK_FILE = Path(__file__).with_name("source-lock-post7.json")
 
 

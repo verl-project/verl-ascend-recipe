@@ -29,7 +29,7 @@
       },
       "expected_candidate_tree": "729b1c035cce56788ae4f933a3c1f89efcd9aaf7",
       "candidate_patch_series": [
-        "MindSpeed-Bridge/dsv4-vision-thd-r3.patch"
+        "MindSpeed-Bridge.patch"
       ],
       "candidate_patch_series_sha256": "50be3c0140cff1a32f4b2be41dd0376d209af3b8a00525d977fdfb12a722454f"
     },
