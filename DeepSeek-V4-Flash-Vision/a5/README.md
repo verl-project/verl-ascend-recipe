@@ -47,8 +47,43 @@ python "$VERL_DIR/examples/data_preprocess/geo3k.py" \
 export TRAIN_FILE="$PWD/geo3k/train.parquet"
 export VAL_FILE="$PWD/geo3k/test.parquet"
 export MODEL_PATH=/shared/models/dsv4-vision-bf16
-export PROCESSOR_DIR=/shared/models/dsv4-vision-processor
 ```
+
+### 将 Processor 放入模型目录
+
+运行时只使用 `MODEL_PATH`，不再设置 `data.processor` 或 `PROCESSOR_DIR`。在新准备的独立模型目录中执行以下步骤，勿直接覆盖正在使用的共享模型目录。先按公开输入准备包构建 Processor，再将 `PROCESSOR_ARTIFACT` 设为该产物路径。
+
+```bash
+export PROCESSOR_ARTIFACT=/path/to/prepared-processor
+python - <<'PY'
+import os
+from pathlib import Path
+from transformers import AutoProcessor, AutoTokenizer
+
+model = Path(os.environ["MODEL_PATH"])
+artifact = Path(os.environ["PROCESSOR_ARTIFACT"])
+# 保留模型配置与 Tokenizer；先核对词表和特殊 Token 身份。
+a = AutoTokenizer.from_pretrained(model, trust_remote_code=True, local_files_only=True)
+b = AutoTokenizer.from_pretrained(artifact, trust_remote_code=True, local_files_only=True)
+assert a.get_vocab() == b.get_vocab()
+assert a.all_special_ids == b.all_special_ids
+names = ("processor_config.json", "processing_deepseek_v4.py", "encoding_dsv4.py",
+         "LICENSE.deepseek", "LICENSE.vllm-ascend")
+files = [(model / name, (artifact / name).read_bytes()) for name in names]
+for path, data in files:
+    if path.exists() and path.read_bytes() != data:
+        raise ValueError(f"Refusing to overwrite different file: {path}")
+for path, data in files:
+    if not path.exists():
+        with path.open("xb") as stream:
+            stream.write(data)
+processor = AutoProcessor.from_pretrained(model, trust_remote_code=True, local_files_only=True)
+assert processor.image_processor is not None
+print(type(processor).__name__)
+PY
+```
+
+不要将 Processor 产物的 `config.json` 覆盖模型配置，也不要将 `save_pretrained()` 直接写入权重目录。若 BF16 转换产物没有 Tokenizer，应先加入同一固定模型版本的 `tokenizer.json` 和 `tokenizer_config.json`，再执行上述检查。权重分片、索引及 BF16 配置保持不变。
 
 ## 3. 启动四机任务
 
@@ -129,10 +164,14 @@ BS32、每题 8 个响应、输入上限 1024、输出上限 512，100 steps、4
 | 检查 | 结果与边界 |
 | --- | --- |
 | 源码与补丁 | 固定提交上的补丁重放、SHA-256 和预期 Git tree 校验通过。 |
-| Processor | Transformers 5.14.1 标准加载、三种尺寸合成图像处理、媒体 Token 展开／收回及保存重载通过 CPU 检查；未覆盖模型前向。 |
+| Processor | 标准加载、三种尺寸图像对照与保存重载通过 CPU 检查；Linux／Transformers 5.14.1 下两个独立进程通过同目录 `HFModelConfig` 加载、视觉 Builder 选择和媒体 Token 往返。未启动 Ray 服务或模型前向。 |
 | Bridge 与权重导出 | 配置分发、Provider 字段和 PP 导出异常处理的 CPU 检查通过；不替代真实模型构造和 PP 通信。 |
 | 权重复制 | BF16/FP32 复制的 CPU 对照通过；NPU 加载尚待回归。 |
 | 完整包测试 | Windows 上原 tokenizer 测试收集被 TransferQueue 的 Linux 专用 `os.register_at_fork` 接口阻断，不计为通过。 |
 | 四机运行 | 当前精简版本尚未完成硬件回归；checkpoint 保存与续训未验收。 |
 
 清理前运行使用了 A5 IPC 早返回及扩展缓存保护。当前版本恢复上游 IPC、缓存处理、vLLM 权重复制和 120 秒 Coordinator 等待，并精简了 Bridge／Processor 加载和导出兼容逻辑。因此仍需验证冷启动、多 worker 并发初始化、权重同步及训推一致性。原 IPC 路径曾出现 `npu-smi` 查询退出码 206，扩展缓存锁处理也存在删除缓存目录的风险；请使用任务专属扩展缓存目录。
+
+初始加载使用原生 HF 权重入口（`use_dist_checkpointing=False`）。当前配置关闭保存和续训；若需要分布式 checkpoint，应显式配置对应路径并另行验收。TP1 数值对齐复用 veRL 的 `logprobs_from_logits_naive()`，保留 FP32 计算和 TP 分支条件。
+
+上述配置替代与函数复用已通过 36 组 CPU 输出／梯度逐元素对照、6 组分支检查和初始 HF 加载调用对照；TP 组和分布式 CE 在该检查中使用测试替身，不作为真实 TP 通信或 checkpoint 保存恢复的验收。

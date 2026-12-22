@@ -1,46 +1,8 @@
 diff --git a/verl/experimental/agent_loop/agent_loop.py b/verl/experimental/agent_loop/agent_loop.py
-index 306d01e..813c3ca 100644
+index 306d01e..6f55d46 100644
 --- a/verl/experimental/agent_loop/agent_loop.py
 +++ b/verl/experimental/agent_loop/agent_loop.py
-@@ -63,6 +63,7 @@ from verl.utils.tokenizer import (
-     build_multimodal_processor_inputs,
-     get_processor_token_id,
- )
-+from verl.utils.tokenizer.tokenizer import hf_processor
- from verl.utils.tokenizer.continuous_token_wiring import create_continuous_token_builder
- from verl.workers.config import (
-     HFModelConfig,
-@@ -524,6 +525,29 @@ class AgentLoopWorker:
-         self.dataset_cls = get_dataset_class(config.data)
-         self.tokenizer = self.model_config.tokenizer
-         self.processor = self.model_config.processor
-+        # ``data.processor`` may intentionally live outside the model/checkpoint
-+        # directory (for example, when the mounted weight directory is pruned).
-+        # The trainer already supports that layout, but AgentLoopWorker rebuilds
-+        # HFModelConfig in each Ray process and previously looked only under
-+        # ``actor_rollout_ref.model.path``.  That silently selected the text-only
-+        # Continuous Token builder and dropped image sentinel blocks.
-+        data_processor_path = config.data.get("processor", None)
-+        if self.processor is None and data_processor_path is not None:
-+            self.processor = hf_processor(
-+                data_processor_path,
-+                trust_remote_code=model_config.get("trust_remote_code", False),
-+            )
-+        if data_processor_path is not None:
-+            if self.processor is None:
-+                raise RuntimeError(
-+                    f"Configured data.processor={data_processor_path!r} could not be loaded "
-+                    "inside AgentLoopWorker. Refusing to run a multimodal rollout as text-only."
-+                )
-+            if getattr(self.processor, "image_processor", None) is None:
-+                raise RuntimeError(
-+                    f"Configured data.processor={data_processor_path!r} loaded as "
-+                    f"{type(self.processor).__name__}, but has no image_processor."
-+                )
-         hf_model_type = getattr(self.model_config.hf_config, "model_type", None)
-         self.hf_model_type: str | None = hf_model_type if isinstance(hf_model_type, str) else None
-         self.mm_processor_kwargs = config.data.get("mm_processor_kwargs", {})
-@@ -901,16 +925,43 @@ class AgentLoopWorker:
+@@ -901,16 +901,43 @@ class AgentLoopWorker:
          # processor triggers a double-expansion error. Collapsing at the token-id
          # level (using the processor-resolved placeholder ids) is model-agnostic
          # and leaves the well-behaved (special-token) placeholders untouched.
@@ -233,53 +195,30 @@ index a88e89a..2a0b0de 100644
              prompts = torch.tensor(output.prompt_ids, dtype=torch.int64)
              responses = torch.tensor(output.response_ids, dtype=torch.int64)
              input_ids = torch.cat([prompts, responses], dim=0)
-diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
-index 01723eb..acc00ba 100644
---- a/verl/trainer/ppo/v1/trainer_base.py
-+++ b/verl/trainer/ppo/v1/trainer_base.py
-@@ -705,6 +705,18 @@ class PPOTrainer(ABC):
-         # Used for multimodal LLM, could be None
-         self.processor = model_config.processor
- 
-+        if self.processor is None:
-+            _data_processor = self.config.data.get("processor", None)
-+            if _data_processor is not None:
-+                from verl.utils.tokenizer.tokenizer import hf_processor
-+
-+                self.processor = hf_processor(
-+                    _data_processor,
-+                    trust_remote_code=self.config.actor_rollout_ref.model.trust_remote_code,
-+                )
-+                if self.processor is not None and not getattr(self.processor, "chat_template", None):
-+                    self.processor.chat_template = getattr(self.tokenizer, "chat_template", None)
-+
-     def _init_dataloader(self):
-         """Initialize train and validate dataloader."""
-         self.train_dataset = create_rl_dataset(
 diff --git a/verl/utils/megatron/tensor_parallel.py b/verl/utils/megatron/tensor_parallel.py
-index dc7a3f8..cc808d7 100644
+index dc7a3f8..d818afb 100644
 --- a/verl/utils/megatron/tensor_parallel.py
 +++ b/verl/utils/megatron/tensor_parallel.py
-@@ -17,6 +17,7 @@ Utilities for using tensor_parallel in megatron
+@@ -16,6 +16,7 @@
+ Utilities for using tensor_parallel in megatron
  """
  
- from typing import TYPE_CHECKING
 +import os
+ from typing import TYPE_CHECKING
  
  import torch
- import torch.distributed as dist
 @@ -207,6 +208,14 @@ def vocab_parallel_log_probs_from_logits(logits, labels):
      """TODO(zhangchi.usc1992): We may change the implementation later"""
      from megatron.core import tensor_parallel
  
 +    if os.environ.get("DSV4_FP32_LOGPROBS", "0") == "1":
 +        # serve 侧 log_softmax 在 fp32 计算；对齐训练侧 logsumexp 精度，消除系统性偏置。
-+        # .float() 同时产生副本，避免 cross_entropy 的 in-place 减法污染原始 logits。
++        # BF16 inputs are promoted to FP32; already-FP32 inputs are not copied.
 +        logits = logits.float()
 +    if os.environ.get("DSV4_ALIGN_LOGSOFTMAX") == "1" and mpu.get_tensor_model_parallel_world_size() == 1:
-+        flat = logits.reshape(-1, logits.shape[-1])
-+        log_probs = flat.log_softmax(dim=-1, dtype=torch.float32)
-+        return log_probs.gather(1, labels.reshape(-1, 1)).reshape(labels.shape)
++        from verl.utils.torch_functional import logprobs_from_logits_naive
++
++        return logprobs_from_logits_naive(logits.float(), labels)
      return -tensor_parallel.vocab_parallel_cross_entropy(vocab_parallel_logits=logits, target=labels)
  
  
@@ -435,7 +374,7 @@ index 0000000..a8d647a
 +                reverted += 1
 +    return reverted
 diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/engine/megatron/transformer_impl.py
-index 354c3a3..8baaf6c 100644
+index 354c3a3..690239a 100644
 --- a/verl/workers/engine/megatron/transformer_impl.py
 +++ b/verl/workers/engine/megatron/transformer_impl.py
 @@ -160,6 +160,16 @@ def _attach_dcp_recorded_routes(losses_reduced: list[dict], layers_topk_idx: tor
@@ -464,15 +403,6 @@ index 354c3a3..8baaf6c 100644
          from verl.models.mcore.bridge import AutoBridge
  
          # Use Megatron-Bridge to convert HF config to Megatron config
-@@ -449,7 +461,7 @@ class MegatronEngine(BaseEngine):
-         self.tf_config = updated_tf_config
-         print(f"module: {len(module)}")
- 
--        if self.engine_config.use_dist_checkpointing:
-+        if self.engine_config.use_dist_checkpointing and self.engine_config.dist_checkpointing_path:
-             load_mcore_dist_weights(
-                 module, self.engine_config.dist_checkpointing_path, is_value_model=self.is_value_model
-             )
 @@ -1344,7 +1356,10 @@ class MegatronEngineWithLMHead(MegatronEngine):
                  multi_modal_inputs,
                  logits_processor=logits_processor,

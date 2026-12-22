@@ -32,7 +32,6 @@ LEGACY_WORKER_ENV = {
 }
 INPUTS = (
     "MODEL_PATH",
-    "PROCESSOR_DIR",
     "TRAIN_FILE",
     "VAL_FILE",
     "OUTPUT_ROOT",
@@ -108,7 +107,7 @@ def check_files(values):
     if len(shards) != 48 or not all((model / shard).is_file() for shard in shards):
         raise ValueError("Expected all 48 checkpoint shards")
     for path in [Path(values[key]) for key in ("TRAIN_FILE", "VAL_FILE", "HC_POST_LIBRARY")] + [
-        Path(values["PROCESSOR_DIR"]) / "processor_config.json",
+        model / "processor_config.json",
         Path(values["VERL_DIR"]) / "verl/trainer/main_ppo.py",
     ]:
         if not path.is_file():
@@ -191,7 +190,6 @@ algorithm.use_kl_in_reward=False
 data.train_files=${TRAIN_FILE}
 data.val_files=${VAL_FILE}
 data.image_key=images
-+data.processor=${PROCESSOR_DIR}
 data.train_batch_size=32
 data.max_prompt_length=1024
 data.max_response_length=512
@@ -416,7 +414,7 @@ actor_rollout_ref.rollout.profiler.enable=False
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_GLOO_SERIALIZE="1"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_DISABLE_GLOO_PG="0"
 actor_rollout_ref.rollout.checkpoint_engine.backend=nccl
-actor_rollout_ref.actor.megatron.use_dist_checkpointing=True
+actor_rollout_ref.actor.megatron.use_dist_checkpointing=False
 ++ray_kwargs.ray_init.runtime_env.env_vars.TRITON_CACHE_DIR="${OUTPUT_ROOT}/triton"
 ++actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.ascend_log_path=${OUTPUT_ROOT}/ascend-logs
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_ASCEND_LOG_DIR="${OUTPUT_ROOT}/ascend-logs"
