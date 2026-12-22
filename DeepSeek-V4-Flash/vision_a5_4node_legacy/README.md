@@ -174,3 +174,9 @@ HF 导出缺项时从原 checkpoint 补齐的 30 行兜底已移除，`hf_pretra
 普通权重导出的 PP 保护仅跳过固定上游异常 `Object must exist on at least one PP rank`，其他 `ValueError` 原样抛出。四机归档存在后续层 `tid2eid` 的实际跳过记录，因此保留该行为；11 项 CPU 方法级检查通过，通信为模拟，尚未重新执行真实 PP 回归。异常文本依赖固定版本，升级时需复查。
 
 vLLM core 已恢复固定上游提交的源码，不再应用 `vllm.patch`：权重加载使用原生 `copy_()`，DP Coordinator 地址握手等待恢复为 120 秒，同时撤销 Minimax 专用入口及额外 shape 提示。BF16/FP32 加载复制的 12 项 CPU 对照通过，但不覆盖 NPU 复制算子；本轮精简属于待硬件回归候选，尚未验证恢复 120 秒后的实际启动及四机训推。历史运行结果不能替代本轮验收。
+
+veRL 候选改为仅显式注册视觉 Bridge，复用商发配置分发，撤销对 `AutoBridge.__init__` 的全局包装；视觉识别采用 `vision_config`／`vision_n_layers` 配置字段。固定 Bridge 分发 CPU 测试 21 项通过，但未覆盖完整训练环境初始化。checkpoint 恢复上游 Processor 保存接口，不再以只保存 tokenizer 代替完整 Processor。专家接收过滤和图像边界处理仍待进一步验证，本轮未执行 NPU 回归。
+
+Processor 加载已统一为标准 `AutoProcessor.from_pretrained()`，删除缺少 `auto_map` 时直接执行本地 Python 文件的兜底。请使用公开输入准备包生成的完整 Processor 目录（含 `processor_config.json` 的 `auto_map` 和配套源码）；旧的非标准目录不再兼容。固定公开文件的 SHA-256 校验、Transformers 5.14.1 标准加载、三种尺寸合成图像的逐 Tensor 对照、媒体 Token 展开／收回和保存后重新加载均通过 CPU 验证；未覆盖真实数据集、模型前向或 NPU 训推。
+
+补充运行原有 `test_tokenizer_normalize_on_cpu.py` 时，Windows 测试收集因 TransferQueue 使用 Linux 专用 `os.register_at_fork` 而中止，该测试不计为通过。上述 Processor 功能回归直接加载实际 tokenizer 模块，未导入完整 veRL／TransferQueue 包。

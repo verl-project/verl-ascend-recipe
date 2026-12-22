@@ -256,24 +256,6 @@ index 01723eb..acc00ba 100644
      def _init_dataloader(self):
          """Initialize train and validate dataloader."""
          self.train_dataset = create_rl_dataset(
-diff --git a/verl/utils/checkpoint/megatron_checkpoint_manager.py b/verl/utils/checkpoint/megatron_checkpoint_manager.py
-index 3c7d487..4244a11 100644
---- a/verl/utils/checkpoint/megatron_checkpoint_manager.py
-+++ b/verl/utils/checkpoint/megatron_checkpoint_manager.py
-@@ -1002,7 +1002,12 @@ class MegatronCheckpointManager(BaseCheckpointManager):
-             return
-         hf_config_tokenizer_path = get_hf_model_checkpoint_path(local_path)
-         if self.processing_class is not None:
--            self.processing_class.save_pretrained(hf_config_tokenizer_path)
-+            if hasattr(self.processing_class, "save_pretrained"):
-+                self.processing_class.save_pretrained(hf_config_tokenizer_path)
-+            elif hasattr(self.processing_class, "tokenizer") and hasattr(self.processing_class.tokenizer, "save_pretrained"):
-+                # DSv4 custom processor has no save_pretrained; persist tokenizer instead
-+                self.processing_class.tokenizer.save_pretrained(hf_config_tokenizer_path)
-+                logger.warning("processing_class has no save_pretrained; saved tokenizer only")
-         self.hf_config.save_pretrained(hf_config_tokenizer_path)
-         if hasattr(self.hf_config, "name_or_path") and self.hf_config.name_or_path:
-             try:
 diff --git a/verl/utils/megatron/tensor_parallel.py b/verl/utils/megatron/tensor_parallel.py
 index dc7a3f8..cc808d7 100644
 --- a/verl/utils/megatron/tensor_parallel.py
@@ -367,46 +349,10 @@ index 33d06e9..516090f 100644
 +
 +    pass
 diff --git a/verl/utils/tokenizer/tokenizer.py b/verl/utils/tokenizer/tokenizer.py
-index 65f528b..41811b9 100644
+index 65f528b..5933f8c 100644
 --- a/verl/utils/tokenizer/tokenizer.py
 +++ b/verl/utils/tokenizer/tokenizer.py
-@@ -193,7 +193,34 @@ def hf_processor(name_or_path, **kwargs):
-     from transformers import AutoConfig, AutoProcessor, PreTrainedTokenizerBase
- 
-     try:
--        processor = AutoProcessor.from_pretrained(name_or_path, **kwargs)
-+        processor = None
-+        # The c05 Processor uses local sibling modules. Keep this path scoped
-+        # to an explicitly trusted local DSv4 artifact.
-+        import json
-+        from pathlib import Path
-+
-+        artifact = Path(name_or_path)
-+        processor_file = artifact / "processing_deepseek_v4.py"
-+        if kwargs.get("trust_remote_code") and processor_file.is_file():
-+            processor_config = artifact / "processor_config.json"
-+            auto_map = {}
-+            if processor_config.is_file():
-+                auto_map = json.loads(processor_config.read_text(encoding="utf-8")).get("auto_map") or {}
-+            config = AutoConfig.from_pretrained(name_or_path, **kwargs)
-+            if config.model_type == "deepseek_v4" and not auto_map.get("AutoProcessor"):
-+                from importlib import util
-+
-+                from transformers import AutoTokenizer
-+
-+                spec = util.spec_from_file_location("dsv4_processor_direct", processor_file)
-+                module = util.module_from_spec(spec)
-+                spec.loader.exec_module(module)
-+                processor = module.DeepseekV4Processor(
-+                    tokenizer=AutoTokenizer.from_pretrained(name_or_path, **kwargs),
-+                    vocab_size=getattr(config, "vocab_size", 129280),
-+                )
-+        if processor is None:
-+            processor = AutoProcessor.from_pretrained(name_or_path, **kwargs)
-         # In newer transformers, AutoProcessor may legitimately fall back to a
-         # tokenizer backend (e.g. TokenizersBackend) for text-only models.
-         # Treat it as "no multimodal processor" and let callers use hf_tokenizer.
-@@ -228,10 +255,14 @@ def hf_processor(name_or_path, **kwargs):
+@@ -228,10 +228,14 @@ def hf_processor(name_or_path, **kwargs):
                  model_class = Glm46VModel
              case "MllamaProcessor":
                  pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
@@ -489,51 +435,27 @@ index 0000000..a8d647a
 +                reverted += 1
 +    return reverted
 diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/engine/megatron/transformer_impl.py
-index 354c3a3..d43465e 100644
+index 354c3a3..8baaf6c 100644
 --- a/verl/workers/engine/megatron/transformer_impl.py
 +++ b/verl/workers/engine/megatron/transformer_impl.py
-@@ -160,6 +160,40 @@ def _attach_dcp_recorded_routes(losses_reduced: list[dict], layers_topk_idx: tor
+@@ -160,6 +160,16 @@ def _attach_dcp_recorded_routes(losses_reduced: list[dict], layers_topk_idx: tor
          )
  
  
 +
 +def _enable_dsv4_vision_bridge() -> None:
-+    """Claim the vision bridge for DeepseekV4ForCausalLM.
-+
-+    The mindspeed autoload .pth wraps AutoBridge.from_hf_pretrained /
-+    from_hf_config and runs register_model_plugins() INSIDE the factory,
-+    which re-imports the text *_bridge modules and re-claims the shared
-+    architecture key AFTER any early register() call. Claiming once at
-+    engine-init time is therefore overwritten before dispatch. Patch
-+    AutoBridge.__init__ to re-claim on every construction: it runs after
-+    the lazy plugin scan and before the dispatch lookup.
-+    """
-+    import functools
-+
++    """Register vision handlers; the pinned Bridge selects by HF config."""
 +    from mindspeed_bridge.models.deepseek_v4_flash_vision.deepseek_v4_flash_vision_bridge import (
-+        register as _vision_register,
++        register,
 +    )
-+    import megatron.bridge.models.conversion.auto_bridge as _auto_bridge_mod
 +
-+    _vision_register()  # claim now; harmless if overwritten later
++    register()
 +
-+    auto_bridge_cls = _auto_bridge_mod.AutoBridge
-+    if getattr(auto_bridge_cls, "_dsv4_vision_claim_patched", False):
-+        return
-+    _orig_init = auto_bridge_cls.__init__
-+
-+    @functools.wraps(_orig_init)
-+    def _patched_init(self, *args, **kwargs):
-+        _vision_register()  # re-claim AFTER lazy plugin scan, BEFORE dispatch
-+        _orig_init(self, *args, **kwargs)
-+
-+    auto_bridge_cls.__init__ = _patched_init
-+    auto_bridge_cls._dsv4_vision_claim_patched = True
 +
  class MegatronEngine(BaseEngine):
      # mcore keeps model-parallel-local params resident and moves large host
      # buffers every step; pinning the whole delta snapshot set on top of that
-@@ -308,6 +342,8 @@ class MegatronEngine(BaseEngine):
+@@ -308,6 +318,8 @@ class MegatronEngine(BaseEngine):
                  }
              )
          self.provider = None
@@ -542,7 +464,7 @@ index 354c3a3..d43465e 100644
          from verl.models.mcore.bridge import AutoBridge
  
          # Use Megatron-Bridge to convert HF config to Megatron config
-@@ -449,7 +485,7 @@ class MegatronEngine(BaseEngine):
+@@ -449,7 +461,7 @@ class MegatronEngine(BaseEngine):
          self.tf_config = updated_tf_config
          print(f"module: {len(module)}")
  
@@ -551,14 +473,14 @@ index 354c3a3..d43465e 100644
              load_mcore_dist_weights(
                  module, self.engine_config.dist_checkpointing_path, is_value_model=self.is_value_model
              )
-@@ -1344,7 +1380,10 @@ class MegatronEngineWithLMHead(MegatronEngine):
+@@ -1344,7 +1356,10 @@ class MegatronEngineWithLMHead(MegatronEngine):
                  multi_modal_inputs,
                  logits_processor=logits_processor,
                  logits_processor_args=logits_processor_args,
 -                vision_model=hasattr(self.model_config.hf_config, "vision_config"),
 +                vision_model=(
 +                    hasattr(self.model_config.hf_config, "vision_config")
-+                    or any(k in type(unwrap_model(model)).__name__.lower() for k in ("vision", "vlm"))
++                    or hasattr(self.model_config.hf_config, "vision_n_layers")
 +                ),
                  pad_token_id=self.model_config.tokenizer.pad_token_id,
                  data_format=data_format,

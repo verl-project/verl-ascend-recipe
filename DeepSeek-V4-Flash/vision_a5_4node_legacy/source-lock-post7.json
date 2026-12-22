@@ -5,11 +5,11 @@
     "verl": {
       "repository": "https://github.com/verl-project/verl.git",
       "commit": "5b550b0c3dad8c7bb7aab834a3fe195f8cdfc517",
-      "expected_candidate_tree": "fc59318f585754a68d9c1ce260ae99c35773f510",
+      "expected_candidate_tree": "eb6f61725124fde1102ecb51f6e2935c0d7236ea",
       "candidate_patch_series": [
         "verl-dsv4-vision-a5.patch"
       ],
-      "candidate_patch_series_sha256": "dadb648351ee2beeb3edc58acf511d2c37415972d32669168a219950a7ce5af2"
+      "candidate_patch_series_sha256": "8bcf12a477fe8938caf6836a3dd18354dce6305f84b06ba8de71df94dba721ba"
     },
     "MindSpeed-Bridge": {
       "repository": "https://gitcode.com/Ascend/MindSpeed-Bridge",
