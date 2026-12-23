@@ -97,7 +97,8 @@ args=(
     actor_rollout_ref.rollout.enable_chunked_prefill=True
     actor_rollout_ref.rollout.free_cache_engine=True
     actor_rollout_ref.rollout.enforce_eager=False
-    actor_rollout_ref.rollout.enable_prefix_caching=False
+    # vLLM AuxOutput requires prefix caching for routed expert replay.
+    actor_rollout_ref.rollout.enable_prefix_caching=True
     +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_mode=FULL_DECODE_ONLY
     +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.rl_config.enabled=true
     actor_rollout_ref.rollout.data_parallel_size=8
