@@ -4,7 +4,7 @@
 
 ## 环境
 
-使用一台八卡 Ascend 服务器。先按 [VERL 的 Ascend 环境说明](https://github.com/verl-project/verl/tree/main/docker/ascend) 准备与设备匹配的 PyTorch、torch_npu、CANN、vLLM 和 vLLM-Ascend。安装支持 R3 的 FSDPTurbo、torchao-ascend、compressed-tensors 和支持 NPU 的 TileLang。vLLM V2 需支持返回路由专家。此入口独立于本目录旧版安装脚本和补丁。
+使用一台八卡 Ascend 服务器。先按 [VERL 的 Ascend 环境说明](https://github.com/verl-project/verl/tree/main/docker/ascend) 准备与设备匹配的 PyTorch、torch_npu、CANN、vLLM 和 vLLM-Ascend。安装支持 R3 的 FSDPTurbo、torchao-ascend、compressed-tensors 和支持 NPU 的 TileLang。vLLM V2 需支持返回路由专家，脚本已为该功能开启前缀缓存。两组均需要包含 Qwen3.5 R3 适配的 FSDPTurbo !687。此入口独立于本目录旧版安装脚本和补丁。
 
 本草稿以 [VERL fd999d4a](https://github.com/verl-project/verl/commit/fd999d4aafc296496da94e455056410764669607)、[FSDPTurbo d2d4e6d8](https://gitcode.com/Ascend/FSDPTurbo/commit/d2d4e6d838e8bb2ae4a64fb3b682b238e647aba7)、[torchao-ascend 809b881e](https://gitcode.com/Ascend/torchao-ascend/commit/809b881ef6a9d53654ef17a0a406cc00a9e41aa8) 和 [vLLM-Ascend d332c00b](https://github.com/vllm-project/vllm-ascend/commit/d332c00bb4ddd0d02475f551d5449091e214c176) 为适配基点。已检查脚本参数，主线组合仍需八卡验证。
 
@@ -34,16 +34,20 @@ TOTAL_STEPS=1 bash "$script"
 
 | 组件 | 额外行为 |
 | --- | --- |
-| [VERL 集成分支](https://github.com/JingSiyu1/verl/commit/385cd92cedab6f4d28630c8bb7c2eb6fe07912f7) | 导出前将 NPU 上的 FP32 权重转换为 BF16，按目标 EP 端点筛选专家。无法验证静态归属时回退全量导出。 |
+| [VERL 集成分支](https://github.com/JingSiyu1/verl/commit/a4af1fd50531ab222359be10a7b06cf388b500ac) | 导出前将 NPU 上的 FP32 权重转换为 BF16，按目标 EP 端点筛选专家。无法验证静态归属时回退全量导出。 |
 | [FSDPTurbo !687](https://gitcode.com/Ascend/FSDPTurbo/merge_requests/687) | 在一次前反向窗口内复用支持低精 AllGather 的权重量化结果。 |
 | [torchao-ascend !377](https://gitcode.com/Ascend/torchao-ascend/merge_requests/377) | 在同一次注意力调用内复用 QKV 的输入量化结果。 |
 | [vLLM-Ascend #27956](https://github.com/vllm-project/vllm-ascend/pull/27956) | 对符合条件的 MXFP8 MoE AllGather 输入先排序，再显式量化。该开关不改变 MC2 路径。 |
 
 ```bash
-bash "$script" --mxfp8-opt 1 --total-steps 1 --cache-bytes 536870912
+bash "$script" --mxfp8-opt 1 --total-steps 1
 ```
 
-每个引擎的缓存预算默认为 512 MiB，可通过 CACHE_BYTES 调整。eFSDP 为 1 时部分专家会走即时量化，不能根据低精 AllGather 开关判断每个专家均命中缓存。首步应核对路由重放、有效回复长度、训练和推理的 logprob 差、梯度范数、权重同步与八卡峰值显存。比较两组时固定初始模型和数据，记录实际生成 token 数。
+优化组为 Actor 和 Ref 分别开启权重量化缓存。默认预算为 9223372036854775807 字节，实际按需分配，每次前反向窗口退出后释放缓存引用。显存紧张时可用 `--cache-bytes 536870912` 将每个引擎限制在 512 MiB。预算必须为正数。
+
+优化组还会对使用 native FSDP、CPU offload、AllToAll、EP8、eFSDP1 和独立专家包装的路由专家，在主权重搬到设备之前查询缓存。命中时复用已有的 MXFP8 权重和 scale，未命中时走常规搬运与量化。单卡专家分片无跨卡聚合。传入 `--expert-pre-h2d 0` 可恢复原先的专家即时量化。通过日志的 `expert_pre_h2d_bound`、`expert_pre_h2d_hits`、`bypass_budget` 和 `peak_cached_bytes` 核对实际执行情况。
+
+首步应核对路由重放、有效回复长度、训练和推理的 logprob 差、梯度范数、权重同步与八卡峰值显存。比较两组时固定初始模型和数据，记录实际生成 token 数。
 
 命令行选项优先于同名环境变量。也可在默认组仅传单个 Hydra 参数做对照。
 

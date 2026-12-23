@@ -7,20 +7,22 @@ TRAIN_FILE="${TRAIN_FILE:-$HOME/data/geo3k/train.parquet}"
 VAL_FILE="${VAL_FILE:-$HOME/data/geo3k/test.parquet}"
 TOTAL_STEPS="${TOTAL_STEPS:-1}"
 opt=${MXFP8_OPT:-0}
-cache_bytes=${CACHE_BYTES:-536870912}
+cache_bytes=${CACHE_BYTES:-9223372036854775807}
+expert_cache=1
 # Keep Hydra arguments in their original order.
 overrides=()
 while (($#)); do
     case "$1" in
         --mxfp8-opt) opt=${2:?expected 0 or 1}; shift 2 ;;
+        --expert-pre-h2d) expert_cache=${2:?expected 0 or 1}; shift 2 ;;
         --cache-bytes) cache_bytes=${2:?expected bytes}; shift 2 ;;
         --total-steps) TOTAL_STEPS=${2:?expected step count}; shift 2 ;;
         *) overrides+=("$1"); shift ;;
     esac
 done
 set -- "${overrides[@]}"
-[[ "$opt" =~ ^[01]$ && "$cache_bytes" =~ ^[0-9]+$ && "$TOTAL_STEPS" =~ ^[1-9][0-9]*$ ]] || {
-    echo "Invalid --mxfp8-opt, --cache-bytes or --total-steps" >&2
+[[ "$opt" =~ ^[01]$ && "$expert_cache" =~ ^[01]$ && "$cache_bytes" =~ ^[1-9][0-9]*$ && "$TOTAL_STEPS" =~ ^[1-9][0-9]*$ ]] || {
+    echo "Invalid --mxfp8-opt, --expert-pre-h2d, --cache-bytes or --total-steps" >&2
     exit 2
 }
 export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-512}"
@@ -172,6 +174,9 @@ if [[ "$opt" == 1 ]]; then
     )
     for role in actor ref; do
         engine="actor_rollout_ref.$role.fsdp_config"
+        if [[ "$expert_cache" == 1 ]]; then
+            args+=("++$engine.turbo_config.quantization.quantization_plan.extra_args.expert_pre_h2d_cache=True")
+        fi
         args+=(
             "++$engine.reuse_mxfp8_qkv_inputs=True"
             "++$engine.weight_quant_cache_enabled=True"
