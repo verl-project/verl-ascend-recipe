@@ -6,6 +6,23 @@ set -euo pipefail
 TRAIN_FILE="${TRAIN_FILE:-$HOME/data/geo3k/train.parquet}"
 VAL_FILE="${VAL_FILE:-$HOME/data/geo3k/test.parquet}"
 TOTAL_STEPS="${TOTAL_STEPS:-1}"
+opt=${MXFP8_OPT:-0}
+cache_bytes=${CACHE_BYTES:-536870912}
+# Keep Hydra arguments in their original order.
+overrides=()
+while (($#)); do
+    case "$1" in
+        --mxfp8-opt) opt=${2:?expected 0 or 1}; shift 2 ;;
+        --cache-bytes) cache_bytes=${2:?expected bytes}; shift 2 ;;
+        --total-steps) TOTAL_STEPS=${2:?expected step count}; shift 2 ;;
+        *) overrides+=("$1"); shift ;;
+    esac
+done
+set -- "${overrides[@]}"
+[[ "$opt" =~ ^[01]$ && "$cache_bytes" =~ ^[0-9]+$ && "$TOTAL_STEPS" =~ ^[1-9][0-9]*$ ]] || {
+    echo "Invalid --mxfp8-opt, --cache-bytes or --total-steps" >&2
+    exit 2
+}
 export HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-512}"
 export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-1500}"
 export VLLM_USE_V2_MODEL_RUNNER=1
@@ -146,9 +163,9 @@ for role in actor ref; do
 done
 
 # Optional integration branches. See ct.md for the required revisions.
-if [[ "${MXFP8_OPT:-0}" == 1 ]]; then
-    export VLLM_ASCEND_EXPLICIT_MXFP8_AG_QUANT=1
+if [[ "$opt" == 1 ]]; then
     args+=(
+        ++actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.explicit_mxfp8_ag_quant=True
         ++actor_rollout_ref.rollout.ep_local_expert_export=True
         ++actor_rollout_ref.rollout.mxfp8_export_bf16=True
     )
@@ -157,7 +174,7 @@ if [[ "${MXFP8_OPT:-0}" == 1 ]]; then
         args+=(
             "++$engine.reuse_mxfp8_qkv_inputs=True"
             "++$engine.weight_quant_cache_enabled=True"
-            "++$engine.weight_quant_cache_max_bytes=${CACHE_BYTES:-536870912}"
+            "++$engine.weight_quant_cache_max_bytes=$cache_bytes"
         )
     done
 fi

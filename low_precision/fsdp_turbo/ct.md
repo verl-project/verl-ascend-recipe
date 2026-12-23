@@ -40,7 +40,15 @@ TOTAL_STEPS=1 bash "$script"
 | [vLLM-Ascend #27956](https://github.com/vllm-project/vllm-ascend/pull/27956) | 对符合条件的 MXFP8 MoE AllGather 输入先排序，再显式量化。该开关不改变 MC2 路径。 |
 
 ```bash
-MXFP8_OPT=1 TOTAL_STEPS=1 bash "$script"
+bash "$script" --mxfp8-opt 1 --total-steps 1 --cache-bytes 536870912
 ```
 
 每个引擎的缓存预算默认为 512 MiB，可通过 CACHE_BYTES 调整。eFSDP 为 1 时部分专家会走即时量化，不能根据低精 AllGather 开关判断每个专家均命中缓存。首步应核对路由重放、有效回复长度、训练和推理的 logprob 差、梯度范数、权重同步与八卡峰值显存。比较两组时固定初始模型和数据，记录实际生成 token 数。
+
+命令行选项优先于同名环境变量。也可在默认组仅传单个 Hydra 参数做对照。
+
+~~~bash
+bash "$script" --total-steps 3 ++actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.explicit_mxfp8_ag_quant=True
+~~~
+
+显式设置 false 可覆盖旧版量化环境开关。该配置只影响符合条件的 MoE AllGather，保留 MC2 和已量化输入的处理方式。
