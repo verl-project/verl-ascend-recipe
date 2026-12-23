@@ -1,0 +1,46 @@
+# Qwen3.5-35B-A3B 的 MXFP8 在线量化与路由重放
+
+[启动脚本](examples/Qwen3.5-35B-A3B/run_qwen3_5_35b_fsdp_turbo_ct.sh) 使用 VERL 的 compressed-tensors 接口。加载原始 Hugging Face 检查点，Actor 在同步时为 rollout 生成量化权重和 scale。无需离线生成 ModelSlim 权重。训练侧由 FSDPTurbo 配置 Linear 和 MoE 的 MXFP8 计算，训练与推理均跳过 linear_attn。
+
+## 环境
+
+使用一台八卡 Ascend 服务器。先按 [VERL 的 Ascend 环境说明](https://github.com/verl-project/verl/tree/main/docker/ascend) 准备与设备匹配的 PyTorch、torch_npu、CANN、vLLM 和 vLLM-Ascend。安装支持 R3 的 FSDPTurbo、torchao-ascend、compressed-tensors 和支持 NPU 的 TileLang。vLLM V2 需支持返回路由专家。此入口独立于本目录旧版安装脚本和补丁。
+
+本草稿以 [VERL fd999d4a](https://github.com/verl-project/verl/commit/fd999d4aafc296496da94e455056410764669607)、[FSDPTurbo d2d4e6d8](https://gitcode.com/Ascend/FSDPTurbo/commit/d2d4e6d838e8bb2ae4a64fb3b682b238e647aba7)、[torchao-ascend 809b881e](https://gitcode.com/Ascend/torchao-ascend/commit/809b881ef6a9d53654ef17a0a406cc00a9e41aa8) 和 [vLLM-Ascend d332c00b](https://github.com/vllm-project/vllm-ascend/commit/d332c00bb4ddd0d02475f551d5449091e214c176) 为适配基点。已检查脚本参数，主线组合仍需八卡验证。
+
+## 准备与运行
+
+在 VERL 源码根目录准备 Geo3K。已有相同格式的文件时可跳过。
+
+```bash
+mkdir -p "$HOME/data/geo3k"
+python examples/data_preprocess/geo3k.py --local_save_dir "$HOME/data/geo3k"
+```
+
+在本配方仓库根目录执行。将 MODEL_PATH 指向实际的原始模型目录。可通过 TRAIN_FILE 和 VAL_FILE 指定其他 parquet 文件。
+
+```bash
+export MODEL_PATH="$HOME/models/Qwen3.5-35B-A3B"
+script=low_precision/fsdp_turbo/examples/Qwen3.5-35B-A3B/run_qwen3_5_35b_fsdp_turbo_ct.sh
+bash "$script" --cfg job
+TOTAL_STEPS=1 bash "$script"
+```
+
+默认采用静态微批。每步 128 条输入，每条生成 5 个回复。输入上限 2048，回复上限 6144，ignore_eos 开启。Actor、old logprob、Ref 的每卡微批分别为 4、1、2 条。训练使用 FSDP8 和 EP8，推理使用 TP1、DP8 和 EP8。R3 开启，bypass 关闭。训练保留主线 FP32 主参数默认值，Actor 梯度归约为 BF16。默认关闭评估和保存检查点。
+
+## 可选优化
+
+只有以下四个改动都在当前 Python 环境中时再设置 MXFP8_OPT=1。
+
+| 组件 | 额外行为 |
+| --- | --- |
+| [VERL 集成分支](https://github.com/JingSiyu1/verl/commit/385cd92cedab6f4d28630c8bb7c2eb6fe07912f7) | 导出前将 NPU 上的 FP32 权重转换为 BF16，按目标 EP 端点筛选专家。无法验证静态归属时回退全量导出。 |
+| [FSDPTurbo !687](https://gitcode.com/Ascend/FSDPTurbo/merge_requests/687) | 在一次前反向窗口内复用支持低精 AllGather 的权重量化结果。 |
+| [torchao-ascend !377](https://gitcode.com/Ascend/torchao-ascend/merge_requests/377) | 在同一次注意力调用内复用 QKV 的输入量化结果。 |
+| [vLLM-Ascend #27956](https://github.com/vllm-project/vllm-ascend/pull/27956) | 对符合条件的 MXFP8 MoE AllGather 输入先排序，再显式量化。该开关不改变 MC2 路径。 |
+
+```bash
+MXFP8_OPT=1 TOTAL_STEPS=1 bash "$script"
+```
+
+每个引擎的缓存预算默认为 512 MiB，可通过 CACHE_BYTES 调整。eFSDP 为 1 时部分专家会走即时量化，不能根据低精 AllGather 开关判断每个专家均命中缓存。首步应核对路由重放、有效回复长度、训练和推理的 logprob 差、梯度范数、权重同步与八卡峰值显存。比较两组时固定初始模型和数据，记录实际生成 token 数。
