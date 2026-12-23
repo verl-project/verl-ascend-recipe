@@ -1,6 +1,7 @@
 import argparse
 import csv
 import json
+import sys
 from pathlib import Path
 from dataclasses import replace
 from .config import load_config, GIB
@@ -8,6 +9,10 @@ from .estimator import MemoryEstimator
 
 
 def main():
+    if any(arg.startswith(("+estimator.", "++estimator.")) for arg in sys.argv[1:]):
+        from .kimi_k3.__main__ import main as estimate_k3
+
+        return estimate_k3()
     parser = argparse.ArgumentParser(description="FSDPTurbo analytical memory estimator")
     parser.add_argument("config")
     parser.add_argument("--rank", type=int, action="append", help="repeat for selected ranks; default all")

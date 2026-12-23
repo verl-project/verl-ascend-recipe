@@ -2,6 +2,10 @@
 
 按物理卡估算verl的GRPO和PPO工作流显存，覆盖rollout、参考与奖励模型打分、actor/critic更新、权重同步和checkpoint。训练阶段复用FSDPTurbo显存模型，可单独运行。估算器使用抽象时序，核心只依赖Python标准库。
 
+## Kimi K3 同步 GRPO
+
+在配方指定的 verl 环境中运行 `bash examples/kimi_k3/estimate.sh four`，可以在启动 Ray 之前核对四机配置。估算器沿用训练的 Hydra overrides，分别报告首次更新前后各阶段的单卡显存。详见 [K3 配置、算例与估算边界](examples/kimi_k3/README.md)。
+
 ## verl工作流估算
 
 在仓库根目录运行以下两个配置。安装本项目后，也可使用 `verl-memory` 命令。
