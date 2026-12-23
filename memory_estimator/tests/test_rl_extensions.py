@@ -5,16 +5,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from memory_estimator.memory.attention import attention_memory
-from memory_estimator.profiler.calibration import apply_rl_calibration, fit_rl_calibration, validate_rl_calibration
-from memory_estimator.profiler.verl_trace import load_trace_measurements
 from memory_estimator.rl import RLMemoryEstimator, load_rl_config
 from memory_estimator.rl.config import Teacher
 from memory_estimator.rl.data import microbatches
 from memory_estimator.rl.estimator import role_config
-from memory_estimator.rl.requests import Request, simulate_requests
 from memory_estimator.rl.runtime import VerlHybridRuntime, sync_disaggregated
 from memory_estimator.rl.strategy import search_splits
+from memory_estimator.rollout.requests import Request, simulate_requests
+from memory_estimator.training.memory.attention import attention_memory
+from memory_estimator.utils.calibration import apply_rl_calibration, fit_rl_calibration, validate_rl_calibration
+from memory_estimator.utils.profiler.verl_trace import load_trace_measurements
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 

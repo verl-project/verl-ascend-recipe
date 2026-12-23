@@ -3,7 +3,7 @@
 from dataclasses import replace
 from math import ceil
 
-from .requests import requests
+from ..rollout.requests import requests
 
 
 def teacher_requests(cfg, teacher_index):

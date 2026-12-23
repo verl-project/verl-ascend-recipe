@@ -3,8 +3,8 @@
 import unittest
 from unittest.mock import Mock, call
 
-from memory_estimator.profiler.npu_memory_profiler import measure_peak
-from memory_estimator.profiler.snapshot_parser import parse_snapshot
+from memory_estimator.utils.profiler.npu_memory_profiler import measure_peak
+from memory_estimator.utils.profiler.snapshot_parser import parse_snapshot
 
 
 class ProfilerTest(unittest.TestCase):

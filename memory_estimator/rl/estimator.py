@@ -6,17 +6,17 @@ from dataclasses import asdict, replace
 from itertools import pairwise
 from math import ceil
 
-from ..config import DTYPE, GIB, AttentionSpec
-from ..estimator import MemoryEstimator
-from ..memory.activation import layer_memory
-from ..memory.communication import gather_bytes
-from ..memory.optimizer import state_bytes
-from ..optimization.chunk_loss import logits_bytes
-from ..parser.dtensor_parser import group_layouts
-from ..simulator.tensor_lifecycle import Timeline
+from ..core.config import DTYPE, GIB, AttentionSpec
+from ..core.tensor import group_layouts
+from ..core.timeline import Timeline
+from ..rollout.estimator import estimate_rollout_rank, lengths, rollout_profiles
+from ..rollout.requests import requests
+from ..training.estimator import MemoryEstimator
+from ..training.memory.activation import layer_memory
+from ..training.memory.communication import gather_bytes
+from ..training.memory.optimizer import state_bytes
+from ..training.optimization.chunk_loss import logits_bytes
 from .data import batch_profiles, teacher_requests
-from .requests import requests
-from .rollout import estimate_rollout_rank, lengths, rollout_profiles
 from .workflow import schedule
 
 

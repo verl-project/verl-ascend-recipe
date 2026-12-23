@@ -3,8 +3,8 @@
 from dataclasses import replace
 from math import isfinite
 
+from ..rollout.requests import requests
 from .estimator import RLMemoryEstimator
-from .requests import requests
 
 
 def _resize(role, devices):

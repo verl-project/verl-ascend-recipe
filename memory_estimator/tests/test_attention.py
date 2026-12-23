@@ -4,9 +4,9 @@ from pathlib import Path
 
 from memory_estimator import MemoryEstimator, load_config
 from memory_estimator.config import Config, Memory, Model, Parallel, Training
-from memory_estimator.config.model_config import AttentionSpec
-from memory_estimator.memory.attention import attention_memory
-from memory_estimator.parser.module_graph import parameter_specs
+from memory_estimator.core.config.model_config import AttentionSpec
+from memory_estimator.models.layers import parameter_specs
+from memory_estimator.training.memory.attention import attention_memory
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 
