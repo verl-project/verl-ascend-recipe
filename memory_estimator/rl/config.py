@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
 
-from ..config import DTYPE, Config, Model, config_from_mapping, read_config_mapping
+from ..core.config import DTYPE, Config, Model, config_from_mapping, read_config_mapping
 
 
 @dataclass(frozen=True)

@@ -12,7 +12,7 @@ from memory_estimator import estimate_from_config
 from memory_estimator.config import GIB
 
 ROOT = Path(__file__).resolve().parents[2]
-EXAMPLE = ROOT / "examples" / "kimi_k3"
+EXAMPLE = ROOT / "memory_estimator" / "examples" / "kimi_k3"
 MIB = 2**20
 
 
@@ -251,6 +251,27 @@ class KimiTest(unittest.TestCase):
         self.assertEqual(result["cache"]["mla_layers"], 3)
         self.assertGreater(result["state_bytes"]["vision_parameter"], 0)
 
+    def test_resolved_api(self):
+        from memory_estimator.estimator import estimate_from_config as estimate
+        from memory_estimator.utils.report import Report
+
+        self.assertIs(estimate, estimate_from_config)
+        self.assertIsInstance(estimate(job(True), hbm_gib=64), Report)
+
+    def test_unknown_model(self):
+        cfg = job(True)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "config.json").write_text(json.dumps({"model_type": "unknown"}))
+            cfg["actor_rollout_ref"]["model"]["hf_config_path"] = tmp
+            with self.assertRaisesRegex(ValueError, "unsupported model_type=unknown"):
+                run(cfg)
+
+    def test_model_dispatch_rejects_unsupported_override(self):
+        cfg = job(True)
+        cfg["actor_rollout_ref"]["model"]["override_config"] = {"model_type": "unknown"}
+        with self.assertRaisesRegex(ValueError, "model_type override"):
+            run(cfg)
+
     def test_invalid_inputs(self):
         for path, value in [
             ("actor.ppo_mini_batch_size", 16),
@@ -280,7 +301,7 @@ class KimiTest(unittest.TestCase):
     def test_hydra_parity(self):
         import yaml
 
-        command = ["bash", "examples/kimi_k3/estimate.sh", "four", "data.max_response_length=1024"]
+        command = ["bash", str(EXAMPLE / "estimate.sh"), "four", "data.max_response_length=1024"]
         env = dict(os.environ, SHOW_JOB="1")
         raw = subprocess.check_output(command, env=env, cwd=ROOT, text=True)
         expected = run(yaml.safe_load(raw))

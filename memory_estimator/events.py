@@ -1,6 +1,6 @@
 """Compatibility exports for the event API."""
 
-from .simulator.event import Event, Storage
-from .simulator.tensor_lifecycle import Timeline
+from .core.event import Event, Storage
+from .core.timeline import Timeline
 
 __all__ = ["Event", "Storage", "Timeline"]

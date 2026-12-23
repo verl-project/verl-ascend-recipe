@@ -4,7 +4,7 @@
 
 ## Kimi K3 同步 GRPO
 
-在配方指定的 verl 环境中运行 `bash examples/kimi_k3/estimate.sh four`，可以在启动 Ray 之前核对四机配置。估算器沿用训练的 Hydra overrides，分别报告首次更新前后各阶段的单卡显存。详见 [K3 配置、算例与估算边界](examples/kimi_k3/README.md)。
+在配方指定的 verl 环境中运行 `bash memory_estimator/examples/kimi_k3/estimate.sh four`，可以在启动 Ray 之前核对四机配置。估算器沿用训练的 Hydra overrides，分别报告首次更新前后各阶段的单卡显存。详见 [K3 配置、算例与估算边界](memory_estimator/README.md)。
 
 ## verl工作流估算
 
@@ -53,7 +53,7 @@ python -m memory_estimator.rl examples/rl_mopd_agent_async.json --output agent.j
 
 ### 用 verl Trace 和 TorchNPU 快照校准
 
-在对应 worker 内启用 TorchNPU allocator history，并用 `profiler.npu_memory_profiler.export_torchnpu_snapshot(torch.npu.memory, path)` 导出带时间戳的 JSON。保留覆盖采集阶段的完整 history。以下 manifest 示例将 Chrome Trace 标签映射为估算阶段，`device` 为报告卡号，`snapshot_device` 为 worker 内的本地卡号。`clock_offset_us` 应由实际 trace 时钟与 allocator 时钟校对得到。Trace 已记录训练 step 时可省略 `first_step`。
+在对应 worker 内启用 TorchNPU allocator history，并用 `utils.profiler.npu_memory_profiler.export_torchnpu_snapshot(torch.npu.memory, path)` 导出带时间戳的 JSON。保留覆盖采集阶段的完整 history。以下 manifest 示例将 Chrome Trace 标签映射为估算阶段，`device` 为报告卡号，`snapshot_device` 为 worker 内的本地卡号。`clock_offset_us` 应由实际 trace 时钟与 allocator 时钟校对得到。Trace 已记录训练 step 时可省略 `first_step`。
 
 ```json
 [
@@ -123,28 +123,23 @@ print(s["results"][:3])
 
 ## 目录与职责
 
-目录均位于 `memory_estimator/`。
+[估算器目录和入口](memory_estimator/README.md#代码结构) 按 [RFC #260](https://github.com/verl-project/verl-ascend-recipe/issues/260) 组织。K3 配方在 `memory_estimator/examples/kimi_k3/`，原有 JSON 示例仍在仓库根目录的 `examples/`。
 
-| 模块 | 职责 |
-|---|---|
-| `config/` | 模型、并行、训练、显存优化和硬件配置，跨配置校验与JSON/YAML加载 |
-| `parser/` | HF配置适配、逻辑模块及参数清单、从逻辑DTensor布局计算本地分片 |
-| `parallel/` | FSDP和EFSDP分片、EP路由与Dispatcher、TP/CP的局部布局和通信大小 |
-| `memory/` | 参数、梯度、优化器状态、激活、通信缓冲区和工作区 |
-| `optimization/` | 重计算、Loss与Microbatch分块、激活和优化器状态交换、量化 |
-| `simulator/` | 事件、Native/Custom调度、存储生命周期、通信流标识和内存对齐 |
-| `profiler/` | 接入NPU内存计数器、读取标准化JSON快照、对照预测与实测峰值 |
-| `search/` | 按估计设备容量扫描并行策略 |
-| `tests/` | CPU单元测试与示例回归 |
-| `rl/` | verl角色和设备配置、rollout缓存、工作流调度及逐卡峰值 |
-| `estimator.py` | 组装逐rank训练时序、峰值归因和报告 |
-| `__main__.py` | CLI和JSON/CSV导出 |
+保留 `memory_estimator.config`、`layout`、`events`、`operators`、`scheduler`、`adapters` 和 `search` 的公开导入接口。原有 `python -m memory_estimator.verl_adapter` 命令转发到 `memory_estimator.adapters.verl`。直接使用内部模块的代码请按下表调整导入路径。
 
-原有 `memory_estimator.config`、`layout`、`events`、`operators`、`scheduler`、`adapters` 和 `search` 导入路径继续可用。
+| 原模块 | 现模块 |
+| --- | --- |
+| `config`、`parallel` | `core.config`、`core.parallel` |
+| `parser.module_graph`、`parser.dtensor_parser`、`parser.hf_model_parser` | `models.layers`、`core.tensor`、`adapters.hf_model_parser` |
+| `simulator.event`、`simulator.tensor_lifecycle`、`simulator.memory_pool`、`simulator.stream` | `core.event`、`core.timeline`、`core.memory`、`core.stream` |
+| `memory`、`optimization`、`simulator.scheduler` | `training.memory`、`training.optimization`、`training.scheduler` |
+| `rl.rollout`、`rl.requests` | `rollout.estimator`、`rollout.requests` |
+| `profiler.calibration`、其余 `profiler` 模块、`search` | `utils.calibration`、`utils.profiler`、`utils.search` |
+| `verl_adapter` | `adapters.verl` |
 
 ### 测量接口
 
-`profiler.npu_memory_profiler.measure_peak(backend, workload, device=...)` 接受已初始化的内存统计接口和训练步骤，在同步并重置峰值后运行步骤，返回步骤结果和采样值。`snapshot_parser.load_snapshot` 可以读取同一格式的JSON，字段为 `allocated_bytes`、可选的 `reserved_bytes` 和 `device_bytes`。采样值可传给 `compare_measurement(report, **snapshot)`。同一设备上的采样窗口应独占峰值重置，并与报告的rank和训练步骤对齐。运行时原生allocator快照格式需要单独适配。
+`utils.profiler.npu_memory_profiler.measure_peak(backend, workload, device=...)` 接受已初始化的内存统计接口和训练步骤，在同步并重置峰值后运行步骤，返回步骤结果和采样值。`snapshot_parser.load_snapshot` 可以读取同一格式的JSON，字段为 `allocated_bytes`、可选的 `reserved_bytes` 和 `device_bytes`。采样值可传给 `compare_measurement(report, **snapshot)`。同一设备上的采样窗口应独占峰值重置，并与报告的rank和训练步骤对齐。运行时原生allocator快照格式需要单独适配。
 
 ## 逐层Attention与CP
 
@@ -185,17 +180,17 @@ https://gitcode.com/BOCHENGZHANG/FSDPTurbo-official/tree/main/fsdp_turbo
 
 | FSDPTurbo 源码位置（相对 fsdp_turbo） | 本实现 | 证据/偏差 |
 |---|---|---|
-| distributed/parallel_state.py | parallel.fsdp.Mesh | 独立 Dense/Expert/CP Mesh；按规则 Rank 排列 |
-| distributed/fully_shard_parallel/fully_shard_parallel.py | parser.module_graph、simulator.scheduler | 通信 Group、Prefetch 思路；不解析任意原生 apply_modules |
-| distributed/fine_grained_fully_shard/strategy.py | simulator.scheduler | Native/Custom 单独后端 |
-| distributed/fine_grained_fully_shard/state.py | simulator.scheduler.CustomFSDPScheduler | Hook 和通信上下文的保留条件；未精确实现设备 Stream |
-| distributed/fine_grained_fully_shard/param_group.py | memory.communication | AG/RS 候选 Buffer；实际别名和事件栅栏待实测 |
-| distributed/expert_parallel/expert_parallel.py | parser.dtensor_parser、parallel.ep | EP Shard(0)、负载近似 |
-| distributed/expert_parallel/expert_fully_shard_parallel.py | parser.dtensor_parser、parallel.efsdp | 普通 EFSDP Shard(1)、LP AG Shard(0)、BF16 计算 FP32 归约 |
-| distributed/expert_parallel/dispatcher*.py | parallel.ep | 仅假设系数，未验证不同后端实际中间张量 |
-| distributed/context_parallel/ | parallel.cp、memory.attention | 逐层CP布局、通信缓冲区和循环状态估算 |
-| memory/recompute, chunk_batch, chunk_loss | optimization.recompute、chunk_mbs、chunk_loss | 候选边界、保存激活、分块 Logits |
-| memory/swap*, quantization/ | optimization.swap_activation、swap_optimizer、quantization | 候选预取、Host HBM 区间、量化 Scale / 缓存 |
+| distributed/parallel_state.py | core.parallel.fsdp.Mesh | 独立 Dense/Expert/CP Mesh；按规则 Rank 排列 |
+| distributed/fully_shard_parallel/fully_shard_parallel.py | models.layers、training.scheduler | 通信 Group、Prefetch 思路；不解析任意原生 apply_modules |
+| distributed/fine_grained_fully_shard/strategy.py | training.scheduler | Native/Custom 单独后端 |
+| distributed/fine_grained_fully_shard/state.py | training.scheduler.CustomFSDPScheduler | Hook 和通信上下文的保留条件；未精确实现设备 Stream |
+| distributed/fine_grained_fully_shard/param_group.py | training.memory.communication | AG/RS 候选 Buffer；实际别名和事件栅栏待实测 |
+| distributed/expert_parallel/expert_parallel.py | core.tensor、core.parallel.ep | EP Shard(0)、负载近似 |
+| distributed/expert_parallel/expert_fully_shard_parallel.py | core.tensor、core.parallel.efsdp | 普通 EFSDP Shard(1)、LP AG Shard(0)、BF16 计算 FP32 归约 |
+| distributed/expert_parallel/dispatcher*.py | core.parallel.ep | 仅假设系数，未验证不同后端实际中间张量 |
+| distributed/context_parallel/ | core.parallel.cp、training.memory.attention | 逐层CP布局、通信缓冲区和循环状态估算 |
+| memory/recompute, chunk_batch, chunk_loss | training.optimization.recompute、chunk_mbs、chunk_loss | 候选边界、保存激活、分块 Logits |
+| memory/swap*, quantization/ | training.optimization.swap_activation、swap_optimizer、quantization | 候选预取、Host HBM 区间、量化 Scale / 缓存 |
 
 原始 Ascend 仓库先前无法访问，本工程未重新验证官方 HEAD 或 torch_npu 源码。
 本代码不是对该 Fork 的复制；通过独立分析模型重建估算框架。

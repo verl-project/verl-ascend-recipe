@@ -3,9 +3,9 @@ import csv
 import json
 from pathlib import Path
 
-from ..config import GIB, read_config_mapping
-from ..profiler.calibration import apply_rl_calibration, fit_rl_calibration, validate_rl_calibration
-from ..profiler.verl_trace import load_trace_measurements
+from ..core.config import GIB, read_config_mapping
+from ..utils.calibration import apply_rl_calibration, fit_rl_calibration, validate_rl_calibration
+from ..utils.profiler.verl_trace import load_trace_measurements
 from . import RLMemoryEstimator, load_rl_config
 from .strategy import search_splits
 

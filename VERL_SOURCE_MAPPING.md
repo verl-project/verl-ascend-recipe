@@ -17,4 +17,4 @@
 
 `--turbo-source` 可复核 `D:/code/FSDPTurbo-main-1215/FSDPTurbo-main` 中的 `FSDPParamGroup.unshard/wait_for_unshard/post_backward`、`expert_fully_shard_modules`、`chunkmoe_experts_forward_fn`、`kv_all_gather_forward_reduce_scatter_backward` 及 GLM/DeepSeek V4 的 CP 入口。符号已在本地源码中定位，对应 Recipe 的实际 hook/stream 路径和 NPU 峰值仍待 trace。
 
-`memory_estimator/rl` 组合训练及推理存储，`parallel` 与 `memory` 估算分层、分片和工作区，`profiler` 读取实际 trace 和 allocator snapshot。Portable estimator 的时间轴、静态 MoE 周期和 KV 布局是模型假设。实际调用点可由 adapter 复核；仅凭符号存在无法确认执行分支、shape、stream 或物理峰值，这些项按 **UNVERIFIED** 报告，直到实际观测。
+`memory_estimator/rl` 组合训练及推理存储，`core/parallel` 与 `training/memory` 估算分层、分片和工作区，`utils/profiler` 读取实际 trace 和 allocator snapshot。Portable estimator 的时间轴、静态 MoE 周期和 KV 布局是模型假设。实际调用点可由 adapter 复核；仅凭符号存在无法确认执行分支、shape、stream 或物理峰值，这些项按 **UNVERIFIED** 报告，直到实际观测。

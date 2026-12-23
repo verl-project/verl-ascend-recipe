@@ -12,8 +12,8 @@ from memory_estimator.rl.estimator import (
     merge,
     role_config,
 )
-from memory_estimator.rl.rollout import estimate_rollout_rank
 from memory_estimator.rl.workflow import schedule
+from memory_estimator.rollout.estimator import estimate_rollout_rank
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 
