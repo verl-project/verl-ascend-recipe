@@ -1,0 +1,76 @@
+diff --git a/verl/workers/rollout/vllm_rollout/utils.py b/verl/workers/rollout/vllm_rollout/utils.py
+--- a/verl/workers/rollout/vllm_rollout/utils.py
++++ b/verl/workers/rollout/vllm_rollout/utils.py
+@@ -363,6 +363,26 @@
+                 restore_moe_expert_maps(model)
+ 
+         reload_context = nullcontext()
++        mx_reload = {}
++        ascend_mx_config = False
++        if is_npu_available:
++            from vllm_ascend.quantization.configs.compressed_tensors_config import AscendCompressedTensorsConfig
++
++            quant_config = self.model_runner.vllm_config.quant_config
++            if isinstance(quant_config, AscendCompressedTensorsConfig):
++                groups = quant_config.target_scheme_map.values()
++                ascend_mx_config = bool(quant_config.target_scheme_map) and all(
++                    group.get("format") in ("mxfp8-quantized", "mxfp4-pack-quantized") for group in groups
++                )
++        def mx_pointers(layer):
++            pointers = {}
++            for name in (getattr(layer, '_mxfp8_original_shapes', None) or getattr(layer, '_mxfp4_original_shapes', None)):
++                params = getattr(layer, name + "_list", None)
++                if params is None:
++                    params = [getattr(layer, name)]
++                pointers[name] = tuple(p.data_ptr() for p in params)
++            return pointers
++
+         if peft_config and base_sync_done:
+             # Remove the old LoRA before the new one arrives (applied after is_last below).
+             self.remove_lora(VLLM_LORA_INT_ID)
+@@ -373,11 +393,32 @@
+ 
+             for model in self._iter_all_models():
+                 start_reload(model)
+-        elif not is_quantized_model(self.model_runner.vllm_config):
++        elif not ascend_mx_config and not is_quantized_model(self.model_runner.vllm_config):
+             for model in self._iter_all_models():
+                 patch_vllm_moe_model_weight_loader(model)
+             reload_context = ascend_moe_reload(self._iter_all_models())
+ 
++        elif ascend_mx_config:
++            from vllm.config import set_current_vllm_config
++            from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
++                AscendW8A8MXFP8DynamicFusedMoEMethod, AscendW8A8MXFP8DynamicLinearMethod,
++            )
++            from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import (
++                AscendW4A4MXFP4DynamicFusedMoEMethod, AscendW4A4MXFP4DynamicLinearMethod,
++            )
++            reload_context = set_current_vllm_config(self.model_runner.vllm_config)
++            for model in self._iter_all_models():
++                for layer in model.modules():
++                    adapter = getattr(layer, "quant_method", None)
++                    scheme = getattr(adapter, "quant_method", None)
++                    if isinstance(scheme, (AscendW8A8MXFP8DynamicLinearMethod, AscendW8A8MXFP8DynamicFusedMoEMethod, AscendW4A4MXFP4DynamicLinearMethod, AscendW4A4MXFP4DynamicFusedMoEMethod)) and layer not in mx_reload:
++                        if not (getattr(layer, "_mxfp8_transformed", False) or getattr(layer, "_mxfp4_transformed", False)):
++                            raise RuntimeError("MXFP8/MXFP4 layer missing its captured runtime layout")
++                        mx_reload[layer] = mx_pointers(layer)
++                        scheme.restore_weights_for_rl_loading(layer)
++            if not mx_reload:
++                raise RuntimeError("Ascend MXFP8/MXFP4 config selected but no runtime layers were restored")
++            logger.info("Ascend MXFP8/MXFP4 prepared %d runtime layers for checkpoint loading", len(mx_reload))
+         # =========================== step 2: receive weights and update ===========================
+         receiver = BucketedWeightReceiver(
+             zmq_handle=self._get_zmq_handle(),
+@@ -464,6 +505,11 @@
+ 
+                 for model, model_config in self._iter_all_models_with_config():
+                     process_weights_after_loading(model, model_config, self.device)
++                for layer, previous in mx_reload.items():
++                    if not (getattr(layer, "_mxfp8_transformed", False) or getattr(layer, "_mxfp4_transformed", False)) or mx_pointers(layer) != previous:
++                        raise RuntimeError("MXFP8/MXFP4 live addresses changed across weight reload")
++                if mx_reload:
++                    logger.info("Ascend MXFP8/MXFP4 restored checkpoint layouts and retained live addresses on %d layers", len(mx_reload))
+             else:
+                 # vLLM reruns post-load processing once, after the last bucket
+                 from vllm.model_executor.model_loader.reload import finish_reload

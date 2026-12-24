@@ -1,0 +1,10 @@
+# Ascend 950DT MXFP4 Hybrid (W4A4/W4A8/MXFP8 + RHT-32 + CX) RL recipe.
+UPSTREAM=https://github.com/verl-project/verl.git
+MODE=pinned_commit
+COMMIT=d831e7e4ea88360649aee4d8aa29da8ec5b5cfa8
+PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@d831e7e4ea88360649aee4d8aa29da8ec5b5cfa8
+RECIPE_FOLDER=low_precision/mxfp4_hybrid
+TESTED_CANN_VERSION=9.2.1
+TESTED_VLLM_VERSION=0.30.0
+TESTED_VLLM_ASCEND_VERSION=0.30.1.dev60
+NOTES=Apply low_precision/mxfp4_hybrid/patches/verl_mxfp4_mxfp8_reload.diff via install.sh before running.
