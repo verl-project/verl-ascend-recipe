@@ -66,6 +66,7 @@ The script requires only `bash`, `git`, `awk`, and `pip`/`pip3` on `PATH`. It do
 | mopd | [`mopd/REQUIRED_VERL.txt`](mopd/REQUIRED_VERL.txt) — [Qwen3 multi-teacher FSDP recipe](verl_ascend_practice/reports/mopd/README.md) |
 | retool | [`recipe/retool/REQUIRED_VERL.txt`](retool/REQUIRED_VERL.txt) |
 | [MiniMax H3 Image DiffusionNFT LoRA on Ascend 950](Ascend_950/minimax_h3_image/README.md) | [`Ascend_950/minimax_h3_image/REQUIRED_VERL.txt`](Ascend_950/minimax_h3_image/REQUIRED_VERL.txt) |
+| [Ascend 950DT MXFP4 Hybrid RL (H2 Accuracy / H3 Performance)](low_precision/mxfp4_hybrid/README.md) | [`low_precision/mxfp4_hybrid/REQUIRED_VERL.txt`](low_precision/mxfp4_hybrid/REQUIRED_VERL.txt) |
 
 ## Contribution
 
