@@ -34,18 +34,18 @@ TOTAL_STEPS=1 bash "$script"
 
 | 组件 | 额外行为 |
 | --- | --- |
-| [VERL 集成分支](https://github.com/JingSiyu1/verl/commit/a4af1fd50531ab222359be10a7b06cf388b500ac) | 导出前将 NPU 上的 FP32 权重转换为 BF16，按目标 EP 端点筛选专家。无法验证静态归属时回退全量导出。 |
+| [VERL 集成分支](https://github.com/JingSiyu1/verl/commit/4e9f50ee9bb5142ff8f450bd7288e32658af7bc3) | 导出前将 NPU 上的 FP32 权重转换为 BF16，按目标 EP 端点筛选专家。无法验证静态归属时回退全量导出。 |
 | [FSDPTurbo !687](https://gitcode.com/Ascend/FSDPTurbo/merge_requests/687) | 在一次前反向窗口内复用支持低精 AllGather 的权重量化结果。 |
-| [torchao-ascend !377](https://gitcode.com/Ascend/torchao-ascend/merge_requests/377) | 在同一次注意力调用内复用 QKV 的输入量化结果。 |
+| [torchao-ascend !377](https://gitcode.com/Ascend/torchao-ascend/merge_requests/377) | 在同一次注意力调用内复用 QKV 输入量化结果，支持低精度 AllGather 的延迟搬运。 |
 | [vLLM-Ascend #27956](https://github.com/vllm-project/vllm-ascend/pull/27956) | 对符合条件的 MXFP8 MoE AllGather 输入先排序，再显式量化。该开关不改变 MC2 路径。 |
 
 ```bash
 bash "$script" --mxfp8-opt 1 --total-steps 1
 ```
 
-优化组为 Actor 和 Ref 分别开启权重量化缓存。默认预算为 9223372036854775807 字节，实际按需分配，每次前反向窗口退出后释放缓存引用。显存紧张时可用 `--cache-bytes 536870912` 将每个引擎限制在 512 MiB。预算必须为正数。
+优化组为 Actor 和 Ref 分别开启权重量化缓存。默认不设容量上限（`null`），按需分配，每次前反向窗口退出后释放缓存引用。显存紧张时可用 `--cache-bytes 536870912` 将每个引擎限制在 512 MiB。指定字节数时必须为正整数，超出预算的条目直接走原量化路径。可用 `--weight-cache 0` 关闭权重缓存和两类提前查询。
 
-优化组还会对使用 native FSDP、CPU offload、AllToAll、EP8、eFSDP1 和独立专家包装的路由专家，在主权重搬到设备之前查询缓存。命中时复用已有的 MXFP8 权重和 scale，未命中时走常规搬运与量化。单卡专家分片无跨卡聚合。传入 `--expert-pre-h2d 0` 可恢复原先的专家即时量化。通过日志的 `expert_pre_h2d_bound`、`expert_pre_h2d_hits`、`bypass_budget` 和 `peak_cached_bytes` 核对实际执行情况。
+优化组分别用 `--linear-pre-h2d 1` 和 `--expert-pre-h2d 1` 控制 Linear 和路由专家的延迟搬运。仅支持 native FSDP、CPU offload、按需低精度 AllGather 和 E4M3 的均匀分片。PyTorch 2.13 直接调用收集入口时才查询缓存，其他入口正常拷贝。命中时复用已有的 MXFP8 权重和 scale，未命中时走常规搬运与量化。单卡专家分片无跨卡聚合。传入 `--expert-pre-h2d 0` 可关闭专家提前查询，单分片专家恢复即时量化。通过日志的 `linear_pre_h2d_bound`、`expert_pre_h2d_bound`、`linear_pre_h2d_hits`、`expert_pre_h2d_hits`、`bypass_budget` 和 `peak_cached_bytes` 核对实际执行情况。
 
 首步应核对路由重放、有效回复长度、训练和推理的 logprob 差、梯度范数、权重同步与八卡峰值显存。比较两组时固定初始模型和数据，记录实际生成 token 数。
 
