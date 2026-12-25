@@ -1,0 +1,518 @@
+diff --git a/verl/experimental/agent_loop/agent_loop.py b/verl/experimental/agent_loop/agent_loop.py
+index 6f4bb63..ae65e89 100644
+--- a/verl/experimental/agent_loop/agent_loop.py
++++ b/verl/experimental/agent_loop/agent_loop.py
+@@ -63,6 +63,7 @@ from verl.utils.tokenizer import (
+     build_multimodal_processor_inputs,
+     get_processor_token_id,
+ )
++from verl.utils.tokenizer.tokenizer import decode_multimodal_input_ids
+ from verl.utils.tokenizer.continuous_token_check import verify_continuous_token_builder
+ from verl.utils.tokenizer.continuous_token_wiring import create_continuous_token_builder
+ from verl.workers.config import (
+@@ -972,16 +973,9 @@ class AgentLoopWorker:
+         # processor triggers a double-expansion error. Collapsing at the token-id
+         # level (using the processor-resolved placeholder ids) is model-agnostic
+         # and leaves the well-behaved (special-token) placeholders untouched.
+-        image_token_id = get_processor_token_id(self.processor, "image")
+-        video_token_id = get_processor_token_id(self.processor, "video")
+-        collapse_ids = {t for t in (image_token_id, video_token_id) if t is not None}
+-        collapsed_ids, prev_id = [], None
+-        for token_id in input_ids.squeeze(0).tolist():
+-            if token_id in collapse_ids and token_id == prev_id:
+-                continue
+-            collapsed_ids.append(token_id)
+-            prev_id = token_id
+-        current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
++        current_text = decode_multimodal_input_ids(
++            self.tokenizer, self.processor, input_ids, num_images=len(images) if images is not None else 0
++        )
+ 
+         multi_modal_inputs = build_multimodal_processor_inputs(
+             self.processor,
+diff --git a/verl/models/mcore/model_forward.py b/verl/models/mcore/model_forward.py
+index 012ed40..4af3f57 100644
+--- a/verl/models/mcore/model_forward.py
++++ b/verl/models/mcore/model_forward.py
+@@ -144,6 +144,7 @@ def gptmodel_forward_model_engine(
+     use_fp8_padding = quant_align_size is not None
+ 
+     model_kwargs = {}
++    build_images = getattr(unwrap_model(model), "build_image_records", None)
+     if "pixel_values" in multi_modal_inputs:
+         model_kwargs["pixel_values"] = multi_modal_inputs["pixel_values"].to(input_ids.device)
+     if "image_grid_thw" in multi_modal_inputs:
+@@ -211,6 +212,8 @@ def gptmodel_forward_model_engine(
+         if router_padding_mask is not None:
+             model_kwargs["padding_mask"] = router_padding_mask
+ 
++        if build_images is not None and multi_modal_inputs.get("patches") is not None:
++            model_kwargs["images"] = build_images(multi_modal_inputs, input_ids_rmpad)
+         output_orig = model(
+             input_ids=input_ids_rmpad,
+             attention_mask=attention_mask,
+@@ -308,7 +311,8 @@ def gptmodel_forward_model_engine(
+             )
+         else:
+             attention_mask = attention_mask_bshd
+-
++        if build_images is not None and multi_modal_inputs.get("patches") is not None:
++            model_kwargs["images"] = build_images(multi_modal_inputs, input_ids_bshd)
+         output_orig = model(
+             input_ids=input_ids_bshd,
+             attention_mask=attention_mask,
+diff --git a/verl/models/mcore/util.py b/verl/models/mcore/util.py
+index 4bd00f7..6b37c84 100644
+--- a/verl/models/mcore/util.py
++++ b/verl/models/mcore/util.py
+@@ -856,6 +856,16 @@ def preprocess_vlm_thd_engine(
+     verl's ``(bsz, 4, j)`` text/t/h/w positions repacked to Bridge's ``(3, 1, T)`` t/h/w in the same
+     row layout; other VLMs get dense BSHD inputs that the model repacks itself.
+     """
++    from verl.utils.megatron_utils import unwrap_model
++
++    inner = unwrap_model(model)
++    if (type(inner).__name__ == "DeepSeekV4FlashVisionModel"
++            and type(inner).__module__.startswith("mindspeed_bridge.")
++            and mpu.get_context_parallel_world_size() == 1):
++        # DSv4 uses logical positions from packed document boundaries and
++        # builds image starts from the IDs passed in the exact same layout.
++        return input_ids_rmpad, None, None
++
+     if accepts_packed_thd_vlm_inputs(model) and is_mrope_position_ids(position_ids):
+         mrope_nested = torch.nested.nested_tensor_from_jagged(
+             position_ids.values()[1:].transpose(0, 1).contiguous(), offsets=input_ids.offsets()
+diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
+index b25b6be..f4dfb71 100644
+--- a/verl/trainer/ppo/v1/trainer_base.py
++++ b/verl/trainer/ppo/v1/trainer_base.py
+@@ -79,6 +79,7 @@ from verl.utils.config import omega_conf_to_dataclass
+ from verl.utils.dataset.rl_dataset import collate_fn
+ from verl.utils.debug import marked_timer
+ from verl.utils.debug.metrics import calculate_debug_metrics
++from verl.utils.dsv4_vision import DSV4_VISION_RL
+ from verl.utils.import_utils import load_extern_type
+ from verl.utils.metric import reduce_metrics
+ from verl.utils.py_functional import rename_dict
+@@ -1650,6 +1651,8 @@ class PPOTrainer(ABC):
+         #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
+         rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
+         bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
++        if DSV4_VISION_RL and (bypass_recomputing_logprobs or not self.config.actor_rollout_ref.rollout.calculate_log_probs):
++            raise ValueError("Vision consistency requires sampled rollout logprobs and independent Actor recomputation")
+         if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
+             data = tq.kv_batch_get(
+                 keys=batch.keys, partition_id=batch.partition_id, select_fields=["rollout_log_probs"]
+@@ -1700,6 +1703,18 @@ class PPOTrainer(ABC):
+         # 4. calculate rollout vs actor logprobs diff
+         if self.config.actor_rollout_ref.rollout.calculate_log_probs:
+             metrics.update(calculate_debug_metrics(data))
++            if DSV4_VISION_RL:
++                mask = data.batch["response_mask"].bool()
++                actor, rollout = (data.batch[key] for key in ("old_log_probs", "rollout_log_probs"))
++                if mask.ndim != 2 or actor.shape != mask.shape or rollout.shape != mask.shape or not mask.any():
++                    raise ValueError("Vision consistency requires aligned logprobs and a nonempty response mask")
++                actor, rollout = (value[mask].detach().to(device="cpu", dtype=torch.float64)
++                                  for value in (actor, rollout))
++                if not (actor.isfinite() & rollout.isfinite()).all():
++                    raise ValueError("Vision consistency contains nonfinite logprobs")
++                mae = (actor.exp() - rollout.exp()).abs().mean().item()
++                if not mae < 0.01:
++                    raise ValueError(f"Actor/Rollout probability MAE {mae} must be < 0.01 before update")
+ 
+         return batch
+ 
+diff --git a/verl/utils/dsv4_vision.py b/verl/utils/dsv4_vision.py
+new file mode 100644
+index 0000000..b52e3bb
+--- /dev/null
++++ b/verl/utils/dsv4_vision.py
+@@ -0,0 +1,19 @@
++# Copyright 2026 Huawei Technologies Co., Ltd.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Read the pinned Vision recipe settings once at worker startup."""
++
++import os
++
++DSV4_VISION_RL = os.getenv("DSV4_VISION_RL") == "1"
++DSV4_PROCESSOR_DIR = os.getenv("DSV4_PROCESSOR_DIR")
+diff --git a/verl/utils/megatron_utils.py b/verl/utils/megatron_utils.py
+index e47ec92..ae235fa 100644
+--- a/verl/utils/megatron_utils.py
++++ b/verl/utils/megatron_utils.py
+@@ -457,7 +457,7 @@ def _clear_te_fp8_weight_workspaces(model_chunk):
+
+
+ @torch.no_grad()
+-def offload_megatron_model_to_cpu(models):
++def offload_megatron_model_to_cpu(models, *, pin_memory: bool = True) -> None:
+     """
+     In megatron, the model and optimizer storage are:
+     - bf16 parameter data chunked in model parallel group
+@@ -472,7 +472,7 @@ def offload_megatron_model_to_cpu(models):
+                 for buffer in buffers:
+                     # offload parameters
+                     if buffer.param_data.storage().size() > 0:
+-                        # Reuse a single pinned cpu_data buffer per DDP buffer.
++                        # Reuse a single host cpu_data buffer per DDP buffer.
+                         # The previous implementation reallocated cpu_data via
+                         # `.cpu().pin_memory()` on every offload. Python evaluates
+                         # the RHS before the assignment, so the new pinned block is
+@@ -492,7 +492,7 @@ def offload_megatron_model_to_cpu(models):
+                                 buffer.param_data.size(),
+                                 dtype=buffer.param_data.dtype,
+                                 device="cpu",
+-                                pin_memory=True,
++                                pin_memory=pin_memory,
+                             )
+                             buffer.param_data_size = buffer.param_data.storage().size()
+                         else:
+@@ -506,7 +506,7 @@ def offload_megatron_model_to_cpu(models):
+                                 f"param_data dtype {buffer.param_data.dtype}; "
+                                 "reallocating would reintroduce the 2x peak."
+                             )
+-                        # Synchronous D2H copy into the preexisting pinned
++                        # Synchronous D2H copy into the preexisting host
+                         # buffer; must complete before resize_(0) frees the
+                         # GPU storage.
+                         buffer.param_data.cpu_data.copy_(buffer.param_data.data, non_blocking=False)
+@@ -574,7 +574,9 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
+                     if buffer.param_data.storage().size() == 0:
+                         buffer.param_data.storage().resize_(buffer.param_data_size)
+                         # copy data from cpu to cuda
+-                        buffer.param_data.copy_(buffer.param_data.cpu_data, non_blocking=True)
++                        buffer.param_data.copy_(
++                            buffer.param_data.cpu_data, non_blocking=buffer.param_data.cpu_data.is_pinned()
++                        )
+ 
+             # Load frozen parameters that were offloaded (e.g. base model in LoRA/PEFT)
+             if load_frozen_params:
+diff --git a/verl/utils/tokenizer/continuous_token_wiring.py b/verl/utils/tokenizer/continuous_token_wiring.py
+index 928aa01..8369638 100644
+--- a/verl/utils/tokenizer/continuous_token_wiring.py
++++ b/verl/utils/tokenizer/continuous_token_wiring.py
+@@ -36,7 +36,7 @@ from .continuous_token import (
+     QwenVLContinuousTokenBuilder,
+     VLContinuousTokenBuilder,
+ )
+-from .deepseek import DeepSeekV4ContinuousTokenBuilder
++from .deepseek import DeepSeekV4ContinuousTokenBuilder, DeepSeekV4VLContinuousTokenBuilder
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -73,6 +73,7 @@ class ContinuousTokenModelFamily(str, Enum):
+     GLM4V = "glm4v"
+     DEEPSEEK_VL2 = "deepseekvl2"
+     DEEPSEEKV4 = "deepseekv4"
++    DEEPSEEKV4_VL = "deepseekv4vl"
+ 
+ 
+ _CONTINUOUS_TOKEN_BUILDER_REGISTRY: dict[ContinuousTokenModelFamily, type[Any]] = {
+@@ -101,6 +102,7 @@ _CONTINUOUS_TOKEN_BUILDER_REGISTRY: dict[ContinuousTokenModelFamily, type[Any]]
+     ContinuousTokenModelFamily.GLM4V: GLM46VContinuousTokenBuilder,
+     ContinuousTokenModelFamily.DEEPSEEK_VL2: DeepSeekVL2ContinuousTokenBuilder,
+     ContinuousTokenModelFamily.DEEPSEEKV4: DeepSeekV4ContinuousTokenBuilder,
++    ContinuousTokenModelFamily.DEEPSEEKV4_VL: DeepSeekV4VLContinuousTokenBuilder,
+ }
+ 
+ CONTINUOUS_TOKEN_BUILDER_FAMILIES = tuple(family.value for family in _CONTINUOUS_TOKEN_BUILDER_REGISTRY)
+@@ -150,6 +152,7 @@ _TEXT_TO_VL_FAMILY: dict[ContinuousTokenModelFamily, ContinuousTokenModelFamily]
+     ContinuousTokenModelFamily.DEFAULT: ContinuousTokenModelFamily.VL_DEFAULT,
+     ContinuousTokenModelFamily.GEMMA4: ContinuousTokenModelFamily.GEMMA4_VL,
+     ContinuousTokenModelFamily.QWEN35: ContinuousTokenModelFamily.QWEN3_VL,
++    ContinuousTokenModelFamily.DEEPSEEKV4: ContinuousTokenModelFamily.DEEPSEEKV4_VL,
+ }
+ 
+ 
+diff --git a/verl/utils/tokenizer/deepseek.py b/verl/utils/tokenizer/deepseek.py
+index 33d06e9..ea782f5 100644
+--- a/verl/utils/tokenizer/deepseek.py
++++ b/verl/utils/tokenizer/deepseek.py
+@@ -34,7 +34,7 @@ from __future__ import annotations
+ import json
+ from typing import Any, Optional
+ 
+-from .continuous_token import ContinuousTokenBuilder, MergeResult, require_token_id
++from .continuous_token import ContinuousTokenBuilder, MergeResult, require_token_id, VLContinuousTokenMixin
+ from .tokenizer import normalize_token_ids
+ 
+ BOS_TOKEN = "<｜begin▁of▁sentence｜>"
+@@ -303,6 +303,11 @@ class DeepSeekV4ContinuousTokenBuilder(ContinuousTokenBuilder):
+         if appended_messages[-1].get("role") == "assistant":
+             raise ValueError("Continuous Token context incremental messages cannot end with assistant")
+         self._assert_prefix_is_stable(previous_messages, tools=tools)
++        if self.supports_multimodal():
++            # The text encoder discards media. Render the suffix through the processor.
++            return self.render_delta_token_id(
++                previous_messages, appended_messages, add_generation_prompt=True, tools=tools
++            )
+         # ``tools`` is omitted: the tool preamble already sits in the prompt prefix.
+         return self._encode(
+             appended_messages,
+@@ -375,3 +380,7 @@ class DeepSeekV4ContinuousTokenBuilder(ContinuousTokenBuilder):
+             kind="context",
+             inserted_token_ids=inserted_token_ids,
+         )
++
++
++class DeepSeekV4VLContinuousTokenBuilder(VLContinuousTokenMixin, DeepSeekV4ContinuousTokenBuilder):
++    """Processor-backed Vision tokens with DeepSeek V4's EOS boundary handling."""
+diff --git a/verl/utils/tokenizer/tokenizer.py b/verl/utils/tokenizer/tokenizer.py
+index 65f528b..e35196b 100644
+--- a/verl/utils/tokenizer/tokenizer.py
++++ b/verl/utils/tokenizer/tokenizer.py
+@@ -16,6 +16,8 @@
+ import types
+ import warnings
+
++from verl.utils.dsv4_vision import DSV4_PROCESSOR_DIR
++
+ __all__ = [
+     "hf_tokenizer",
+     "hf_processor",
+@@ -89,6 +91,43 @@ def get_processor_token_id(processor, token_name: str) -> int | None:
+     return None
+ 
+ 
++def decode_multimodal_input_ids(tokenizer, processor, input_ids, *, num_images: int = 0) -> str:
++    """Collapse expanded media spans before rebuilding processor features.
++
++    A processor's ``collapse_media_blocks`` hook preserves per-image boundaries,
++    including adjacent images whose collapsed placeholder ids are identical.
++    Processors without the hook retain consecutive-placeholder deduplication.
++    """
++    token_ids = normalize_token_ids(input_ids)
++    collapse_media_blocks = getattr(processor, "collapse_media_blocks", None)
++    if callable(collapse_media_blocks):
++        collapsed_ids = normalize_token_ids(collapse_media_blocks(token_ids))
++    else:
++        collapse_ids = {
++            token_id for name in ("image", "video") if (token_id := get_processor_token_id(processor, name)) is not None
++        }
++        collapsed_ids = []
++        for token_id in token_ids:
++            if token_id in collapse_ids and collapsed_ids and token_id == collapsed_ids[-1]:
++                continue
++            collapsed_ids.append(token_id)
++
++    image_token_id = get_processor_token_id(processor, "image") if callable(collapse_media_blocks) else None
++    if image_token_id is not None and collapsed_ids.count(image_token_id) != num_images:
++        raise RuntimeError(f"Collapsed image placeholders do not match {num_images} images.")
++    text = tokenizer.decode(collapsed_ids, skip_special_tokens=True)
++    if image_token_id is not None:
++        # Special-token stripping or a lossy decode must not silently drop an image.
++        roundtrip_ids = normalize_token_ids(tokenizer.encode(text, add_special_tokens=False))
++        num_placeholders = roundtrip_ids.count(image_token_id)
++        if num_placeholders != num_images:
++            raise RuntimeError(
++                f"collapse_media_blocks image placeholders did not survive decode/encode: "
++                f"found {num_placeholders} for {num_images} images (image_token_id={image_token_id})."
++            )
++    return text
++
++
+ def _split_videos_and_metadata(videos):
+     if videos is None:
+         return None, None
+@@ -192,15 +231,36 @@ def hf_processor(name_or_path, **kwargs):
+     """
+     from transformers import AutoConfig, AutoProcessor, PreTrainedTokenizerBase
+ 
++    config = None
++    direct_vision_processor = False
+     try:
+-        processor = AutoProcessor.from_pretrained(name_or_path, **kwargs)
++        import importlib.util
++        import sys
++        from pathlib import Path
++
++        processor = None
++        if DSV4_PROCESSOR_DIR and kwargs.get("trust_remote_code"):
++            config = AutoConfig.from_pretrained(name_or_path, **kwargs)
++            if getattr(config, "model_type", None) == "deepseek_v4" and getattr(config, "vision_dim", None) is not None:
++                direct_vision_processor = True
++                path = Path(DSV4_PROCESSOR_DIR) / "processing_deepseek_v4.py"
++                spec = importlib.util.spec_from_file_location("dsv4_processor_direct", path)
++                module = importlib.util.module_from_spec(spec)
++                sys.modules[spec.name] = module
++                spec.loader.exec_module(module)
++                processor = module.DeepseekV4Processor.from_pretrained(
++                    name_or_path, **kwargs, vocab_size=config.vocab_size
++                )
++        if processor is None:
++            processor = AutoProcessor.from_pretrained(name_or_path, **kwargs)
+         # In newer transformers, AutoProcessor may legitimately fall back to a
+         # tokenizer backend (e.g. TokenizersBackend) for text-only models.
+         # Treat it as "no multimodal processor" and let callers use hf_tokenizer.
+         if isinstance(processor, PreTrainedTokenizerBase):
+             return None
+ 
+-        config = AutoConfig.from_pretrained(name_or_path, **kwargs)
++        if config is None:
++            config = AutoConfig.from_pretrained(name_or_path, **kwargs)
+ 
+         # Bind vlm model's get_rope_index method to processor.
+         processor.config = config
+@@ -232,6 +292,8 @@ def hf_processor(name_or_path, **kwargs):
+                 # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
+                 # per-image-token check (which Qwen's processor lacks).
+                 processor.validate_inputs = lambda *args, **kwargs: None
++            case "DeepseekV4Processor" | "DeepseekV4VLProcessor":
++                pass
+             case _:
+                 raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
+ 
+@@ -240,6 +302,8 @@ def hf_processor(name_or_path, **kwargs):
+             if hasattr(model_class, "get_vision_position_ids"):
+                 processor.get_vision_position_ids = types.MethodType(model_class.get_vision_position_ids, processor)
+     except Exception as e:
++        if direct_vision_processor:
++            raise
+         processor = None
+         # TODO(haibin.lin): try-catch should be removed after adding transformer version req to setup.py to avoid
+         # silent failure
+diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/engine/megatron/transformer_impl.py
+index fe7a356..0418a36 100644
+--- a/verl/workers/engine/megatron/transformer_impl.py
++++ b/verl/workers/engine/megatron/transformer_impl.py
+@@ -33,6 +33,7 @@ from verl.utils.checkpoint.megatron_checkpoint_manager import MegatronCheckpoint
+ from verl.utils.dataset.dataset_utils import DatasetPadMode
+ from verl.utils.debug import log_gpu_memory_usage
+ from verl.utils.device import get_device_id, get_device_name, get_torch_device
++from verl.utils.dsv4_vision import DSV4_VISION_RL
+ from verl.utils.dynamic_cp_scheduler import (
+     DCP_GROUP_LEADER,
+     DCP_LOCAL_NUM_TOKENS,
+@@ -86,6 +87,10 @@ logger = logging.getLogger(__file__)
+ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+ 
+ 
++def _is_dsv4_vision(config) -> bool:
++    return getattr(config, "model_type", None) == "deepseek_v4" and getattr(config, "vision_dim", None) is not None
++
++
+ def _resolve_fused_temperature(temperature: float | torch.Tensor) -> float:
+     """Return the scalar temperature required by fused linear cross entropy."""
+     values = torch.as_tensor(temperature).detach().flatten()
+@@ -186,6 +191,8 @@ class MegatronEngine(BaseEngine):
+         self.model_config = model_config
+         self.engine_config = engine_config
+         self.optimizer_config = optimizer_config
++        overrides = getattr(optimizer_config, "override_optimizer_config", None) or {}
++        self._pin_cpu_params = not DSV4_VISION_RL or overrides.get("pin_cpu_params", False)
+         self.checkpoint_config = checkpoint_config
+         assert self.engine_config.use_mbridge, "use_mbridge must be True"
+         _check_dcp_unsupported_features(self.engine_config, self.model_config)
+@@ -337,11 +344,23 @@ class MegatronEngine(BaseEngine):
+         from verl.models.mcore.bridge import AutoBridge
+ 
+         # Use Megatron-Bridge to convert HF config to Megatron config
+-        bridge = AutoBridge.from_hf_pretrained(
+-            self.model_config.local_path, trust_remote_code=self.model_config.trust_remote_code
+-        )
++        hf_cfg = self.model_config.hf_config
++        is_dsv4_vision = _is_dsv4_vision(hf_cfg)
++        if is_dsv4_vision:
++            from mindspeed_bridge.models.deepseek_v4_flash_vision.deepseek_v4_flash_vision_bridge import (
++                register as register_dsv4_vision_bridge,
++            )
++
++            register_dsv4_vision_bridge()
++            bridge = AutoBridge(hf_cfg)
++        else:
++            bridge = AutoBridge.from_hf_pretrained(
++                self.model_config.local_path, trust_remote_code=self.model_config.trust_remote_code
++            )
+         # Get Megatron provider and configure it
+         provider = bridge.to_megatron_provider(load_weights=False)
++        if is_dsv4_vision and not hasattr(provider, "vision_config"):
++            raise RuntimeError("DSv4 Vision requires a Vision model provider")
+ 
+         # Match verl implementation (need variable_seq_lengths)
+         from megatron.core.transformer.enums import AttnBackend
+@@ -722,7 +741,7 @@ class MegatronEngine(BaseEngine):
+                 load_megatron_optimizer(self.optimizer)
+         elif device == "cpu":
+             if model:
+-                offload_megatron_model_to_cpu(self.module)
++                offload_megatron_model_to_cpu(self.module, pin_memory=self._pin_cpu_params)
+             if optimizer and self.optimizer is not None:
+                 offload_megatron_optimizer(self.optimizer)
+         else:
+@@ -777,7 +796,7 @@ class MegatronEngine(BaseEngine):
+         )
+         torch.distributed.barrier()
+         if self._is_offload_param:
+-            offload_megatron_model_to_cpu(self.module)
++            offload_megatron_model_to_cpu(self.module, pin_memory=self._pin_cpu_params)
+
+     def load_checkpoint(
+         self, local_path: str, hdfs_path: str | None = None, del_local_after_load: bool = True, **kwargs
+@@ -806,7 +825,7 @@ class MegatronEngine(BaseEngine):
+             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
+         )
+         if self._is_offload_param:
+-            offload_megatron_model_to_cpu(self.module)
++            offload_megatron_model_to_cpu(self.module, pin_memory=self._pin_cpu_params)
+         if self._is_offload_optimizer:
+             offload_megatron_optimizer(self.optimizer)
+
+@@ -1018,7 +1037,15 @@ class MegatronEngine(BaseEngine):
+         if getattr(self.bridge, "export_weight_dtype", None) == "fp8":
+             return None
+         if self._hf_export_tasks is None:
+-            self._hf_export_tasks = self.bridge.get_conversion_tasks(self.module)
++            from transformers import PretrainedConfig
++
++            hf = self.bridge.hf_pretrained
++            if isinstance(hf, PretrainedConfig) and _is_dsv4_vision(self.model_config.hf_config):
++                # Config-only bridges cannot use get_conversion_tasks. Cache the
++                # same parameter mappings that export_hf_weights builds on demand.
++                self._hf_export_tasks = self.bridge._model_bridge.build_conversion_tasks(hf, self.module)
++            else:
++                self._hf_export_tasks = self.bridge.get_conversion_tasks(self.module)
+         return self._hf_export_tasks
+
+     def get_per_tensor_param(self, base_sync_done=False, **kwargs):
+@@ -1400,13 +1427,14 @@ class MegatronEngineWithLMHead(MegatronEngine):
+                 if batch_num_tokens > 0:
+                     mtp_loss_normalization_factor = routed_num_tokens / batch_num_tokens
+ 
++            hf_config = self.model_config.hf_config
+             output = forward_fn(
+                 model,
+                 input_ids,
+                 multi_modal_inputs,
+                 logits_processor=logits_processor,
+                 logits_processor_args=logits_processor_args,
+-                vision_model=hasattr(self.model_config.hf_config, "vision_config"),
++                vision_model=hasattr(hf_config, "vision_config") or _is_dsv4_vision(hf_config),
+                 pad_token_id=self.model_config.tokenizer.pad_token_id,
+                 data_format=data_format,
+                 mtp_enable_train=self.model_config.mtp.enable and self.model_config.mtp.enable_train,
+diff --git a/verl/workers/rollout/vllm_rollout/utils.py b/verl/workers/rollout/vllm_rollout/utils.py
+index 9677c13..f5f076f 100644
+--- a/verl/workers/rollout/vllm_rollout/utils.py
++++ b/verl/workers/rollout/vllm_rollout/utils.py
+@@ -289,6 +289,10 @@ class vLLMColocateWorkerExtension:
+         else:
+             # TODO(wuxibin): not need anymore for newer vllm version.
+             for model in self._iter_all_models():
++                if getattr(self.model_runner, "_vision_rl", False):
++                    from vllm_ascend.models.deepseek_v4.rl_lifecycle import restore_expert_checkpoint_layout
++
++                    restore_expert_checkpoint_layout(model)
+                 patch_vllm_moe_model_weight_loader(model)
+             # A kernel prep that reshapes the expert weights (FlashInfer TRT-LLM, vLLM's default bf16 MoE
+             # backend on SM100) leaves nothing the checkpoint-layout loads fit (#7978): hand them a
