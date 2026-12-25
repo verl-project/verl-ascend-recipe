@@ -79,37 +79,51 @@ index cc6bdd0..4d25056 100644
 +
          return self.turboquant.inverse(result) if self.turboquant is not None else result
 diff --git a/vllm_ascend/device_allocator/camem.py b/vllm_ascend/device_allocator/camem.py
-index 70bdbc3..c44cfe1 100644
+index 70bdbc3..91c2caa 100644
 --- a/vllm_ascend/device_allocator/camem.py
 +++ b/vllm_ascend/device_allocator/camem.py
-@@ -28,6 +28,26 @@ from acl.rt import memcpy  # type: ignore # noqa: F401
+@@ -28,6 +28,40 @@ from acl.rt import memcpy  # type: ignore # noqa: F401
  from vllm.logger import logger
  
  
-+def _copy_with_staging(device_ptr, host_tensor, staging, to_host):
-+    """Keep full backups pageable and bound each pinned DMA transfer."""
++_STAGING_BYTES = 16 * 1024 * 1024
++_ACL_HOST_TO_DEVICE = 1
++_ACL_DEVICE_TO_HOST = 2
++
++
++def _copy_chunk(device_ptr: int, host: torch.Tensor, *, to_host: bool, offset: int = 0) -> None:
++    """Copy one pinned buffer and report ACL errors before either side is released."""
++    size = host.nbytes
++    if to_host:
++        rc = memcpy(host.data_ptr(), size, device_ptr + offset, size, _ACL_DEVICE_TO_HOST)
++    else:
++        rc = memcpy(device_ptr + offset, size, host.data_ptr(), size, _ACL_HOST_TO_DEVICE)
++    if rc != 0:
++        direction = "D2H" if to_host else "H2D"
++        raise RuntimeError(f"CaMem {direction} failed: rc={rc}, offset={offset}, bytes={size}")
++
++
++def _copy_with_staging(
++    device_ptr: int, backup: torch.Tensor, staging: torch.Tensor | None, *, to_host: bool
++) -> torch.Tensor:
++    """Reuse one pinned buffer across all pageable backups in this pass."""
 +    if staging is None:
-+        staging = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device="cpu", pin_memory=True)
-+    for offset in range(0, host_tensor.numel(), staging.numel()):
-+        count = min(staging.numel(), host_tensor.numel() - offset)
-+        chunk = staging[:count]
++        staging = torch.empty(_STAGING_BYTES, dtype=torch.uint8, device="cpu", pin_memory=True)
++    for offset in range(0, backup.numel(), staging.numel()):
++        host = backup[offset : offset + staging.numel()]
++        chunk = staging[: host.numel()]
++        if not to_host:
++            chunk.copy_(host)
++        _copy_chunk(device_ptr, chunk, to_host=to_host, offset=offset)
 +        if to_host:
-+            rc = memcpy(chunk.data_ptr(), count, device_ptr + offset, count, 2)
-+            if rc != 0:
-+                raise RuntimeError(f"CaMem staged D2H failed: rc={rc}, offset={offset}, bytes={count}")
-+            host_tensor[offset:offset + count].copy_(chunk, non_blocking=False)
-+        else:
-+            chunk.copy_(host_tensor[offset:offset + count], non_blocking=False)
-+            rc = memcpy(device_ptr + offset, count, chunk.data_ptr(), count, 1)
-+            if rc != 0:
-+                raise RuntimeError(f"CaMem staged H2D failed: rc={rc}, offset={offset}, bytes={count}")
++            host.copy_(chunk)
 +    return staging
 +
 +
  def find_loaded_library(lib_name) -> str | None:
      """
      According to according to https://man7.org/linux/man-pages/man5/proc_pid_maps.5.html,
-@@ -206,6 +226,7 @@ class CaMemAllocator:
+@@ -206,6 +240,7 @@ class CaMemAllocator:
          # avoids rtMemcpy errors observed when releasing the mappings too early.
          torch.npu.synchronize()
  
@@ -117,7 +131,7 @@ index 70bdbc3..c44cfe1 100644
          for ptr, data in self.pointer_to_data.items():
              if data.tag == CaMemAllocator.sleep_persistent_tag:
                  # This memory is not offloaded or released during sleep.
-@@ -213,11 +234,12 @@ class CaMemAllocator:
+@@ -213,11 +248,12 @@ class CaMemAllocator:
              handle = data.handle
              if data.tag in offload_tags:
                  size_in_bytes = handle[1]
@@ -131,11 +145,11 @@ index 70bdbc3..c44cfe1 100644
 +                if pageable:
 +                    staging = _copy_with_staging(ptr, cpu_backup_tensor, staging, to_host=True)
 +                else:
-+                    memcpy(cpu_backup_tensor.data_ptr(), size_in_bytes, ptr, size_in_bytes, 2)
++                    _copy_chunk(ptr, cpu_backup_tensor, to_host=True)
                  data.cpu_backup_tensor = cpu_backup_tensor
              unmap_and_release(handle)
  
-@@ -236,6 +258,7 @@ class CaMemAllocator:
+@@ -236,6 +272,7 @@ class CaMemAllocator:
              len(self.pointer_to_data),
              tags or "all",
          )
@@ -143,7 +157,7 @@ index 70bdbc3..c44cfe1 100644
          for ptr, data in self.pointer_to_data.items():
              if data.tag == CaMemAllocator.sleep_persistent_tag:
                  # It was never released in sleep(), so there is nothing to remap.
-@@ -245,13 +268,12 @@ class CaMemAllocator:
+@@ -245,13 +282,15 @@ class CaMemAllocator:
                  create_and_map(handle)
                  if data.cpu_backup_tensor is not None:
                      cpu_backup_tensor = data.cpu_backup_tensor
@@ -154,100 +168,134 @@ index 70bdbc3..c44cfe1 100644
 -                        dest_max = ptr + size_in_bytes * 2
 -                        memcpy(ptr, dest_max, cpu_ptr, size_in_bytes, ACL_MEMCPY_HOST_TO_DEVICE)
 -                        data.cpu_backup_tensor = None
-+                    if cpu_backup_tensor.is_pinned():
-+                        size = cpu_backup_tensor.numel()
-+                        memcpy(ptr, size, cpu_backup_tensor.data_ptr(), size, 1)
-+                    else:
-+                        staging = _copy_with_staging(ptr, cpu_backup_tensor, staging, to_host=False)
++                    try:
++                        if not cpu_backup_tensor.is_pinned():
++                            staging = _copy_with_staging(ptr, cpu_backup_tensor, staging, to_host=False)
++                        else:
++                            _copy_chunk(ptr, cpu_backup_tensor, to_host=False)
++                    except Exception:
++                        unmap_and_release(handle)
++                        raise
 +                    data.cpu_backup_tensor = None
  
      @contextmanager
      def use_allocation_tag(self, tag: str):
 diff --git a/vllm_ascend/models/deepseek_v4/c4_pages.py b/vllm_ascend/models/deepseek_v4/c4_pages.py
 new file mode 100644
-index 0000000..0b789d9
+index 0000000..6647446
 --- /dev/null
 +++ b/vllm_ascend/models/deepseek_v4/c4_pages.py
-@@ -0,0 +1,96 @@
-+"""C4 page candidate with bounds checked before native host-table submission."""
+@@ -0,0 +1,128 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Validate C4 page IDs on the host and stabilize the decode cache layout."""
++
++from __future__ import annotations
++
 +from dataclasses import replace
++from typing import TYPE_CHECKING
++
++import torch
++
++if TYPE_CHECKING:
++    import numpy as np
++
++    from vllm_ascend.worker.model_runner_v1 import NPUModelRunner as V1Runner
++    from vllm_ascend.worker.v2.model_runner import NPUModelRunner as V2Runner
 +
 +
-+def validate_cpu_pages(table, page_count):
-+    assert table.ndim == 2 and 0 < page_count
-+    assert bool(((table >= -1) & (table < page_count)).all()), 'Invalid table page before device submission'
++def validate_cpu_pages(table: np.ndarray | torch.Tensor, page_count: int) -> None:
++    """Check host IDs before submission. Only -1 denotes an unused page."""
++    if table.ndim != 2 or page_count <= 0:
++        raise ValueError("Expected a 2D block table and a positive page count")
++    if not ((table >= -1) & (table < page_count)).all():
++        raise ValueError(f"Invalid table page before device submission (page count: {page_count})")
 +
 +
-+def canonical_pages(cache, table, checked_page_count, capacity):
++def canonical_pages(
++    cache: torch.Tensor, table: torch.Tensor, checked_page_count: int, capacity: int
++) -> tuple[torch.Tensor, torch.Tensor]:
 +    """Keep the page layout fixed across decode batch sizes for this engine."""
-+    import torch
-+    assert cache.ndim == 4 and table.ndim == 2 and cache.dtype == torch.bfloat16
-+    assert table.dtype in (torch.int32, torch.int64) and cache.device == table.device
-+    assert checked_page_count == cache.shape[0]
++    if cache.ndim != 4 or cache.dtype != torch.bfloat16 or checked_page_count != cache.shape[0]:
++        raise ValueError("Expected a 4D BF16 C4 cache matching the validated page count")
++    if table.ndim != 2 or table.dtype not in (torch.int32, torch.int64) or table.device != cache.device:
++        raise ValueError("Expected a 2D integer block table on the cache device")
 +    requests, columns = table.shape
-+    assert 0 < requests <= capacity
++    if not 0 < requests <= capacity:
++        raise ValueError(f"C4 batch size {requests} is outside [1, {capacity}]")
 +    ids = table.reshape(-1).long()
 +    values = torch.index_select(cache, 0, ids.clamp_min(0))
-+    copied = torch.zeros((1 + capacity * columns,) + cache.shape[1:],
-+                         dtype=cache.dtype, device=cache.device)
++    copied = torch.zeros((1 + capacity * columns,) + cache.shape[1:], dtype=cache.dtype, device=cache.device)
 +    copied[0].copy_(cache[0])
-+    copied[1:1 + ids.numel()].copy_(values)
++    copied[1 : 1 + ids.numel()].copy_(values)
 +    mapped = torch.arange(1, ids.numel() + 1, dtype=table.dtype, device=table.device).reshape_as(table)
 +    return copied, torch.where(table >= 0, mapped, table)
 +
 +
-+def install_table_guard(runner):
++def install_table_guard(runner: V1Runner) -> None:
++    """Wrap V1 block table commits to validate host page IDs before copying."""
 +    tables = runner.input_batch.block_table
 +    if hasattr(tables, "_vision_page_count"):
 +        return
 +    capacity = runner.scheduler_config.max_num_seqs
++    for table in tables.block_tables:
++        if capacity > min(table.block_table.np.shape[0], table.block_table.gpu.shape[0]):
++            raise ValueError(f"Block table cannot hold {capacity} requests")
++        if table.blocks_per_phys_block != 1:
++            raise ValueError("Vision RL requires unsplit physical pages")
 +    native_commit = tables.commit_block_table
 +
 +    def commit(num_reqs):
-+        assert tables is runner.input_batch.block_table
-+        assert 0 < num_reqs <= capacity
++        if tables is not runner.input_batch.block_table:
++            raise RuntimeError("Vision block table was replaced after installing the guard")
++        if not 0 < num_reqs <= capacity:
++            raise ValueError(f"Cannot commit {num_reqs} requests with capacity {capacity}")
 +        page_count = runner.kv_cache_config.num_blocks
 +        for table in tables.block_tables:
-+            assert capacity <= min(table.block_table.np.shape[0], table.block_table.gpu.shape[0])
-+            assert table.blocks_per_phys_block == 1, 'This candidate requires unsplit physical pages'
 +            validate_cpu_pages(table.block_table.np[:num_reqs], page_count)
 +        result = native_commit(num_reqs)
 +        tables._vision_page_count = page_count
 +        return result
++
 +    tables.commit_block_table = commit
 +    tables._vision_page_count = None
 +
 +
-+def install_v2_table_guard(runner):
++def install_v2_table_guard(runner: V2Runner) -> None:
++    """Validate incoming page IDs before V2 appends them to the block table."""
 +    tables = runner.block_tables
++    if hasattr(tables, "_vision_page_count"):
++        return
 +    page_count = runner.kv_cache_config.num_blocks
-+    assert page_count > 0 and all(n == 1 for n in tables.blocks_per_kv_block)
++    if page_count <= 0 or any(n != 1 for n in tables.blocks_per_kv_block):
++        raise ValueError("Vision RL requires a positive number of unsplit KV pages")
 +    append = tables.append_block_ids
 +
 +    def checked_append(req_index, new_block_ids, overwrite):
-+        assert all(-1 <= page < page_count for group in new_block_ids for page in group)
-+        append(req_index, new_block_ids, overwrite)
++        if not all(-1 <= page < page_count for group in new_block_ids for page in group):
++            raise ValueError("Invalid table page before device submission")
++        return append(req_index, new_block_ids, overwrite)
 +
 +    tables.append_block_ids = checked_append
 +    tables._vision_page_count = page_count
 +
 +
-+def checked_page_count(runner, cache, table):
++def checked_page_count(runner: V1Runner | V2Runner, cache: torch.Tensor, table: torch.Tensor) -> int:
++    """Accept only prefix views of a block table validated for this cache."""
 +    if runner.vllm_config.use_v2_model_runner:
 +        tables = runner.block_tables
-+        assert any(table.data_ptr() == t.data_ptr() and table.stride() == t.stride()
-+                   for t in tables.input_block_tables)
-+        return tables._vision_page_count
-+    tables = runner.input_batch.block_table
-+    assert tables._vision_page_count is not None
-+    pointer = table.untyped_storage().data_ptr()
-+    matches = [row for row in tables.block_tables
-+               if row.block_table.gpu.untyped_storage().data_ptr() == pointer]
-+    assert len(matches) == 1 and table.storage_offset() == 0
-+    native = matches[0].block_table.gpu
-+    assert table.shape[1] == native.shape[1] and table.stride() == native.stride()
-+    assert table.shape[0] <= native.shape[0]
-+    assert tables._vision_page_count == cache.shape[0]
++        inputs = tables.input_block_tables
++    else:
++        tables = runner.input_batch.block_table
++        inputs = (row.block_table.gpu for row in tables.block_tables)
++    matches = [t for t in inputs if t.data_ptr() == table.data_ptr()]
++    if len(matches) != 1 or table.storage_offset() != 0:
++        raise ValueError("C4 block table must start at a validated runner table")
++    native = matches[0]
++    if table.stride() != native.stride() or table.shape[1] != native.shape[1] or table.shape[0] > native.shape[0]:
++        raise ValueError("C4 block table must be a prefix of the runner table")
++    if tables._vision_page_count != cache.shape[0]:
++        raise ValueError("C4 cache page count differs from the validated block table")
 +    return tables._vision_page_count
 +
 +
@@ -258,7 +306,8 @@ index 0000000..0b789d9
 +        plan = native_get()
 +        native = plan.get_dsa_sparse_attn_op()
 +        def core(query, **kwargs):
-+            assert kwargs['layout_kv'] == 'PA_ND'
++            if kwargs["layout_kv"] != "PA_ND":
++                raise ValueError("Vision C4 decode requires PA_ND KV layout")
 +            cache, table = kwargs['cmp_kv'], kwargs['cmp_block_table']
 +            pages = checked_page_count(runner, cache, table)
 +            copied, mapped = canonical_pages(cache, table, pages, capacity)
@@ -266,10 +315,10 @@ index 0000000..0b789d9
 +        return replace(plan, sparse_attn_op=core)
 +    return get_plan
 diff --git a/vllm_ascend/models/deepseek_v4/mm_preprocess.py b/vllm_ascend/models/deepseek_v4/mm_preprocess.py
-index 84da0a1..cd964e8 100644
+index 84da0a1..8b31b65 100644
 --- a/vllm_ascend/models/deepseek_v4/mm_preprocess.py
 +++ b/vllm_ascend/models/deepseek_v4/mm_preprocess.py
-@@ -237,6 +237,31 @@ def build_image_block_pad_free(n_llm_h: int, n_llm_w: int):
+@@ -237,6 +237,34 @@ def build_image_block_pad_free(n_llm_h: int, n_llm_w: int):
      return build_image_block(n_llm_h, n_llm_w, COMPRESS_PAD_TO - 1)
  
  
@@ -279,18 +328,21 @@ index 84da0a1..cd964e8 100644
 +    start = None
 +    for i, token in enumerate(token_ids):
 +        kind = token - IMAGE_SENTINEL_BASE_ID
-+        if kind == IMAGE_START:
-+            if start is not None:
-+                raise ValueError("Nested image start in a pre-expanded prompt")
-+            start = i
-+            while start and token_ids[start - 1] == IMAGE_SENTINEL_BASE_ID + IMAGE_PAD:
-+                start -= 1
-+        elif start is not None:
-+            if kind == IMAGE_END:
-+                blocks.append((start, i + 1))
-+                start = None
-+            elif kind not in (IMAGE, IMAGE_PAD, IMAGE_NEW_LINE):
-+                raise ValueError("Unexpected token inside a pre-expanded image block")
++        if start is None:
++            if kind in (IMAGE_END, IMAGE, IMAGE_NEW_LINE):
++                raise ValueError("Unexpected image token outside a pre-expanded image block")
++            if kind == IMAGE_START:
++                start = i
++                while start and token_ids[start - 1] == IMAGE_SENTINEL_BASE_ID + IMAGE_PAD:
++                    start -= 1
++            continue
++        if kind == IMAGE_END:
++            blocks.append((start, i + 1))
++            start = None
++        elif kind == IMAGE_START:
++            raise ValueError("Nested image start in a pre-expanded prompt")
++        elif kind not in (IMAGE, IMAGE_PAD, IMAGE_NEW_LINE):
++            raise ValueError("Unexpected token inside a pre-expanded image block")
 +    if start is not None:
 +        raise ValueError("Incomplete image block in a pre-expanded prompt")
 +    return blocks
@@ -301,7 +353,7 @@ index 84da0a1..cd964e8 100644
  class DeepseekV4VLImageProcessor:
      """Per-image transform (the PIL-input equivalent of the reference
      ``load_image``)."""
-@@ -487,6 +512,40 @@ class DeepseekV4VLMultiModalProcessor(BaseMultiModalProcessor[DeepseekV4VLProces
+@@ -487,6 +515,40 @@ class DeepseekV4VLMultiModalProcessor(BaseMultiModalProcessor[DeepseekV4VLProces
          first use its supported base implementation, then prepend each image
          block's compressor-alignment padding and rebuild placeholder offsets.
          """
@@ -343,7 +395,7 @@ index 84da0a1..cd964e8 100644
              token_ids,
              mm_prompt_updates,
 diff --git a/vllm_ascend/models/deepseek_v4/model.py b/vllm_ascend/models/deepseek_v4/model.py
-index 298f739..d54b7a7 100644
+index 298f739..0951557 100644
 --- a/vllm_ascend/models/deepseek_v4/model.py
 +++ b/vllm_ascend/models/deepseek_v4/model.py
 @@ -41,6 +41,7 @@ from vllm.distributed import (
@@ -354,7 +406,7 @@ index 298f739..d54b7a7 100644
  )
  from vllm.distributed.utils import get_pp_indices
  from vllm.forward_context import get_forward_context, is_forward_context_available
-@@ -461,6 +462,23 @@ def _get_llama_4_scaling(
+@@ -461,6 +462,24 @@ def _get_llama_4_scaling(
      return scaling[..., None, None]
  
  
@@ -363,7 +415,8 @@ index 298f739..d54b7a7 100644
 +
 +    def __init__(self, *args, reduce_results=True, **kwargs):
 +        super().__init__(*args, reduce_results=False, **kwargs)
-+        assert not self.return_bias
++        if self.return_bias:
++            raise ValueError("DeepSeek V4 output projection does not support returning bias")
 +        self.reduce_o_projection = reduce_results
 +
 +    def forward(self, input_):
@@ -378,7 +431,7 @@ index 298f739..d54b7a7 100644
  class DeepseekV4Attention(nn.Module):
      def __init__(
          self,
-@@ -538,7 +556,7 @@ class DeepseekV4Attention(nn.Module):
+@@ -538,7 +557,7 @@ class DeepseekV4Attention(nn.Module):
          # npu_transpose_batchmatmul / npu_transpose_quant_batchmatmul,
          # so the weight must remain ND.
          self.wo_a.skip_weight_nz_conversion = True
@@ -387,7 +440,7 @@ index 298f739..d54b7a7 100644
              self.n_groups * config.o_lora_rank,
              self.dim,
              bias=False,
-@@ -1217,6 +1235,10 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+@@ -1217,6 +1236,10 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
              if name.endswith(".gate.e_score_correction_bias") and name not in params_dict:
                  continue
  
@@ -400,10 +453,10 @@ index 298f739..d54b7a7 100644
                      continue
 diff --git a/vllm_ascend/models/deepseek_v4/projection.py b/vllm_ascend/models/deepseek_v4/projection.py
 new file mode 100644
-index 0000000..65fd0e0
+index 0000000..a99475f
 --- /dev/null
 +++ b/vllm_ascend/models/deepseek_v4/projection.py
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,64 @@
 +"""Stabilize small BF16 projections using a common GEMM row count."""
 +from types import MethodType
 +
@@ -414,7 +467,8 @@ index 0000000..65fd0e0
 +    import torch
 +    import torch.nn.functional as functional
 +
-+    assert x.ndim == 2 and x.dtype == torch.bfloat16
++    if x.ndim != 2 or x.dtype != torch.bfloat16:
++        raise ValueError("Vision projection requires a 2D BF16 input")
 +    rows = x.shape[0]
 +    if 0 < rows < SMALL_ROWS:
 +        x = functional.pad(x, (0, 0, 0, SMALL_ROWS - rows))
@@ -431,7 +485,8 @@ index 0000000..65fd0e0
 +
 +def cv_matmul(native):
 +    def matmul(x, pertoken_scale=None, bias=None):
-+        assert pertoken_scale is None and bias is None
++        if pertoken_scale is not None or bias is not None:
++            raise ValueError("Vision CV projection does not support per-token scales or bias")
 +        value, rows = projection_input(x)
 +        return native(value, pertoken_scale, bias)[:rows]
 +    return matmul
@@ -450,24 +505,28 @@ index 0000000..65fd0e0
 +    shared = layer.mlp.shared_experts.gate_up_proj
 +    impl = layer.self_attn.dsa_attn.dsa_attn.impl
 +    cv = impl.cv_wkv
-+    assert shared.bias is None and not shared.gather_output
-+    assert not cv._has_communication
-+    assert not cv._is_w8a8_dynamic and not cv._is_mxfp8_dynamic
-+    assert shared.weight.dtype == cv.weight.dtype == torch.bfloat16
++    if shared.bias is not None or shared.gather_output:
++        raise ValueError("Vision shared projection requires local outputs without bias")
++    if cv._has_communication or cv._is_w8a8_dynamic or cv._is_mxfp8_dynamic:
++        raise ValueError("Vision CV projection requires local, unquantized matmul")
++    if shared.weight.dtype != torch.bfloat16 or cv.weight.dtype != torch.bfloat16:
++        raise ValueError("Vision shared and CV projections require BF16 weights")
 +    shared.forward = MethodType(shared_forward(shared.forward), shared)
 +    cv.matmul = cv_matmul(cv.matmul)
 +
 +    if impl.compress_ratio == 4:
 +        indexer = impl.indexer.weights_proj
-+        assert indexer.bias is None and indexer.weight.dtype == torch.bfloat16
-+        assert tuple(indexer.weight.shape) == (64, 4096)
++        if indexer.bias is not None or indexer.weight.dtype != torch.bfloat16:
++            raise ValueError("Vision indexer requires BF16 weights without bias")
++        if tuple(indexer.weight.shape) != (64, 4096):
++            raise ValueError("Vision indexer requires a [64, 4096] weight matrix")
 +        indexer.forward = MethodType(weights_forward(indexer.forward), indexer)
 diff --git a/vllm_ascend/models/deepseek_v4/rl_lifecycle.py b/vllm_ascend/models/deepseek_v4/rl_lifecycle.py
 new file mode 100644
-index 0000000..fa1f362
+index 0000000..0cad864
 --- /dev/null
 +++ b/vllm_ascend/models/deepseek_v4/rl_lifecycle.py
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,54 @@
 +# Copyright 2025 Bytedance Ltd. and/or its affiliates
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -492,11 +551,13 @@ index 0000000..fa1f362
 +    from . import c4_pages, projection
 +
 +    config = runner.model_config
-+    assert getattr(config.hf_config, "vision_dim", None) is not None
++    if getattr(config.hf_config, "vision_dim", None) is None:
++        raise ValueError("DSV4_VISION_RL requires a Vision checkpoint")
 +    layers = [layer for layer in runner.model.modules() if type(layer).__name__ == "DeepseekV4DecoderLayer"]
 +    c4_layers = [layer.self_attn.dsa_attn.dsa_attn.impl for layer in layers
 +                 if layer.self_attn.dsa_attn.dsa_attn.impl.compress_ratio == 4]
-+    assert all(impl.turboquant is None for impl in c4_layers)
++    if any(impl.turboquant is not None for impl in c4_layers):
++        raise ValueError("Vision C4 decode does not support TurboQuant")
 +    for layer in layers:
 +        projection.install(layer)
 +    for impl in c4_layers:
@@ -732,7 +793,7 @@ index 8868f0f..b86c5cb 100644
      scheduler_config = ascend_config.scheduler_config
      if scheduler_config.dyntra_lb_config.enabled and not scheduler_config.recompute_scheduler_enable:
 diff --git a/vllm_ascend/worker/model_runner_v1.py b/vllm_ascend/worker/model_runner_v1.py
-index 30c7697..ea3b562 100644
+index 30c7697..39c69ae 100644
 --- a/vllm_ascend/worker/model_runner_v1.py
 +++ b/vllm_ascend/worker/model_runner_v1.py
 @@ -47,6 +47,7 @@ from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_
@@ -743,7 +804,7 @@ index 30c7697..ea3b562 100644
      get_pp_group,
      get_tp_group,
      model_parallel_is_initialized,
-@@ -839,13 +840,42 @@ class NPUModelRunner(GPUModelRunner):
+@@ -839,13 +840,43 @@ class NPUModelRunner(GPUModelRunner):
              num_tokens_after_padding = torch.tensor([num_tokens] * self.dp_size, device="cpu", dtype=torch.int32)
              return num_tokens, num_tokens_after_padding, cudagraph_mode
  
@@ -761,7 +822,8 @@ index 30c7697..ea3b562 100644
 +                # every TP participant, as well as across DP replicas.
 +                sync_size, sync_rank = ep_group.world_size, ep_group.rank_in_group
 +                sync_tp_size = tp_group.world_size
-+                assert sync_rank == self.dp_rank * sync_tp_size + tp_group.rank_in_group
++                if sync_rank != self.dp_rank * sync_tp_size + tp_group.rank_in_group:
++                    raise RuntimeError(f"EP rank {sync_rank} does not follow the expected DP/TP order")
 +
 +        packed_tensor = torch.zeros(2, sync_size, device="cpu", dtype=torch.int32)
 +        packed_tensor[0][sync_rank] = num_tokens
@@ -791,7 +853,7 @@ index 30c7697..ea3b562 100644
          max_tokens_across_dp = int(num_tokens_across_dp.max().item())
          synced_cudagraph_mode = CUDAGraphMode(_post_process_cudagraph_mode(packed_tensor))
  
-@@ -4612,6 +4642,10 @@ class NPUModelRunner(GPUModelRunner):
+@@ -4612,6 +4643,10 @@ class NPUModelRunner(GPUModelRunner):
          )
          self.kernel_block_sizes = kernel_block_sizes
          self.may_reinitialize_input_batch(kv_cache_config, kernel_block_sizes)

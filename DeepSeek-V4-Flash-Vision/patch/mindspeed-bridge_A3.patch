@@ -330,7 +330,7 @@ index 1da460d..03e0dff 100644
              # still flow through — the MTP stack expands next-token embeddings
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/image_records.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/image_records.py
 new file mode 100644
-index 0000000..70e36b1
+index 0000000..99a0826
 --- /dev/null
 +++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/image_records.py
 @@ -0,0 +1,54 @@
@@ -359,12 +359,12 @@ index 0000000..70e36b1
 +        raise ValueError("ViT and language-model image grids have different lengths")
 +    image_index = patch_offset = perm_offset = 0
 +    for row, tokens in enumerate(rows):
-+        if image_index == len(grids):
-+            break
 +        values = tokens.tolist()
 +        for pos, token in enumerate(values):
-+            if token != SENTINEL_BASE + START or image_index == len(grids):
++            if token != SENTINEL_BASE + START:
 +                continue
++            if image_index == len(grids):
++                raise ValueError("More image blocks than processor grids in Actor input")
 +            first = pos
 +            while first and values[first - 1] == SENTINEL_BASE + PAD:
 +                first -= 1

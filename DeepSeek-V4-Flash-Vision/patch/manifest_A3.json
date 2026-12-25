@@ -6,9 +6,9 @@
       "files": 17,
       "purpose": "Vision prefill, projections, C4 pages, V1 EP scheduling, V2 image ranges, TP/DP batch sync and CaMem",
       "patch": "vllm-ascend_A3.patch",
-      "sha256": "747a2d5c2644d5f0f6a80e24aa09c8cb20c6cd2deeb998037e42dc75635fd1b5",
+      "sha256": "8f6352de248c703c13d839126d21f0765babd80865a3d9df386b9f7d4b7ce07d",
       "scope": "model-adaptation",
-      "additions": 557,
+      "additions": 619,
       "deletions": 29
     },
     {
@@ -17,7 +17,7 @@
       "files": 9,
       "purpose": "Vision attention windows, image inputs, microbatch-bound expert routing, optional router replay and FP32 fused mHC coefficients",
       "patch": "mindspeed-bridge_A3.patch",
-      "sha256": "13e8b577971281246f8098091765ca3592abb1276c1ec8ff7933fb7f04794c9d",
+      "sha256": "ba6e5f6a997aa55db8d4508e6ff93ca58820985dd9e45868dfaf25cc99b01a61",
       "branch": "26.3.0_v0.5.0",
       "scope": "model-adaptation",
       "additions": 178,
@@ -26,13 +26,13 @@
     {
       "directory": "verl",
       "base_commit": "b151d444f4a7ebd9ed54cdbf0242ff572b9d7424",
-      "files": 10,
+      "files": 11,
       "purpose": "Vision inputs, pageable offload, pre-update MAE, cached export tasks and pre-IPC expert layout",
       "patch": "verl_A3.patch",
-      "sha256": "5642eaac6b2e554f8cbb8ff3fdc3d53550f38836849df0ab9c697d99f9aa9e15",
+      "sha256": "f2e0e278694a0a1776a01702773f28277cb2fbf617995426f5c5135a8eef22e9",
       "scope": "model-adaptation",
-      "additions": 153,
-      "deletions": 24
+      "additions": 180,
+      "deletions": 28
     },
     {
       "directory": "transformer-engine-npu",

@@ -162,10 +162,17 @@ DATA_DIR=/datasets/geometry3k DSV4_PERF_DIR=/logs/dsv4/geometry3k \
 
 两种 Runner 共用五份补丁。vLLM 沿用固定版本，V2 的批次同步由 vLLM-Ascend 适配。Megatron Core 和 TransformerEngine NPU 的补丁是[独立的运行时修复](patch/prerequisites/README_A3.md)。Megatron Bridge 和 TransferQueue 沿用固定版本。各补丁的基线和 SHA-256 见 [manifest](patch/manifest_A3.json)。
 
+固定版本的补丁与上游提交并非逐行相同。升级依赖时，先确认新版本覆盖下列功能并通过对应回归，再移除重合部分，重新生成补丁和 SHA-256。
+
+- verl 的图像输入与相邻占位符见 [#9168](https://github.com/verl-project/verl/pull/9168)。[静态 CP2](https://github.com/verl-project/verl/pull/9285) 属于另一条适配路径，不能替代本配方的卸载与权重同步修改。
+- MindSpeed-Bridge 的图像窗口与路由见 [!315](https://gitcode.com/Ascend/MindSpeed-Bridge/merge_requests/315)。升级时需同时检查打包接口与 verl 是否配套。
+- vLLM-Ascend 分别跟踪 [推理与并行同步](https://github.com/vllm-project/vllm-ascend/pull/26205)、[已展开图像](https://github.com/vllm-project/vllm-ascend/pull/26980) 和 [CaMem 备份](https://github.com/vllm-project/vllm-ascend/pull/26981)。替换前还需确认启动配置已启用相同的卸载策略。
+- TransformerEngineNPU 的空专家处理见 [!457](https://gitcode.com/Ascend/TransformerEngineNPU/merge_requests/457)。Megatron Core 暂无对应 PR 链接，待参数备份遵循 `pin_cpu_params` 后移除该补丁。
+
 | 补丁 | 解决的问题 | 具体处理 |
 | --- | --- | --- |
-| [verl_A3.patch](patch/verl_A3.patch) · 10 个文件 | 多图输入可能丢失占位符，Actor 可能选到文本模型或使用错位的图片索引 | 使用配套 processor 和 Vision provider，保留 V4 的 EOS 规则。按实际送入 Actor 的 token 排列构造图像记录。 |
-| verl · 参数卸载与更新前检查 | 大块锁页备份可能失败。跳过独立重算会让一致性检查失效 | NPU Vision 训练使用可分页的 Actor 参数备份。要求 Rollout 提供采样 logprob、Actor 独立重算，更新前检查掩码、形状、有限值和概率误差。 |
+| [verl_A3.patch](patch/verl_A3.patch) · 11 个文件 | 多图输入可能丢失占位符，Actor 可能选到文本模型或使用错位的图片索引 | 使用配套 processor 和 Vision provider，保留 V4 的 EOS 规则。按实际送入 Actor 的 token 排列构造图像记录。 |
+| verl · 参数卸载与更新前检查 | 大块锁页备份可能失败。跳过独立重算会让一致性检查失效 | Vision 训练的 Actor 参数备份沿用优化器设置 `pin_cpu_params=False`，避免大块锁页内存。要求 Rollout 提供采样 logprob、Actor 独立重算，更新前检查掩码、形状、有限值和概率误差。 |
 | verl · 权重同步 | 按桶加载时才恢复专家权重布局会晚于 IPC 准备阶段，且每桶都会重复遍历模型 | 每次同步在分桶前用转置视图恢复一次布局。缓存 BF16 参数映射，后续更新仍读取当前权重。 |
 | [mindspeed-bridge_A3.patch](patch/mindspeed-bridge_A3.patch) · 9 个文件 | 纯文本因果窗口会遮住图像内后续 token，打包后的图像位置也可能错位 | 校验图像块、网格与 patch 的对应关系，在文档边界内生成图像双向注意力窗口。视觉塔采用与 Rollout 一致的 BSND v3 Attention。 |
 | MindSpeed-Bridge · MoE 路由 | 图像 token 需要视觉偏置。PP4 交错反向重算可能取到另一批 token 的 ID | 从 checkpoint 加载 FP32 `bias_vl`，区分文本和图像路由。把 ID 与各 micro-batch 的 THD 元数据绑定，反向重算时恢复。 |
@@ -193,7 +200,7 @@ DATA_DIR=/datasets/geometry3k DSV4_PERF_DIR=/logs/dsv4/geometry3k \
 
 ### Geometry3K 100 步
 
-本次运行每个 DP 的并发上限为 32，原目标为 300 步，在第 100 步后手动停止。前 10 步平均训练 reward 为 0.5862，末 10 步为 0.7903。100 步的整体概率 MAE 均小于 0.01。
+以下数据来自此前的四机实测，未覆盖后续输入校验与复制失败处理的修改。本次运行每个 DP 的并发上限为 32，原目标为 300 步，在第 100 步后手动停止。前 10 步平均训练 reward 为 0.5862，末 10 步为 0.7903。100 步的整体概率 MAE 均小于 0.01。
 
 第 73、78 步出现 Ray RPC 错误，各记录到 511 条有效回答，全程共 51,198 / 51,200 条。
 

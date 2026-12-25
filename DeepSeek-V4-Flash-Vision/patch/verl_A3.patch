@@ -83,15 +83,22 @@ index 4bd00f7..6b37c84 100644
          mrope_nested = torch.nested.nested_tensor_from_jagged(
              position_ids.values()[1:].transpose(0, 1).contiguous(), offsets=input_ids.offsets()
 diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
-index b25b6be..c4cf14f 100644
+index b25b6be..f4dfb71 100644
 --- a/verl/trainer/ppo/v1/trainer_base.py
 +++ b/verl/trainer/ppo/v1/trainer_base.py
-@@ -1650,6 +1650,9 @@ class PPOTrainer(ABC):
+@@ -79,6 +79,7 @@ from verl.utils.config import omega_conf_to_dataclass
+ from verl.utils.dataset.rl_dataset import collate_fn
+ from verl.utils.debug import marked_timer
+ from verl.utils.debug.metrics import calculate_debug_metrics
++from verl.utils.dsv4_vision import DSV4_VISION_RL
+ from verl.utils.import_utils import load_extern_type
+ from verl.utils.metric import reduce_metrics
+ from verl.utils.py_functional import rename_dict
+@@ -1650,6 +1651,8 @@ class PPOTrainer(ABC):
          #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
          rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
          bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
-+        check_vision = os.environ.get("DSV4_VISION_RL") == "1"
-+        if check_vision and (bypass_recomputing_logprobs or not self.config.actor_rollout_ref.rollout.calculate_log_probs):
++        if DSV4_VISION_RL and (bypass_recomputing_logprobs or not self.config.actor_rollout_ref.rollout.calculate_log_probs):
 +            raise ValueError("Vision consistency requires sampled rollout logprobs and independent Actor recomputation")
          if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
              data = tq.kv_batch_get(
@@ -100,7 +107,7 @@ index b25b6be..c4cf14f 100644
          # 4. calculate rollout vs actor logprobs diff
          if self.config.actor_rollout_ref.rollout.calculate_log_probs:
              metrics.update(calculate_debug_metrics(data))
-+            if check_vision:
++            if DSV4_VISION_RL:
 +                mask = data.batch["response_mask"].bool()
 +                actor, rollout = (data.batch[key] for key in ("old_log_probs", "rollout_log_probs"))
 +                if mask.ndim != 2 or actor.shape != mask.shape or rollout.shape != mask.shape or not mask.any():
@@ -115,10 +122,44 @@ index b25b6be..c4cf14f 100644
  
          return batch
  
+diff --git a/verl/utils/dsv4_vision.py b/verl/utils/dsv4_vision.py
+new file mode 100644
+index 0000000..b52e3bb
+--- /dev/null
++++ b/verl/utils/dsv4_vision.py
+@@ -0,0 +1,19 @@
++# Copyright 2026 Huawei Technologies Co., Ltd.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Read the pinned Vision recipe settings once at worker startup."""
++
++import os
++
++DSV4_VISION_RL = os.getenv("DSV4_VISION_RL") == "1"
++DSV4_PROCESSOR_DIR = os.getenv("DSV4_PROCESSOR_DIR")
 diff --git a/verl/utils/megatron_utils.py b/verl/utils/megatron_utils.py
-index e47ec92..544fe6c 100644
+index e47ec92..ae235fa 100644
 --- a/verl/utils/megatron_utils.py
 +++ b/verl/utils/megatron_utils.py
+@@ -457,7 +457,7 @@ def _clear_te_fp8_weight_workspaces(model_chunk):
+
+
+ @torch.no_grad()
+-def offload_megatron_model_to_cpu(models):
++def offload_megatron_model_to_cpu(models, *, pin_memory: bool = True) -> None:
+     """
+     In megatron, the model and optimizer storage are:
+     - bf16 parameter data chunked in model parallel group
 @@ -472,7 +472,7 @@ def offload_megatron_model_to_cpu(models):
                  for buffer in buffers:
                      # offload parameters
@@ -128,17 +169,16 @@ index e47ec92..544fe6c 100644
                          # The previous implementation reallocated cpu_data via
                          # `.cpu().pin_memory()` on every offload. Python evaluates
                          # the RHS before the assignment, so the new pinned block is
-@@ -492,7 +492,8 @@ def offload_megatron_model_to_cpu(models):
+@@ -492,7 +492,7 @@ def offload_megatron_model_to_cpu(models):
                                  buffer.param_data.size(),
                                  dtype=buffer.param_data.dtype,
                                  device="cpu",
 -                                pin_memory=True,
-+                                # Large Ascend pinned buffers can exhaust driver host memory.
-+                                pin_memory=not (get_device_name() == "npu" and os.getenv("DSV4_VISION_RL") == "1"),
++                                pin_memory=pin_memory,
                              )
                              buffer.param_data_size = buffer.param_data.storage().size()
                          else:
-@@ -506,7 +507,7 @@ def offload_megatron_model_to_cpu(models):
+@@ -506,7 +506,7 @@ def offload_megatron_model_to_cpu(models):
                                  f"param_data dtype {buffer.param_data.dtype}; "
                                  "reallocating would reintroduce the 2x peak."
                              )
@@ -147,7 +187,7 @@ index e47ec92..544fe6c 100644
                          # buffer; must complete before resize_(0) frees the
                          # GPU storage.
                          buffer.param_data.cpu_data.copy_(buffer.param_data.data, non_blocking=False)
-@@ -574,7 +575,9 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
+@@ -574,7 +574,9 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
                      if buffer.param_data.storage().size() == 0:
                          buffer.param_data.storage().resize_(buffer.param_data_size)
                          # copy data from cpu to cuda
@@ -229,10 +269,19 @@ index 33d06e9..ea782f5 100644
 +class DeepSeekV4VLContinuousTokenBuilder(VLContinuousTokenMixin, DeepSeekV4ContinuousTokenBuilder):
 +    """Processor-backed Vision tokens with DeepSeek V4's EOS boundary handling."""
 diff --git a/verl/utils/tokenizer/tokenizer.py b/verl/utils/tokenizer/tokenizer.py
-index 65f528b..51a537a 100644
+index 65f528b..e35196b 100644
 --- a/verl/utils/tokenizer/tokenizer.py
 +++ b/verl/utils/tokenizer/tokenizer.py
-@@ -89,6 +89,41 @@ def get_processor_token_id(processor, token_name: str) -> int | None:
+@@ -16,6 +16,8 @@
+ import types
+ import warnings
+
++from verl.utils.dsv4_vision import DSV4_PROCESSOR_DIR
++
+ __all__ = [
+     "hf_tokenizer",
+     "hf_processor",
+@@ -89,6 +91,43 @@ def get_processor_token_id(processor, token_name: str) -> int | None:
      return None
  
  
@@ -257,9 +306,11 @@ index 65f528b..51a537a 100644
 +                continue
 +            collapsed_ids.append(token_id)
 +
++    image_token_id = get_processor_token_id(processor, "image") if callable(collapse_media_blocks) else None
++    if image_token_id is not None and collapsed_ids.count(image_token_id) != num_images:
++        raise RuntimeError(f"Collapsed image placeholders do not match {num_images} images.")
 +    text = tokenizer.decode(collapsed_ids, skip_special_tokens=True)
-+    image_token_id = get_processor_token_id(processor, "image")
-+    if callable(collapse_media_blocks) and num_images and image_token_id is not None:
++    if image_token_id is not None:
 +        # Special-token stripping or a lossy decode must not silently drop an image.
 +        roundtrip_ids = normalize_token_ids(tokenizer.encode(text, add_special_tokens=False))
 +        num_placeholders = roundtrip_ids.count(image_token_id)
@@ -274,7 +325,7 @@ index 65f528b..51a537a 100644
  def _split_videos_and_metadata(videos):
      if videos is None:
          return None, None
-@@ -192,15 +227,38 @@ def hf_processor(name_or_path, **kwargs):
+@@ -192,15 +231,36 @@ def hf_processor(name_or_path, **kwargs):
      """
      from transformers import AutoConfig, AutoProcessor, PreTrainedTokenizerBase
  
@@ -283,17 +334,15 @@ index 65f528b..51a537a 100644
      try:
 -        processor = AutoProcessor.from_pretrained(name_or_path, **kwargs)
 +        import importlib.util
-+        import os
 +        import sys
 +        from pathlib import Path
 +
 +        processor = None
-+        processor_dir = os.environ.get("DSV4_PROCESSOR_DIR")
-+        if processor_dir and kwargs.get("trust_remote_code"):
++        if DSV4_PROCESSOR_DIR and kwargs.get("trust_remote_code"):
 +            config = AutoConfig.from_pretrained(name_or_path, **kwargs)
 +            if getattr(config, "model_type", None) == "deepseek_v4" and getattr(config, "vision_dim", None) is not None:
 +                direct_vision_processor = True
-+                path = Path(processor_dir) / "processing_deepseek_v4.py"
++                path = Path(DSV4_PROCESSOR_DIR) / "processing_deepseek_v4.py"
 +                spec = importlib.util.spec_from_file_location("dsv4_processor_direct", path)
 +                module = importlib.util.module_from_spec(spec)
 +                sys.modules[spec.name] = module
@@ -315,7 +364,7 @@ index 65f528b..51a537a 100644
  
          # Bind vlm model's get_rope_index method to processor.
          processor.config = config
-@@ -232,6 +290,8 @@ def hf_processor(name_or_path, **kwargs):
+@@ -232,6 +292,8 @@ def hf_processor(name_or_path, **kwargs):
                  # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
                  # per-image-token check (which Qwen's processor lacks).
                  processor.validate_inputs = lambda *args, **kwargs: None
@@ -324,7 +373,7 @@ index 65f528b..51a537a 100644
              case _:
                  raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
  
-@@ -240,6 +300,8 @@ def hf_processor(name_or_path, **kwargs):
+@@ -240,6 +302,8 @@ def hf_processor(name_or_path, **kwargs):
              if hasattr(model_class, "get_vision_position_ids"):
                  processor.get_vision_position_ids = types.MethodType(model_class.get_vision_position_ids, processor)
      except Exception as e:
@@ -334,10 +383,18 @@ index 65f528b..51a537a 100644
          # TODO(haibin.lin): try-catch should be removed after adding transformer version req to setup.py to avoid
          # silent failure
 diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/engine/megatron/transformer_impl.py
-index fe7a356..c97c849 100644
+index fe7a356..0418a36 100644
 --- a/verl/workers/engine/megatron/transformer_impl.py
 +++ b/verl/workers/engine/megatron/transformer_impl.py
-@@ -86,6 +86,10 @@ logger = logging.getLogger(__file__)
+@@ -33,6 +33,7 @@ from verl.utils.checkpoint.megatron_checkpoint_manager import MegatronCheckpoint
+ from verl.utils.dataset.dataset_utils import DatasetPadMode
+ from verl.utils.debug import log_gpu_memory_usage
+ from verl.utils.device import get_device_id, get_device_name, get_torch_device
++from verl.utils.dsv4_vision import DSV4_VISION_RL
+ from verl.utils.dynamic_cp_scheduler import (
+     DCP_GROUP_LEADER,
+     DCP_LOCAL_NUM_TOKENS,
+@@ -86,6 +87,10 @@ logger = logging.getLogger(__file__)
  logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
  
  
@@ -348,7 +405,16 @@ index fe7a356..c97c849 100644
  def _resolve_fused_temperature(temperature: float | torch.Tensor) -> float:
      """Return the scalar temperature required by fused linear cross entropy."""
      values = torch.as_tensor(temperature).detach().flatten()
-@@ -337,11 +341,23 @@ class MegatronEngine(BaseEngine):
+@@ -186,6 +191,8 @@ class MegatronEngine(BaseEngine):
+         self.model_config = model_config
+         self.engine_config = engine_config
+         self.optimizer_config = optimizer_config
++        overrides = getattr(optimizer_config, "override_optimizer_config", None) or {}
++        self._pin_cpu_params = not DSV4_VISION_RL or overrides.get("pin_cpu_params", False)
+         self.checkpoint_config = checkpoint_config
+         assert self.engine_config.use_mbridge, "use_mbridge must be True"
+         _check_dcp_unsupported_features(self.engine_config, self.model_config)
+@@ -337,11 +344,23 @@ class MegatronEngine(BaseEngine):
          from verl.models.mcore.bridge import AutoBridge
  
          # Use Megatron-Bridge to convert HF config to Megatron config
@@ -375,7 +441,34 @@ index fe7a356..c97c849 100644
  
          # Match verl implementation (need variable_seq_lengths)
          from megatron.core.transformer.enums import AttnBackend
-@@ -1018,7 +1034,15 @@ class MegatronEngine(BaseEngine):
+@@ -722,7 +741,7 @@ class MegatronEngine(BaseEngine):
+                 load_megatron_optimizer(self.optimizer)
+         elif device == "cpu":
+             if model:
+-                offload_megatron_model_to_cpu(self.module)
++                offload_megatron_model_to_cpu(self.module, pin_memory=self._pin_cpu_params)
+             if optimizer and self.optimizer is not None:
+                 offload_megatron_optimizer(self.optimizer)
+         else:
+@@ -777,7 +796,7 @@ class MegatronEngine(BaseEngine):
+         )
+         torch.distributed.barrier()
+         if self._is_offload_param:
+-            offload_megatron_model_to_cpu(self.module)
++            offload_megatron_model_to_cpu(self.module, pin_memory=self._pin_cpu_params)
+
+     def load_checkpoint(
+         self, local_path: str, hdfs_path: str | None = None, del_local_after_load: bool = True, **kwargs
+@@ -806,7 +825,7 @@ class MegatronEngine(BaseEngine):
+             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
+         )
+         if self._is_offload_param:
+-            offload_megatron_model_to_cpu(self.module)
++            offload_megatron_model_to_cpu(self.module, pin_memory=self._pin_cpu_params)
+         if self._is_offload_optimizer:
+             offload_megatron_optimizer(self.optimizer)
+
+@@ -1018,7 +1037,15 @@ class MegatronEngine(BaseEngine):
          if getattr(self.bridge, "export_weight_dtype", None) == "fp8":
              return None
          if self._hf_export_tasks is None:
@@ -392,7 +485,7 @@ index fe7a356..c97c849 100644
          return self._hf_export_tasks
 
      def get_per_tensor_param(self, base_sync_done=False, **kwargs):
-@@ -1400,13 +1424,14 @@ class MegatronEngineWithLMHead(MegatronEngine):
+@@ -1400,13 +1427,14 @@ class MegatronEngineWithLMHead(MegatronEngine):
                  if batch_num_tokens > 0:
                      mtp_loss_normalization_factor = routed_num_tokens / batch_num_tokens
  
