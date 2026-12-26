@@ -8,9 +8,10 @@ VAL_FILE="${VAL_FILE:-$HOME/data/geo3k/test.parquet}"
 TOTAL_STEPS="${TOTAL_STEPS:-1}"
 opt=${MXFP8_OPT:-0}
 cache_bytes=${CACHE_BYTES:-null}
-linear_cache=1
+# --mxfp8-opt 1 reuses weights after staging. Opt into early lookup separately.
+linear_cache=0
 weight_cache=1
-expert_cache=1
+expert_cache=0
 # Keep Hydra arguments in their original order.
 overrides=()
 while (($#)); do
@@ -186,7 +187,7 @@ if [[ "$opt" == 1 ]]; then
             args+=("++$engine.linear_pre_h2d_cache=True")
         fi
         if [[ "$expert_cache" == 1 ]]; then
-            args+=("++$engine.turbo_config.quantization.quantization_plan.extra_args.expert_pre_h2d_cache=True")
+            args+=("++$engine.expert_pre_h2d_cache=True")
         fi
         args+=(
             "++$engine.weight_quant_cache_enabled=True"

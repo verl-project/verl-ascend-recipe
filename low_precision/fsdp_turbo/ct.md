@@ -40,12 +40,15 @@ TOTAL_STEPS=1 bash "$script"
 | [vLLM-Ascend #27956](https://github.com/vllm-project/vllm-ascend/pull/27956) | 对符合条件的 MXFP8 MoE AllGather 输入先排序，再显式量化。该开关不改变 MC2 路径。 |
 
 ```bash
+# 普通缓存
 bash "$script" --mxfp8-opt 1 --total-steps 1
+# 普通缓存和两类提前查询
+bash "$script" --mxfp8-opt 1 --linear-pre-h2d 1 --expert-pre-h2d 1 --total-steps 1
 ```
 
 优化组为 Actor 和 Ref 分别开启权重量化缓存。默认不设容量上限（`null`），按需分配，每次前反向窗口退出后释放缓存引用。显存紧张时可用 `--cache-bytes 536870912` 将每个引擎限制在 512 MiB。指定字节数时必须为正整数，超出预算的条目直接走原量化路径。可用 `--weight-cache 0` 关闭权重缓存和两类提前查询。
 
-优化组分别用 `--linear-pre-h2d 1` 和 `--expert-pre-h2d 1` 控制 Linear 和路由专家的延迟搬运。仅支持 native FSDP、CPU offload、按需低精度 AllGather 和 E4M3 的均匀分片。PyTorch 2.13 直接调用收集入口时才查询缓存，其他入口正常拷贝。命中时复用已有的 MXFP8 权重和 scale，未命中时走常规搬运与量化。单卡专家分片无跨卡聚合。传入 `--expert-pre-h2d 0` 可关闭专家提前查询，单分片专家恢复即时量化。通过日志的 `linear_pre_h2d_bound`、`expert_pre_h2d_bound`、`linear_pre_h2d_hits`、`expert_pre_h2d_hits`、`bypass_budget` 和 `peak_cached_bytes` 核对实际执行情况。
+优化组默认在搬运后查询缓存。需要提前查询时，分别用 `--linear-pre-h2d 1` 和 `--expert-pre-h2d 1` 控制 Linear 和路由专家的延迟搬运。仅支持 native FSDP、CPU offload、按需低精度 AllGather 和 E4M3 的均匀分片。PyTorch 2.13 直接调用收集入口时才查询缓存，其他入口正常拷贝。命中时复用已有的 MXFP8 权重和 scale，未命中时走常规搬运与量化。单卡专家分片无跨卡聚合。关闭提前查询不会关闭普通缓存，也不会改变符合条件的单分片专家的量化模式。两个参数分别写入 Actor 和 Ref 的 `fsdp_config.linear_pre_h2d_cache` 和 `fsdp_config.expert_pre_h2d_cache`。旧版 `quantization_plan.extra_args.expert_pre_h2d_cache` 请迁移到引擎字段。通过日志的 `linear_pre_h2d_bound`、`expert_pre_h2d_bound`、`linear_pre_h2d_hits`、`expert_pre_h2d_hits`、`bypass_budget` 和 `peak_cached_bytes` 核对实际执行情况。
 
 首步应核对路由重放、有效回复长度、训练和推理的 logprob 差、梯度范数、权重同步与八卡峰值显存。比较两组时固定初始模型和数据，记录实际生成 token 数。
 
