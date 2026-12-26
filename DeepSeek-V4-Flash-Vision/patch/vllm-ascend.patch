@@ -1,22 +1,43 @@
 diff --git a/vllm_ascend/attention/dsa_v1.py b/vllm_ascend/attention/dsa_v1.py
-index cc6bdd0..4e2299a 100644
+index 3e97d94..18eea27 100644
 --- a/vllm_ascend/attention/dsa_v1.py
 +++ b/vllm_ascend/attention/dsa_v1.py
-@@ -1,4 +1,5 @@
+@@ -1,6 +1,7 @@
+ """DeepSeek sparse attention backends and kernel runtime interfaces."""
+ 
  import math
 +import os
  from collections.abc import Callable
  from dataclasses import dataclass
  from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias
-@@ -370,6 +371,7 @@ class AscendDSAReqMetadata:
+@@ -506,6 +507,8 @@ class AscendDSAReqMetadata:
      ori_win_right: int | None = None
      dspark_swa_indices: torch.Tensor | None = None
      vision_swa_indices: torch.Tensor | None = None
 +    vision_visible_lens: torch.Tensor | None = None
++    vision_cmp_indices: torch.Tensor | None = None
  
  
  @dataclass
-@@ -954,6 +956,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+@@ -1082,6 +1085,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+         ori_win_left: int,
+         ori_win_right: int,
+         dspark_swa: bool,
++        vision_topk: int = 0,
++        vision_topk_length: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+         """Compatibility entry for generic and drafting metadata consumers."""
+         return AscendDSAAttentionMetadataBuilder._build_sas_metadata(
+@@ -1097,6 +1102,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+             ori_win_left=ori_win_left,
+             ori_win_right=ori_win_right,
+             dspark_swa=dspark_swa,
++            vision_topk=vision_topk,
++            vision_topk_length=vision_topk_length,
+         )
+ 
+     def _build_qli_metadata(
+@@ -1715,12 +1722,14 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
          ori_win_left: int,
          ori_win_right: int,
          dspark_swa: bool,
@@ -25,18 +46,31 @@ index cc6bdd0..4e2299a 100644
      ) -> torch.Tensor:
          # DSpark widens the SWA window to include the whole draft block.
          # Metadata and execution must use the same window so split-G cores
-@@ -973,6 +977,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+         # agree on the number of KV iterations and synchronization events.
+         # These values change attention semantics even for the same ratio.
+-        key = ("sas", layer_name, ori_win_left, ori_win_right, dspark_swa)
++        key = ("sas", layer_name, ori_win_left, ori_win_right, dspark_swa, vision_topk)
+         use_specialized_metadata = self._use_specialized_metadata()
+         output_key = ("sas_output", key)
+         if use_specialized_metadata and output_key in metadata_cache:
+@@ -1740,6 +1749,11 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
              kv_plan = get_dsa_attn_kv_plan(self.vllm_config, self.compressor_ratio)
              metadata_op = kv_plan.get_dsa_sparse_attn_metadata_op()
              metadata_kwargs = kv_plan.get_dsa_sparse_attn_metadata_kwargs(self.seqused_q.device)
++            cmp_topk = index_topk if self.compressor_ratio == 4 else 0
++            if vision_topk and self.compressor_ratio == 128:
++                cmp_topk = _vision_cmp_width(self.model_config.max_model_len)
 +            if vision_topk:
 +                metadata_kwargs.update(ori_topk=vision_topk, ori_topk_length=vision_topk_length)
              # Explicit DSpark indices give every query in a draft block the
              # same visible KV set. Plan it as non-causal attention over that
              # set, including when a short context crosses an S2 tile boundary.
-@@ -995,10 +1001,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+@@ -1760,12 +1774,12 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
+                 max_seqlen_q=max_seqlen_q,
+                 max_seqlen_kv=max_seqlen_kv,
                  batch_size=len(seq_lens),
-                 cmp_topk=index_topk if self.compressor_ratio == 4 else 0,
+-                cmp_topk=index_topk if self.compressor_ratio == 4 else 0,
++                cmp_topk=cmp_topk,
                  cmp_ratio=cmp_ratio,
 -                ori_mask_mode=0 if dspark_swa else 4,
 +                ori_mask_mode=0 if dspark_swa or vision_topk else 4,
@@ -48,7 +82,7 @@ index cc6bdd0..4e2299a 100644
                  layout_q="TND",
                  layout_kv=_dsa_layout_kv(self.vllm_config),
                  has_ori_kv=True,
-@@ -1146,6 +1152,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+@@ -1828,6 +1842,7 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
          cu_seqlens_cmp_kv = None
          dspark_swa_indices = None
          vision_swa_indices = None
@@ -56,44 +90,79 @@ index cc6bdd0..4e2299a 100644
          ori_win_left, ori_win_right = self.model_config.hf_config.sliding_window - 1, 0
          if (
              not has_prefill
-@@ -1188,8 +1195,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
+@@ -1870,10 +1885,10 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
+             > 0
+             else 0
          )
-         if has_prefill and max_image_tokens > 0 and mm_ranges:
+-        if has_prefill and max_image_tokens > 0 and mm_ranges:
++        if common_attn_metadata.causal and max_image_tokens > 0 and mm_ranges:
              actual_reqs = num_reqs if num_actual_reqs is None else num_actual_reqs
 -            vision_swa_indices, _ = build_vision_bidirectional_swa_indices(
 -                block_table=self.block_table[:actual_reqs],
 +            vision_swa_indices, vision_visible_lens = build_vision_bidirectional_swa_indices(
-+                block_table=(torch.arange(self.block_table.shape[1], device=self.block_table.device, dtype=self.block_table.dtype).expand(actual_reqs, -1) if get_dsa_attn_kv_plan(self.vllm_config).uses_sparse_flash_mla and self.compressor_ratio <= 4 else self.block_table[:actual_reqs]),
++                block_table=(torch.arange(self.block_table.shape[1], device=self.block_table.device, dtype=self.block_table.dtype).expand(actual_reqs, -1) if get_dsa_attn_kv_plan(self.vllm_config).uses_sparse_flash_mla else self.block_table[:actual_reqs]),
                  window_size=self.model_config.hf_config.sliding_window,
                  max_image_tokens=max_image_tokens,
                  block_size=self.storage_block_size,
-@@ -1226,6 +1233,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
-                     ori_win_left=ori_win_left,
-                     ori_win_right=ori_win_right,
-                     dspark_swa=dspark_swa_indices is not None,
-+                    vision_topk=vision_swa_indices.shape[-1] if self.compressor_ratio <= 4 and vision_swa_indices is not None and os.environ.get("SMLA_DISABLE_ORI_SPARSE", "0") != "1" else 0,
-+                    vision_topk_length=vision_visible_lens.unsqueeze(-1) if vision_visible_lens is not None else None,
-                 )
+@@ -1882,7 +1897,7 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
+                 mm_prefix_ranges=mm_ranges,
+                 num_tokens=self.num_actual_tokens,
+             )
+-        if not has_prefill:
++        if not has_prefill and vision_swa_indices is None:
+             cu_seqlens_ori_kv = DeviceOperator.get_dsa_decode_cu_seqlens_ori_kv(
+                 self.common_ratio_to_sas_metadata,
+                 "cu_seqlens_ori_kv",
+@@ -1892,9 +1907,14 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
+                 self.cu_seqlens_ori_kv,
+             )
+             cu_seqlens_cmp_kv = DeviceOperator.get_dsa_decode_cu_seqlens_cmp_kv(self.cu_seqlens_cmp_kv)
+-        elif has_prefill:
++        else:
+             cu_seqlens_ori_kv = query_start_loc
  
-             def build_qli_metadata() -> None:
-@@ -1262,6 +1271,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
++        vision_topk = 0
++        if vision_swa_indices is not None and os.environ.get("SMLA_DISABLE_ORI_SPARSE", "0") != "1":
++            if self.compressor_ratio <= 4 or get_dsa_attn_kv_plan(self.vllm_config).uses_sparse_flash_mla:
++                vision_topk = vision_swa_indices.shape[-1]
++
+         def build_sas_metadata() -> torch.Tensor:
+             return self._build_sas_metadata(
+                 metadata_cache=metadata_cache,
+@@ -1908,6 +1928,8 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
                  ori_win_left=ori_win_left,
                  ori_win_right=ori_win_right,
                  dspark_swa=dspark_swa_indices is not None,
-+                vision_topk=vision_swa_indices.shape[-1] if self.compressor_ratio <= 4 and vision_swa_indices is not None and os.environ.get("SMLA_DISABLE_ORI_SPARSE", "0") != "1" else 0,
++                vision_topk=vision_topk,
 +                vision_topk_length=vision_visible_lens.unsqueeze(-1) if vision_visible_lens is not None else None,
              )
-             qli_metadata = (
-                 self._build_qli_metadata(
-@@ -1325,6 +1336,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
-             ori_win_right=ori_win_right,
-             dspark_swa_indices=dspark_swa_indices,
-             vision_swa_indices=vision_swa_indices,
-+            vision_visible_lens=vision_visible_lens,
-         )
-         if self._device_metadata_enabled and self.compressor_metadata_buffers is not None:
-             assert num_compressed_tokens is not None
-@@ -2355,11 +2367,14 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+ 
+         if self._device_metadata_enabled:
+@@ -1921,6 +1943,14 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
+         req.ori_win_left, req.ori_win_right = ori_win_left, ori_win_right
+         req.dspark_swa_indices = dspark_swa_indices
+         req.vision_swa_indices = vision_swa_indices
++        req.vision_visible_lens = vision_visible_lens
++        if self.compressor_ratio == 128 and vision_topk:
++            ends = query_start_loc[1 : actual_reqs + 1]
++            token = torch.arange(self.num_actual_tokens, device=ends.device)
++            row = torch.searchsorted(ends, token, right=True)
++            count = (seq_lens[row] - ends[row] + token + 1) // 128
++            col = torch.arange(_vision_cmp_width(self.model_config.max_model_len), dtype=torch.int32, device=ends.device)
++            req.vision_cmp_indices = torch.where(col < count[:, None], col, -1).unsqueeze(1)
+ 
+     def _build_compressed_cache(
+         self,
+@@ -2932,7 +2962,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+         kv_plan = self.get_kv_plan()
+         attn_op = kv_plan.get_dsa_sparse_attn_op()
+         attn_kwargs = kv_plan.get_dsa_sparse_attn_base_kwargs()
+-        if has_prefill:
++        if has_prefill or swa_req_metadata.vision_swa_indices is not None:
+             kv_plan.add_dsa_sparse_attn_extra_kwargs(attn_kwargs, cu_seqlens_ori_kv=actual_seq_lengths_query)
+         if self.compress_ratio > 1:
+             kv_plan.add_dsa_sparse_attn_extra_kwargs(attn_kwargs, cu_seqlens_cmp_kv=common_metadata.cu_cmp_seqlen_list)
+@@ -2956,11 +2986,14 @@ class AscendDSAImpl(AttentionImplBase[Any]):
          # Vision prefill uses explicit original-KV indices so tokens inside an
          # image span can see the complete span bidirectionally. Compressed KV
          # selection remains active and is supplied independently below.
@@ -110,395 +179,64 @@ index cc6bdd0..4e2299a 100644
                  attn_kwargs["ori_sparse_indices"] = swa_req_metadata.dspark_swa_indices
          else:
              assert compressor_metadata is not None
-@@ -2370,10 +2385,92 @@ class AscendDSAImpl(AttentionImplBase[Any]):
-             )
+@@ -2972,9 +3005,17 @@ class AscendDSAImpl(AttentionImplBase[Any]):
              if self.compress_ratio == 4:
                  assert compress_topk_idxs is not None
-+                # SMLA_DENSE_CMP_IDX_PATCH_V1: bypass SparseFlashMla kernel bug
-+                # (aicore 507015 with scattered sparse cmp indices, CANN 9.2.0
-+                # and 9.2.1) by feeding dense causal indices [0,(pos+1)//ratio)
-+                # per query token. Numerically exact: the kernel applies causal
-+                # masking internally (A/B verified, max_abs_diff=0.0), and this
-+                # matches training semantics (train topk width 512 == causal
-+                # full-selection for positions <= 2048).
-+                # Rollback: unset SMLA_DENSE_CMP_IDX or restore .bak_denseidx_20261106.
-+                if os.environ.get("SMLA_DENSE_CMP_IDX", "0") == "1":
-+                    # SMLA_DENSE_CMP_IDX_PATCH_V2: capture-safe rewrite.
-+                    # v1 used repeat_interleave(tensor) which forces a D2H sync
-+                    # (illegal on a captured stream -> 107027 "stream is
-+                    # captured"). V2 uses only searchsorted/index_select style
-+                    # ops: no sync, no data-dependent shapes, graph-capture safe.
-+                    _dev = compress_topk_idxs.device
-+                    _cu = actual_seq_lengths_query
-+                    if not torch.is_tensor(_cu):
-+                        _cu = torch.as_tensor(_cu, device="cpu", dtype=torch.long)
-+                    _sv = actual_seq_lengths_key
-+                    if not torch.is_tensor(_sv):
-+                        _sv = torch.as_tensor(_sv, device="cpu", dtype=torch.long)
-+                    # H2D copies of metadata happen outside capture in vllm's
-+                    # runner for these fields; to stay capture-safe we require
-+                    # them on-device. They are small per-step metadata tensors.
-+                    _cu = _cu.to(device=_dev, dtype=torch.long, non_blocking=True)
-+                    _sv = _sv.to(device=_dev, dtype=torch.long, non_blocking=True)
-+                    _T = compress_topk_idxs.shape[0]
-+                    _topk_w = compress_topk_idxs.shape[-1]
-+                    _ar_t = torch.arange(_T, device=_dev, dtype=torch.long)
-+                    # request id per token: first r with cu[r+1] > t
-+                    _req = torch.searchsorted(_cu[1:], _ar_t, right=True)
-+                    _starts = _cu[_req]
-+                    _qlens = _cu[1:] - _cu[:-1]
-+                    _ends = _sv[_req]
-+                    _qlen_tok = _qlens[_req]
-+                    _gpos = _ends - _qlen_tok + (_ar_t - _starts)
-+                    _nvalid = ((_gpos + 1) // self.compress_ratio).clamp(max=_topk_w)
-+                    _ar_w = torch.arange(_topk_w, device=_dev, dtype=torch.long)
-+                    _dense = torch.where(
-+                        _ar_w.unsqueeze(0) < _nvalid.unsqueeze(1),
-+                        _ar_w.unsqueeze(0).expand(_T, _topk_w),
-+                        _nvalid.new_full((_T, _topk_w), -1),
-+                    ).to(compress_topk_idxs.dtype)
-+                    compress_topk_idxs = _dense.view(compress_topk_idxs.shape)
                  attn_kwargs["cmp_sparse_indices"] = compress_topk_idxs
++            elif self.compress_ratio == 128 and "ori_sparse_indices" in attn_kwargs and kv_plan.uses_sparse_flash_mla:
++                attn_kwargs["cmp_sparse_indices"] = common_metadata.vision_cmp_indices
  
          if self.turboquant is not None:
              q = self.turboquant.forward(q)
-+        if kv_plan.uses_sparse_flash_mla and self.compress_ratio == 128 and swa_req_metadata.vision_swa_indices is not None and os.environ.get("SMLA_DISABLE_ORI_SPARSE", "0") != "1":
-+            return vision_hca_reference(q, swa_kv_cache, compress_kv_cache, swa_req_metadata.vision_swa_indices, swa_req_metadata.vision_visible_lens, actual_seq_lengths_query, actual_seq_lengths_key, common_metadata.block_table, self.attn_sink, self.softmax_scale, ori_block_table=swa_req_metadata.block_table)
          with attention_transfer_window():
              result = attn_op(q, **attn_kwargs)[0]
          return self.turboquant.inverse(result) if self.turboquant is not None else result
 +
 +
-+def vision_hca_reference(q, ori_kv, cmp_kv, physical_indices, visible_lens, cu_seqlens, seq_lens, cmp_block_table, sinks, scale, ratio=128, *, ori_block_table):
-+    """Bounded-memory BF16 vision prefill reference; decode retains fused attention."""
-+    out = torch.zeros_like(q)
-+    original = ori_kv.reshape(-1, q.shape[-1])
-+    compressed = cmp_kv.reshape(-1, q.shape[-1])
-+    boundaries = cu_seqlens.tolist()
-+    used = seq_lens.tolist()
-+    for req, (start, end) in enumerate(zip(boundaries[:-1], boundaries[1:])):
-+        if end <= start:
-+            continue
-+        count = used[req] // ratio
-+        positions = torch.arange(count, device=q.device, dtype=torch.long)
-+        cslots = cmp_block_table[req, positions // cmp_kv.shape[1]].long() * cmp_kv.shape[1] + positions % cmp_kv.shape[1]
-+        ckeys = compressed[cslots].float()
-+        for lo in range(start, end, 16):
-+            hi = min(lo + 16, end)
-+            ix = physical_indices[lo:hi, 0].long()
-+            valid = torch.arange(ix.shape[-1], device=q.device)[None, :] < visible_lens[lo:hi, None]
-+            # Paired SWA metadata supplies request-logical indices to SparseFlashMLA.
-+            # This reference gathers the physical cache and must apply that request's table.
-+            safe = ix.clamp_min(0)
-+            slots = ori_block_table[req, safe // ori_kv.shape[1]].long() * ori_kv.shape[1] + safe % ori_kv.shape[1]
-+            keys = original[slots].float()
-+            if count:
-+                keys = torch.cat((keys, ckeys[None].expand(hi-lo, -1, -1)), dim=1)
-+                absolute = used[req] - (end-start) + torch.arange(lo-start, hi-start, device=q.device)
-+                valid = torch.cat((valid, positions[None, :] < ((absolute+1)//ratio)[:, None]), dim=1)
-+            keys = keys.masked_fill(~valid[:, :, None], 0)
-+            scores = torch.bmm(q[lo:hi].float(), keys.transpose(1, 2)) * scale
-+            scores = scores.masked_fill(~valid[:, None, :], float('-inf'))
-+            sink = sinks.float().reshape(1, -1, 1).expand(hi-lo, -1, -1)
-+            probs = torch.softmax(torch.cat((scores, sink), dim=-1), dim=-1)[..., :-1]
-+            out[lo:hi] = torch.bmm(probs, keys).to(q.dtype)
-+    return out
-diff --git a/vllm_ascend/attention/indexer.py b/vllm_ascend/attention/indexer.py
-index 04d8c28..d7ad0fe 100644
---- a/vllm_ascend/attention/indexer.py
-+++ b/vllm_ascend/attention/indexer.py
-@@ -186,7 +186,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
-                 "Indexer backend requires the vLLM indexer module to expose "
-                 "its k_cache (registered by the attention layer); got None."
-             )
--        self.qk_rope_head_dim = qk_rope_head_dim
-+        # Indexer RoPE is independent of the main MLA projection dimensions.
-+        self.qk_rope_head_dim = getattr(getattr(vllm_indexer, "config", None), "index_rope_dim", qk_rope_head_dim)
-         vllm_indexer.topk_indices_buffer = None  # delete topk_indices_buffer
- 
-         self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(self.k_cache.prefix)
-@@ -207,7 +208,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
- 
-         model_type = get_current_vllm_config().model_config.hf_config.model_type
-         self.is_rope_neox_style = model_type not in ["glm_moe_dsa"]
--        self.use_torch_npu_lightning_indexer = model_type in ["glm_moe_dsa"]
-+        self.use_torch_npu_lightning_indexer = model_type in ["glm_moe_dsa", "kimi_k31"]
- 
-         # Cache-write gathers for parallel layouts: PCP all-gathers every
-         # non-replicated token across the CP group, DSA-CP all-gathers the
-@@ -259,6 +260,18 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
-         x, scale = torch_npu.npu_dynamic_quant(x, dst_type=self.c8_k_cache_dtype)
-         return x, scale.to(self.c8_k_scale_cache_dtype)
- 
-+    @staticmethod
-+    def _write_cache_tensor(cache: torch.Tensor, updates: torch.Tensor, slots: torch.Tensor) -> None:
-+        if cache.is_contiguous():
-+            DeviceOperator.scatter_cache(cache.view(-1, *updates.shape[1:]), slots.view(-1, 1), updates)
-+        else:
-+            # A hybrid page contains K and scales, so flattening its component
-+            # views would either fail or copy the write destination. Address the
-+            # block/token axes explicitly to retain the original shared storage.
-+            slots = slots.view(-1)
-+            indices = torch.stack((slots // cache.shape[1], slots % cache.shape[1]), dim=-1)
-+            DeviceOperator.scatter_cache(cache, indices, updates.view(-1, *cache.shape[2:]))
-+
-     def write_cache(
-         self,
-         k_li: torch.Tensor,
-@@ -279,10 +292,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
-         if k_li.dtype == torch_npu.float4_e2m1fn_x2:
-             indexer_k_cache = indexer_k_cache.view(torch.uint8)
-             k_li = k_li.view(torch.uint8)
--        DeviceOperator.scatter_cache(
--            indexer_k_cache.view(-1, k_li.shape[-1]),
--            slot_mapping.view(-1, 1),
-+        self._write_cache_tensor(
-+            indexer_k_cache,
-             k_li.view(-1, k_li.shape[-1]),
-+            slot_mapping,
-         )
-         if self.enable_sparse_li_quant:
-             assert k_li_scale is not None
-@@ -293,10 +306,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
-             if indexer_scale_cache.dtype == torch.float8_e8m0fnu:
-                 indexer_scale_cache = indexer_scale_cache.view(torch.uint8)
-                 k_li_scale = k_li_scale.view(torch.uint8)
--            DeviceOperator.scatter_cache(
--                indexer_scale_cache.view(-1, *scale_per_token),
--                slot_mapping.view(-1, 1),
-+            self._write_cache_tensor(
-+                indexer_scale_cache,
-                 k_li_scale.view(-1, *scale_per_token),
-+                slot_mapping,
-             )
- 
-     def forward_k(
-@@ -323,13 +336,13 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
-         k_li = self.k_norm(k_li).unsqueeze(1)
-         k_li = k_li.view(-1, 1, self.head_dim)
- 
--        if HAS_TRITON:
-+        if self.qk_rope_head_dim and HAS_TRITON:
-             cos = cos.view(-1, self.qk_rope_head_dim)
-             sin = sin.view(-1, self.qk_rope_head_dim)
-             k_li = rope_forward_triton_siso(
-                 k_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
-             )
--        else:
-+        elif self.qk_rope_head_dim:
-             k_li_pe, k_li_nope = torch.split(
-                 k_li, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
-             )
-@@ -471,11 +484,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
-         else:
-             q_li, _ = self.wq_b(q_c)
-         q_li = q_li.view(-1, self.n_head, self.head_dim)
--        if HAS_TRITON:
-+        if self.qk_rope_head_dim and HAS_TRITON:
-             q_li = rope_forward_triton_siso(
-                 q_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
-             )
--        else:
-+        elif self.qk_rope_head_dim:
-             q_li_pe, q_li_nope = torch.split(
-                 q_li, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
-             )
-@@ -535,6 +548,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
-         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-         # Match the logical block size selected for BlockTable.
-         self.kernel_block_size = select_common_block_size(kv_cache_spec.block_size, [AscendSFAIndexerBackend])
-+        self.use_rope = getattr(vllm_config.model_config.hf_text_config, "index_rope_dim", None) != 0
-         scheduler_config = vllm_config.scheduler_config
-         self.decode_threshold = 1
-         self.speculative_config = vllm_config.speculative_config
-@@ -1052,7 +1066,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
-         input_positions = common_attn_metadata.positions[:num_input_tokens].long()
-         block_size = self.kernel_block_size
- 
--        cos, sin = get_cos_and_sin_mla(input_positions, use_cache=use_cached_rope)
-+        cos, sin = get_cos_and_sin_mla(input_positions, use_cache=use_cached_rope, use_rope=self.use_rope)
-         cos = cos[:num_input_tokens]
-         sin = sin[:num_input_tokens]
-         cum_query_lens = common_attn_metadata.query_start_loc[1 : num_reqs + 1]
-diff --git a/vllm_ascend/attention/sfa_v1.py b/vllm_ascend/attention/sfa_v1.py
-index 5fbfab5..dad908b 100644
---- a/vllm_ascend/attention/sfa_v1.py
-+++ b/vllm_ascend/attention/sfa_v1.py
-@@ -521,6 +521,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
- 
-         layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
-         self.nope = layer.qk_rope_head_dim == 0
-+        self.use_rope = not getattr(vllm_config.model_config.hf_text_config, "mla_use_nope", False)
-         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
- 
-         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
-@@ -679,7 +680,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
-         if self.nope:
-             cos, sin = None, None
-         else:
--            cos, sin = get_cos_and_sin_mla(input_positions, use_cache=(draft_index is None))
-+            cos, sin = get_cos_and_sin_mla(input_positions, use_cache=(draft_index is None), use_rope=self.use_rope)
- 
-         cos, sin, slot_mapping, parallel_metadata = self._prepare_parallel_metadata(
-             common_attn_metadata,
-diff --git a/vllm_ascend/core/kv_cache_interface.py b/vllm_ascend/core/kv_cache_interface.py
-index c057af8..19a9648 100644
---- a/vllm_ascend/core/kv_cache_interface.py
-+++ b/vllm_ascend/core/kv_cache_interface.py
-@@ -238,6 +238,15 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
-     cache_dtype_str: str | None = None
-     sfa_dcp_replicated_indexer_size: int = 1
- 
-+    @property
-+    def state_content_size_bytes(self) -> int:
-+        # The V2 layout planner derives strides from stored row bytes. Include
-+        # replicated K/scale regions so its descriptors cover the full page;
-+        # the indexer reshape still exposes component-major K/scale views.
-+        return self.sfa_dcp_replicated_indexer_size * (
-+            self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype)
-+        )
-+
-     @property
-     def page_size_bytes(self) -> int:
-         return self.real_page_size_bytes
-@@ -245,11 +254,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
-     @property
-     def real_page_size_bytes(self) -> int:
-         num_heads_per_page = self.block_size * self.num_kv_heads
--        return (
--            self.sfa_dcp_replicated_indexer_size
--            * num_heads_per_page
--            * (self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype))
--        )
-+        return num_heads_per_page * self.state_content_size_bytes
- 
-     @classmethod
-     def merge(cls, specs: list[Self]) -> Self:
-diff --git a/vllm_ascend/device_allocator/camem.py b/vllm_ascend/device_allocator/camem.py
-index 70bdbc3..382062a 100644
---- a/vllm_ascend/device_allocator/camem.py
-+++ b/vllm_ascend/device_allocator/camem.py
-@@ -24,7 +24,7 @@ from contextlib import contextmanager
- from typing import Any
- 
- import torch
--from acl.rt import memcpy  # type: ignore # noqa: F401
-+from acl.rt import memcpy, memset  # type: ignore # noqa: F401  # [WAKEUP_ZERO_PATCH]
- from vllm.logger import logger
- 
- 
-@@ -243,6 +243,12 @@ class CaMemAllocator:
-             if tags is None or data.tag in tags:
-                 handle = data.handle
-                 create_and_map(handle)
-+                # [WAKEUP_ZERO_PATCH 2026-11-05] allocations without a CPU
-+                # backup (KV cache pools) remap to garbage pages; zero them
-+                # so kernels never read stale/NaN bit patterns.
-+                if data.cpu_backup_tensor is None:
-+                    _size = handle[1]
-+                    memset(ptr, ptr + _size * 2, 0, _size)
-                 if data.cpu_backup_tensor is not None:
-                     cpu_backup_tensor = data.cpu_backup_tensor
-                     if cpu_backup_tensor is not None:
-diff --git a/vllm_ascend/models/deepseek_v4/mm_preprocess.py b/vllm_ascend/models/deepseek_v4/mm_preprocess.py
-index 84da0a1..a8f7532 100644
---- a/vllm_ascend/models/deepseek_v4/mm_preprocess.py
-+++ b/vllm_ascend/models/deepseek_v4/mm_preprocess.py
-@@ -20,9 +20,7 @@ vision/sentinel vectors before the decoder layers see it, exactly like the
- reference's out-of-vocab scheme.
- """
- 
--import copy
- import math
--import threading
- from collections.abc import Mapping, Sequence
- from typing import Any, cast
- 
-@@ -66,22 +64,6 @@ IMAGE_SENTINEL_TOKEN_NAMES = (
-     "<|place_holder_mm_span_0435|>",  # IMAGE_END
- )
- 
--# Fast tokenizers temporarily mutate truncation and padding state during a
--# call. Multimodal preprocessing runs in a thread pool while the renderer can
--# use the same tokenizer concurrently, so keep an independent tokenizer
--# backend per preprocessing thread.
--_TOKENIZER_THREAD_LOCAL = threading.local()
--
--
--def _get_thread_local_tokenizer(tokenizer):
--    cached = getattr(_TOKENIZER_THREAD_LOCAL, "tokenizer", None)
--    source_id = getattr(_TOKENIZER_THREAD_LOCAL, "source_id", None)
--    if cached is None or source_id != id(tokenizer):
--        cached = copy.deepcopy(tokenizer)
--        _TOKENIZER_THREAD_LOCAL.tokenizer = cached
--        _TOKENIZER_THREAD_LOCAL.source_id = id(tokenizer)
--    return cached
--
- 
- def image_sentinel_mask(token_ids: torch.Tensor) -> torch.Tensor:
-     """Boolean mask for image-block sentinel positions (in-vocab ids)."""
-@@ -385,29 +367,6 @@ class DeepseekV4VLDummyInputsBuilder(BaseDummyInputsBuilder[DeepseekV4VLProcessi
- 
- 
- class DeepseekV4VLMultiModalProcessor(BaseMultiModalProcessor[DeepseekV4VLProcessingInfo]):
--    def _call_hf_processor(
--        self,
--        prompt: str,
--        mm_data: Mapping[str, object],
--        mm_kwargs: Mapping[str, object],
--        tok_kwargs: Mapping[str, object],
--    ) -> BatchFeature:
--        """Combine the local image transform with v0.27 tokenization."""
--        processor = self.info.get_hf_processor(**mm_kwargs)
--        processed = processor(
--            text=prompt,
--            images=cast(Sequence[Image.Image] | None, mm_data.get("images")),
--            return_tensors="pt",
--        )
--        tokenizer = _get_thread_local_tokenizer(self.info.get_tokenizer())
--        tokenizer_outputs = tokenizer(
--            prompt,
--            return_tensors="pt",
--            **tok_kwargs,
--        )
--        processed["input_ids"] = tokenizer_outputs["input_ids"]
--        return processed
--
-     def _hf_processor_applies_updates(
-         self,
-         prompt_text: str,
++def _vision_cmp_width(max_len: int) -> int:
++    # Pad to one or more 128-entry tiles. The causal mask bounds each query.
++    tile = 128 * 128  # 128 compressed positions at C128
++    return ((max_len + tile - 1) // tile) * 128
+diff --git a/vllm_ascend/attention/utils.py b/vllm_ascend/attention/utils.py
+index 7aaedfa..60b8fd2 100644
+--- a/vllm_ascend/attention/utils.py
++++ b/vllm_ascend/attention/utils.py
+@@ -536,6 +536,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
+             dcp_local_seq_lens=_slice_reqs(self.dcp_local_seq_lens),
+             dcp_local_seq_lens_cpu=_slice_reqs(self.dcp_local_seq_lens_cpu),
+             is_prefilling=_slice_reqs(self.is_prefilling),
++            mm_req_doc_ranges={
++                i: spans for i, spans in (self.mm_req_doc_ranges or {}).items() if i < num_actual_reqs and spans
++            } or None,
+             encoder_seq_lens=_slice_reqs(self.encoder_seq_lens),
+             encoder_seq_lens_cpu=_slice_reqs(self.encoder_seq_lens_cpu),
+             logits_indices_padded=self.logits_indices_padded,
 diff --git a/vllm_ascend/models/deepseek_v4/model.py b/vllm_ascend/models/deepseek_v4/model.py
-index f65af8f..34be244 100644
+index 61427fc..3ab4e00 100644
 --- a/vllm_ascend/models/deepseek_v4/model.py
 +++ b/vllm_ascend/models/deepseek_v4/model.py
-@@ -791,6 +791,17 @@ class DeepseekV4DecoderLayer(nn.Module):
-         return hidden_states, residual
+@@ -135,6 +135,11 @@ class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
  
+         self.block_size = DSV4_BLOCK_SIZES[cache_config.block_size][0][1]
  
-+def _register_weightless_norm_buffers(model: nn.Module) -> None:
-+    # Quantization modules overload apply() for execution, so traverse modules().
-+    # Preserve the original attribute/object while making Worker backup and
-+    # Module.to manage this non-checkpoint identity tensor.
-+    for module in model.modules():
-+        if isinstance(module, RMSNorm) and not module.has_weight and "weight" not in module._buffers:
-+            weight = module.weight
-+            del module.weight
-+            module.register_buffer("weight", weight, persistent=False)
++    def _kv_retention_window(self, vllm_config: VllmConfig) -> int:
++        config = vllm_config.model_config
++        span = getattr(config.hf_config, "vision_max_n_token", 0) if config.is_mm_prefix_lm else 0
++        return max(self.window_size, int(span or 0))
 +
-+
- @support_torch_compile
- class DeepseekV4Model(nn.Module, EagleModelMixin):
-     fall_back_to_pt_during_load = False
-@@ -895,6 +906,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
-                 device=self.device,
-             )
- 
-+        _register_weightless_norm_buffers(self)
-+
-     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-         return self.embed_tokens(input_ids)
- 
-@@ -916,6 +929,18 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+         # FP8 SWA cache row: quantMode=1 layout = 608 B/token (rope 128 +
+         # nope 448 + bf16 scale 14 + pad 18), i.e. head_dim + 96.
+@@ -144,7 +149,7 @@ class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
+             num_kv_heads=1,
+             head_size=cached_head_size,
+             dtype=self.dtype,
+-            sliding_window=self.window_size,
++            sliding_window=self._kv_retention_window(vllm_config),
+             cache_dtype_str=self.cache_config.cache_dtype,
+             model_version="deepseek_v4",
+             alignment=None,
+@@ -936,6 +941,18 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
      ) -> torch.Tensor | IntermediateTensors:
          pp_group = get_pp_group()
          if pp_group.is_first_rank:
@@ -517,50 +255,53 @@ index f65af8f..34be244 100644
              if inputs_embeds is not None:
                  hidden_states = inputs_embeds
              else:
-@@ -1220,6 +1245,10 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+@@ -1188,6 +1205,10 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+         heads_per_rank = self.config.num_attention_heads // tp_size
+         head_start = tp_rank * heads_per_rank
+ 
++        def skip_parameter(key: str) -> bool:
++            # BF16 checkpoints may include FP8 scales without a destination.
++            return is_pp_missing_parameter(key, self) or (key.endswith(".weight_scale") and key not in params_dict)
++
+         for name, loaded_weight in weights:
+             spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
+             if spec_layer is not None:
+@@ -1238,7 +1259,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+                 continue
+ 
              if "sink" in name:
-                 if is_pp_missing_parameter(name, self):
+-                if is_pp_missing_parameter(name, self):
++                if skip_parameter(name):
                      continue
-+                # [patch bf16scale 20261028] bf16 ckpt keeps fp8-style
-+                # .scale tensors; no destination param in bf16 mode.
-+                if name.endswith(".weight_scale") and name not in params_dict:
-+                    continue
                  param = params_dict[name]
                  # Route the write through the parameter's loader. A live weight
-                 # update runs inside vLLM's layerwise reload, which parks the
-@@ -1270,6 +1299,10 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
-                 if is_pp_missing_parameter(name, self):
+@@ -1284,7 +1305,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+                 if name.endswith(".bias") and name not in params_dict:
                      continue
  
-+                # [patch bf16scale 20261028] bf16 ckpt keeps fp8-style
-+                # .scale tensors; no destination param in bf16 mode.
-+                if name.endswith(".weight_scale") and name not in params_dict:
-+                    continue
+-                if is_pp_missing_parameter(name, self):
++                if skip_parameter(name):
+                     continue
+ 
                  param = params_dict[name]
-                 weight_loader = param.weight_loader
-                 weight_loader(param, loaded_weight, shard_id)
-@@ -1333,6 +1366,10 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
-                         if is_pp_missing_parameter(name_mapped, self):
+@@ -1347,7 +1368,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+                         # Instead, create a new variable
+                         name_mapped = chunk_name.replace(weight_name, param_name)
+ 
+-                        if is_pp_missing_parameter(name_mapped, self):
++                        if is_pp_missing_parameter(name_mapped, self) or name_mapped not in params_dict:
                              continue
  
-+                        # [patch bf16scale 20261028] fused-fp8 scale names have no
-+                        # destination in bf16 mode; try next mapping candidate.
-+                        if name_mapped not in params_dict:
-+                            continue
                          param = params_dict[name_mapped]
-                         # We should ask the weight loader to return success or
-                         # not here since otherwise we may skip experts with
-@@ -1371,6 +1408,10 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
-                         if is_pp_missing_parameter(name, self):
+@@ -1385,7 +1406,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
+                         if name is None:
                              continue
  
-+                        # [patch bf16scale 20261028] bf16 ckpt keeps fp8-style
-+                        # .scale tensors; no destination param in bf16 mode.
-+                        if name.endswith(".weight_scale") and name not in params_dict:
-+                            continue
+-                        if is_pp_missing_parameter(name, self):
++                        if skip_parameter(name):
+                             continue
+ 
                          param = params_dict[name]
-                         weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                         weight_loader(param, loaded_weight)
 diff --git a/vllm_ascend/models/deepseek_v4/vision.py b/vllm_ascend/models/deepseek_v4/vision.py
 index 2e93646..074b459 100644
 --- a/vllm_ascend/models/deepseek_v4/vision.py
@@ -650,154 +391,84 @@ index 2e93646..074b459 100644
  
  
  class DeepseekV4VisionBlock(nn.Module):
-diff --git a/vllm_ascend/ops/fused_moe/routed_experts.py b/vllm_ascend/ops/fused_moe/routed_experts.py
-index 7ce08c3..5d31376 100644
---- a/vllm_ascend/ops/fused_moe/routed_experts.py
-+++ b/vllm_ascend/ops/fused_moe/routed_experts.py
-@@ -105,7 +105,7 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
+diff --git a/vllm_ascend/models/deepseek_v4/vl_model.py b/vllm_ascend/models/deepseek_v4/vl_model.py
+index 1bd009c..80c0aa5 100644
+--- a/vllm_ascend/models/deepseek_v4/vl_model.py
++++ b/vllm_ascend/models/deepseek_v4/vl_model.py
+@@ -20,6 +20,7 @@ from vllm.model_executor.models.interfaces import (
+ )
+ from vllm.model_executor.models.utils import maybe_prefix
+ from vllm.models.deepseek_v4.common.mm_preprocess import (
++    COMPRESS_PAD_TO,
+     IMAGE_PLACEHOLDER,
+     IMAGE_SENTINEL_BASE_ID,
+     DeepseekV4VLDummyInputsBuilder,
+@@ -59,6 +60,8 @@ class AscendDeepseekV4ForConditionalGeneration(
+     """DeepSeek-V4 vision entry point using the Ascend text backbone."""
  
-         # Keep expert-aware loaders attached for later online weight updates.
-         w13_data = self._maybe_pad_weight(layer.w13_weight.data).transpose(1, 2).contiguous()
--        replace_parameter(layer, "w13_weight", w13_data, prefer_copy=True)
-+        replace_parameter(layer, "w13_weight", w13_data)
+     requires_raw_input_tokens = True
++    mm_prefix_clamp_sliding_window = True
++    mm_prefix_span_leading_pad_modulus = COMPRESS_PAD_TO
  
-         w2_data = self._maybe_pad_weight(layer.w2_weight.data).transpose(1, 2).contiguous()
-         replace_parameter(layer, "w2_weight", w2_data, prefer_copy=True)
-@@ -565,7 +565,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
+     @classmethod
+     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
+@@ -71,9 +74,6 @@ class AscendDeepseekV4ForConditionalGeneration(
+         super().__init__()
+         model_config = vllm_config.model_config
+         config = model_config.hf_config
+-        if getattr(config, "vision_n_layers", 0) > 0:
+-            config.mm_prefix_clamp_sliding_window = True
+-            config.mm_prefix_span_leading_pad_modulus = 4
+         self.config = config
+         self.multimodal_config = model_config.multimodal_config
+         assert self.multimodal_config is not None
+diff --git a/vllm_ascend/models/glm5next/kda.py b/vllm_ascend/models/glm5next/kda.py
+index 30f02c5..504e188 100644
+--- a/vllm_ascend/models/glm5next/kda.py
++++ b/vllm_ascend/models/glm5next/kda.py
+@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
  
-         # Level-2 sleep discards NPU tensors that are not parameters/buffers.
-         # Register Ascend runtime EPLB NPU state as named buffers for wake restore.
--        # ascend_expert_map stays a plain CPU attribute and does not need promotion.
-+        # init_eplb_config may place the execution map on NPU as well.
-+        self._promote_attr_to_buffer("_ascend_expert_map")
-+        self._promote_attr_to_buffer("global_expert_map")
-         self._promote_attr_to_buffer("log2phy")
-         if self.dynamic_eplb:
-             self._promote_attr_to_buffer("moe_load")
-@@ -603,7 +605,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
+ import torch
+ from torch import nn
+-from transformers import Glm5NextTextConfig
+ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+ from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
+ from vllm.distributed import divide, get_pcp_group, get_tp_group
+@@ -45,6 +44,7 @@ from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
+ from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
  
-     @ascend_expert_map.setter
-     def ascend_expert_map(self, expert_map: torch.Tensor | None) -> None:
--        object.__setattr__(self, "_ascend_expert_map", expert_map)
-+        self._ascend_expert_map = expert_map
+ if TYPE_CHECKING:
++    from transformers import Glm5NextTextConfig
+     from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
  
-     def update_expert_map(self, new_expert_map: torch.Tensor | None = None) -> None:
-         """Update the upstream map or preserve the legacy Ascend update API."""
+ 
+@@ -378,7 +378,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
+ 
+     def __init__(
+         self,
+-        config: Glm5NextTextConfig,
++        config: "Glm5NextTextConfig",
+         vllm_config: VllmConfig,
+         prefix: str = "",
+     ) -> None:
 diff --git a/vllm_ascend/ops/fused_moe/router/fused_topk_router.py b/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
-index a90cfaf..8e81b15 100644
+index 90cf0fe..5b62c7c 100644
 --- a/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
 +++ b/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
-@@ -180,7 +180,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
+@@ -255,7 +255,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
              fused_vision_hash = self.bias_vl is not None and get_current_hardware_profile().supports(
                  HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
              )
 -            if self.bias_vl is not None and input_ids is not None and not fused_vision_hash:
 +            if self.bias_vl is not None and input_ids is not None and (not fused_vision_hash or __import__("os").environ.get("DSV4_ALIGN_ROUTER_MATH") == "1"):
-                 topk_weights, topk_ids = select_deepseek_v4_vision_experts(
-                     router_logits=router_logits,
-                     input_ids=input_ids,
-diff --git a/vllm_ascend/ops/rotary_embedding.py b/vllm_ascend/ops/rotary_embedding.py
-index 5b7b4a9..c0e4a77 100644
---- a/vllm_ascend/ops/rotary_embedding.py
-+++ b/vllm_ascend/ops/rotary_embedding.py
-@@ -91,12 +91,16 @@ def set_cos_and_sin(vllm_config, max_num_reqs, decode_token_per_req, dtype, devi
-         _sin = torch.zeros(1, max_num_batched_tokens, 1, rope_dim, dtype=dtype, device=device)
- 
- 
--def get_cos_and_sin_mla(positions, use_cache=False):
-+def get_cos_and_sin_mla(positions, use_cache=False, *, use_rope=True):
-     global _cos_cache
-     global _sin_cache
-     global _cos_mla
-     global _sin_mla
-     num_tokens = positions.size(0)
-+    # Kimi's NoPE MLA retains a nonzero shared K projection; its dimensions
-+    # describe checkpoint storage, rather than an instruction to rotate it.
-+    if not use_rope:
-+        return _cos_mla[:num_tokens], _sin_mla[:num_tokens]
-     # MLA-NoPE skip rope cache (e.g. GLM-5.3-Flash qk_rope_head_dim=0).
-     # Do not copy indexer RoPE (last dim 32) into a 0-width MLA buffer.
-     if _cos_mla is not None and _cos_mla.shape[-1] == 0:
-diff --git a/vllm_ascend/worker/model_runner_v1.py b/vllm_ascend/worker/model_runner_v1.py
-index 30c7697..6676ef1 100644
---- a/vllm_ascend/worker/model_runner_v1.py
-+++ b/vllm_ascend/worker/model_runner_v1.py
-@@ -5260,7 +5260,24 @@ class NPUModelRunner(GPUModelRunner):
-                             cache_size_aligned = layer_size + alignment
-                             tensor = torch.zeros(cache_size_aligned, dtype=torch.int8, device=self.device)
-                             tensor = self._align_memory(tensor, alignment)[: layer_size]
--                        kv_cache_raw_tensors[layer_name_inner] = tensor
-+                        spec = layer_kv_cache_spec[layer_name_inner]
-+                        if isinstance(spec, AscendSFAIndexerCacheSpec):
-+                            # Hybrid allocation uses one backing per layer;
-+                            # the shared SFA reshape contract expects K/scale
-+                            # byte regions, including for an unquantized K.
-+                            k_bytes = (
-+                                kv_cache_config.num_blocks
-+                                * spec.sfa_dcp_replicated_indexer_size
-+                                * spec.block_size
-+                                * spec.num_kv_heads
-+                                * spec.head_size
-+                                * get_dtype_size(spec.dtype)
-+                            )
-+                            kv_cache_raw_tensors[layer_name_inner] = (
-+                                (tensor[:k_bytes], tensor[k_bytes:]) if spec.scale_dim else (tensor,)
-+                            )
-+                        else:
-+                            kv_cache_raw_tensors[layer_name_inner] = tensor
- 
-                 elif use_compressed_cache and layer_name not in kv_cache_raw_tensors:
-                     if self.vllm_config.kv_transfer_config is None:
-diff --git a/vllm_ascend/worker/utils.py b/vllm_ascend/worker/utils.py
-index 8d80e2b..c06dfc1 100644
---- a/vllm_ascend/worker/utils.py
-+++ b/vllm_ascend/worker/utils.py
-@@ -51,6 +51,40 @@ def copy_kv_cache_blocks_inplace(
-     if not cache_tensors:
-         return
- 
-+    # A paired hybrid slot exposes a contiguous main-page view and strided
-+    # recurrent component views of the same storage. Copying both can replay a
-+    # cyclic copy over already-updated source bytes. Keep the enclosing view
-+    # once; independent indexer key/scale planes still need their own copies.
-+    contiguous_regions = [
-+        (
-+            i,
-+            tensor.untyped_storage().data_ptr(),
-+            tensor.data_ptr(),
-+            tensor.data_ptr() + tensor.numel() * tensor.element_size(),
-+        )
-+        for i, tensor in enumerate(cache_tensors)
-+        if tensor.is_contiguous()
-+    ]
-+    selected = []
-+    for i, tensor in enumerate(cache_tensors):
-+        storage = tensor.untyped_storage().data_ptr()
-+        start = tensor.data_ptr()
-+        span = (
-+            1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
-+        ) * tensor.element_size()
-+        end = start + span
-+        enclosed = any(
-+            storage == parent_storage
-+            and parent_start <= start
-+            and end <= parent_end
-+            and (parent_end - parent_start > span or parent_index < i)
-+            for parent_index, parent_storage, parent_start, parent_end in contiguous_regions
-+            if parent_index != i
-+        )
-+        if not enclosed:
-+            selected.append(tensor)
-+    cache_tensors = selected
-+
-     device = cache_tensors[0].device
-     for tensor in cache_tensors:
-         assert tensor.device == device
+                 # The PyTorch vision route indexes the table itself. The fused
+                 # kernel accepts INT32/INT64 IDs and maps -1 to zero on load.
+                 input_ids = input_ids.to(torch.int64)
 diff --git a/vllm_ascend/worker/v2/attn_utils.py b/vllm_ascend/worker/v2/attn_utils.py
-index 4f71e53..4bcaf42 100644
+index bac7900..eb93a41 100644
 --- a/vllm_ascend/worker/v2/attn_utils.py
 +++ b/vllm_ascend/worker/v2/attn_utils.py
-@@ -372,6 +372,7 @@ def build_attn_metadata(
+@@ -340,6 +340,7 @@ def build_attn_metadata(
      attn_groups: list[list[AttentionGroup]],
      num_reqs: int,
      num_actual_reqs: int | None = None,
@@ -805,7 +476,7 @@ index 4f71e53..4bcaf42 100644
      num_tokens: int,
      query_start_loc_gpu: torch.Tensor,
      query_start_loc_cpu: torch.Tensor,
-@@ -511,6 +512,7 @@ def build_attn_metadata(
+@@ -493,6 +494,7 @@ def build_attn_metadata(
          )
          common_attn_metadata = AscendCommonAttentionMetadata(
              query_start_loc=query_start_loc_gpu,
@@ -813,128 +484,89 @@ index 4f71e53..4bcaf42 100644
              query_start_loc_cpu=query_start_loc_cpu,
              seq_lens_cpu=seq_lens_cpu,
              seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-@@ -1159,7 +1161,8 @@ def _allocate_kv_cache(
-     # once here; allocating tensor.size for every descriptor duplicates the
-     # full cache pool and can OOM before the second tensor is initialized.
-     hybrid_backing: torch.Tensor | None = None
--    if use_hybrid_layout and not is_dsv4_model and not is_glm5_next:
-+    is_paired_sfa = any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in layer_kv_cache_spec.values())
-+    if use_hybrid_layout and not is_dsv4_model and not is_glm5_next and not is_paired_sfa:
-         tensor_sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
-         if len(tensor_sizes) != 1:
-             raise ValueError("Hybrid KV cache tensors must share one backing allocation.")
-@@ -1633,6 +1636,21 @@ def _reshape_kv_cache_v2(
-             if isinstance(group_spec, AscendSFAIndexerCacheSpec):
-                 assert kv_cache_config is not None
-                 raw_cache = kv_cache_raw_tensors[layer_name]
-+                combined_indexer_cache = raw_cache if isinstance(raw_cache, torch.Tensor) else None
-+                if isinstance(raw_cache, torch.Tensor):
-+                    # Hybrid descriptors expose a layer view of the shared
-+                    # backing. Preserve that allocation while exposing the
-+                    # same component-major K/scale protocol as standalone SFA.
-+                    raw_blocks = raw_cache.numel() // group_spec.page_size_bytes
-+                    k_bytes = (
-+                        raw_blocks
-+                        * group_spec.sfa_dcp_replicated_indexer_size
-+                        * group_spec.block_size
-+                        * group_spec.num_kv_heads
-+                        * group_spec.head_size
-+                        * get_dtype_size(group_spec.dtype)
-+                    )
-+                    raw_cache = (raw_cache[:k_bytes], raw_cache[k_bytes:]) if group_spec.scale_dim else (raw_cache,)
-                 assert isinstance(raw_cache, tuple)
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+index b5e91ab..3917333 100644
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -436,6 +436,10 @@ class NPUModelRunner(GPUModelRunner):
+             shared_kv_cache_layers=getattr(self, "shared_kv_cache_layers", None),
+         )
  
-                 if group_spec.scale_dim:
-@@ -1647,26 +1665,61 @@ def _reshape_kv_cache_v2(
-                 num_blocks = sum_page_size_bytes // group_spec.page_size_bytes
-                 assert num_blocks >= kv_cache_config.num_blocks
- 
-+                assert group_spec.block_size % kernel_block_size == 0
-+                kernel_blocks = (
-+                    num_blocks
-+                    * group_spec.sfa_dcp_replicated_indexer_size
-+                    * (group_spec.block_size // kernel_block_size)
-+                )
++    def _zero_null_block(self) -> None:
++        if self.kv_block_zeroer is not None:
++            self.kv_block_zeroer.zero_block_ids([0])
 +
-                 kv_cache_shape = group.backend.get_kv_cache_shape(
--                    num_blocks * group_spec.sfa_dcp_replicated_indexer_size,
--                    group_spec.block_size,
-+                    kernel_blocks,
-+                    kernel_block_size,
-                     group_spec.num_kv_heads,
-                     group_spec.head_size,
+     def _init_kv_zero_meta(self) -> None:
+         """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
+         offload_manager = getattr(self, "sparse_kv_offload_manager", None)
+@@ -758,8 +762,12 @@ class NPUModelRunner(GPUModelRunner):
+             if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
+                 if profile_only:
+                     raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
+-                return super().capture_model()
+-            return super().capture_model(profile_only=profile_only)
++                size = super().capture_model()
++            else:
++                size = super().capture_model(profile_only=profile_only)
++        if not profile_only:
++            self._zero_null_block()
++        return size
+ 
+     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
+     # wave sync keeps running inside the inference-mode context.
+@@ -927,6 +935,21 @@ class NPUModelRunner(GPUModelRunner):
+                     max_query_len,
+                     batch_state.decode_graph_eligible,
                  )
++        # A captured decode graph has no dynamic vision SWA indices.
++        tails = getattr(batch_state, "prefill_runs_as_decode_np", None)
++        if not dummy_run and tails is not None and tails.any():
++            hf = self.model_config.hf_config
++            vision = getattr(hf, "model_type", None) == "deepseek_v4" and getattr(hf, "vision_max_n_token", 0)
++            spans = getattr(self.model_state, "mm_prefix_ranges", None)
++            if vision and spans:
++                keep = tails.copy()
++                for i in np.flatnonzero(tails):
++                    pos = batch_state.num_computed_prefill_tokens_np[i]
++                    if any(lo <= pos <= hi for lo, hi in spans.get(batch_state.req_ids[i], ())):
++                        keep[i] = False
++                if not np.array_equal(keep, tails):
++                    batch_state = batch_state._replace(decode_graph_eligible=False, prefill_runs_as_decode_np=keep)
++                    uniform_token_count = None
+         if self._target_uses_flashmla and batch_state is not None:
+             # The backend order must precede derived inputs and graph dispatch.
+             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
+@@ -1391,6 +1414,8 @@ class NPUModelRunner(GPUModelRunner):
+         # step (v1 parity: v1 finalizes with dump=False at the end of
+         # _dummy_run).
+         self._finalize_dump_data(dump=False)
++        if not is_profile and not torch.npu.is_current_stream_capturing():
++            self._zero_null_block()
+         return output
  
--                indexer_k_cache = raw_k_tensor.view(group_spec.dtype).view(kv_cache_shape)
-+                kernel_page_bytes = group_spec.page_size_bytes // (
-+                    group_spec.sfa_dcp_replicated_indexer_size * (group_spec.block_size // kernel_block_size)
-+                )
-+                if combined_indexer_cache is not None and group_spec.scale_dim:
-+                    # Keep each kernel block's K and scales in the same page.
-+                    # Global K/scale planes disagree with overlaying attention
-+                    # groups about where a scheduler block begins and ends.
-+                    indexer_k_cache = make_page_strided_cache_view(
-+                        combined_indexer_cache, kv_cache_shape, group_spec.dtype, kernel_page_bytes
-+                    )
-+                else:
-+                    indexer_k_cache = raw_k_tensor.view(group_spec.dtype).view(kv_cache_shape)
-                 if raw_scale_tensor is None:
-                     kv_caches[layer_name] = (indexer_k_cache,)
-                 else:
-                     indexer_scale_cache_shape = group.backend.get_kv_cache_shape(
--                        num_blocks * group_spec.sfa_dcp_replicated_indexer_size,
--                        group_spec.block_size,
-+                        kernel_blocks,
-+                        kernel_block_size,
-                         group_spec.num_kv_heads,
-                         group_spec.scale_dim,
-                     )
-                     if group_spec.cache_sparse_li_c4:
-                         indexer_scale_cache_shape = (*indexer_scale_cache_shape[:-1], group_spec.scale_dim // 2, 2)
--                    indexer_scale_cache = raw_scale_tensor.view(group_spec.scale_dtype).view(indexer_scale_cache_shape)
-+                    if combined_indexer_cache is not None:
-+                        key_bytes = (
-+                            kernel_block_size
-+                            * group_spec.num_kv_heads
-+                            * group_spec.head_size
-+                            * get_dtype_size(group_spec.dtype)
-+                        )
-+                        indexer_scale_cache = make_page_strided_cache_view(
-+                            combined_indexer_cache,
-+                            indexer_scale_cache_shape,
-+                            group_spec.scale_dtype,
-+                            kernel_page_bytes,
-+                            offset_bytes=key_bytes,
-+                        )
-+                    else:
-+                        indexer_scale_cache = raw_scale_tensor.view(group_spec.scale_dtype).view(
-+                            indexer_scale_cache_shape
-+                        )
-                     kv_caches[layer_name] = (indexer_k_cache, indexer_scale_cache)
- 
-                 continue
+     def initialize_spec_cpu_length_sync(self) -> None:
 diff --git a/vllm_ascend/worker/v2/model_states/default.py b/vllm_ascend/worker/v2/model_states/default.py
-index 0784c40..35dd441 100644
+index 6830d98..474fefa 100644
 --- a/vllm_ascend/worker/v2/model_states/default.py
 +++ b/vllm_ascend/worker/v2/model_states/default.py
-@@ -284,10 +284,25 @@ class AscendModelState(DefaultModelState):
-         build_metadata: Callable[..., Any] = build_attn_metadata
-         if self.device_metadata is not None:
+@@ -662,10 +662,25 @@ class AscendModelState(DefaultModelState):
              build_metadata = partial(self.device_metadata.run_build, build_attn_metadata)
+         self._decoder_replay_common_metadata = {}
+         xlite_cfg: XliteGraphConfig | None = getattr(get_ascend_config(), "xlite_graph_config", None)
++        # Filter once on the host, before fan-out to DSA cache groups on each PP stage.
 +        mm_req_doc_ranges = None
-+        span_modulus = getattr(self.model_config.hf_text_config, "mm_prefix_span_leading_pad_modulus", 0)
-+        if self.supports_mm_inputs and self.encoder_cache is not None and self.model_config.is_mm_prefix_lm and span_modulus:
-+            mm_req_doc_ranges = {}
-+            for req_idx, req_id in enumerate(input_batch.req_ids[:num_actual_reqs]):
-+                ranges = []
-+                for feature in self.encoder_cache.mm_features.get(req_id, ()):
-+                    if feature.modality not in ("image", "video"):
-+                        continue
-+                    pos = feature.mm_position
-+                    pad = span_modulus - 1 - pos.offset % span_modulus
-+                    ranges.append((pos.offset + pad, pos.offset + pos.length - 1))
-+                if ranges:
-+                    mm_req_doc_ranges[req_idx] = ranges
++        if self.mm_prefix_ranges and not for_capture and not getattr(input_batch, "is_dummy", False):
++            active = {}
++            offsets = input_batch.query_start_loc_np
++            for i, rid in enumerate(input_batch.req_ids[:num_actual_reqs]):
++                spans = self.mm_prefix_ranges.get(rid)
++                if not spans or offsets[i + 1] <= offsets[i]:
++                    continue
++                start = int(input_batch.num_computed_tokens_np[i])
++                stop = start + int(offsets[i + 1] - offsets[i])
++                if overlap := [(lo, hi) for lo, hi in spans if lo < stop and hi >= start]:
++                    active[i] = overlap
++            mm_req_doc_ranges = active or None
          self.attn_metadata = build_metadata(
              attn_groups=attn_groups,
              num_reqs=num_reqs,
@@ -943,3 +575,16 @@ index 0784c40..35dd441 100644
              num_tokens=num_input_tokens,
              num_actual_tokens=num_actual_tokens,
              num_input_tokens=num_input_tokens,
+diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
+index 5e58072..7be5049 100644
+--- a/vllm_ascend/worker/worker.py
++++ b/vllm_ascend/worker/worker.py
+@@ -424,6 +424,8 @@ class NPUWorker(GPUWorker):
+             self._check_nz_disabled()
+         self.sleep_mode_backend.resume(tags)
+         if tags is None or "kv_cache" in tags:
++            if hasattr(self.model_runner, "_zero_null_block"):
++                self.model_runner._zero_null_block()
+             # Reverse the sleep/discard unregister order (and match future
+             # super().wake_up() in RFC #22572 P6): restore KV connector caches
+             # before re-registering Mooncake buffers.

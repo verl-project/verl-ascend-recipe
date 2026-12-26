@@ -1,15 +1,15 @@
 {
-  "status": "post7_100step_model_code_ipc_and_cache_cleanup_pending_runtime_check",
+  "status": "four_node_full_weights_pending",
   "recipe_runtime": "thd_r3_bs32_pp4_tp1",
   "sources": {
     "verl": {
       "repository": "https://github.com/verl-project/verl.git",
-      "commit": "5b550b0c3dad8c7bb7aab834a3fe195f8cdfc517",
-      "expected_candidate_tree": "10a3e6d20747328da7756d4c2e1afb1c1b3d9b31",
+      "commit": "cc4a859f58bbab984339e570b9d7b8573e25f651",
+      "expected_candidate_tree": "294b07fd6395e3d3620cac63559f5fcbbd505eaf",
       "candidate_patch_series": [
         "verl-dsv4-vision-a5.patch"
       ],
-      "candidate_patch_series_sha256": "b765e11d5e7f9cdf8fc1deef1d35c3ce0160fc072f1fa26313e98516d7983f57"
+      "candidate_patch_series_sha256": "33b79b44f83996eb796ad8f591b91f0a7872e243d6cb894605a56eae25fa6a32"
     },
     "MindSpeed-Bridge": {
       "repository": "https://gitcode.com/Ascend/MindSpeed-Bridge",
@@ -77,21 +77,18 @@
     },
     "vllm": {
       "repository": "https://github.com/vllm-project/vllm.git",
-      "commit": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
-      "historical_head": "d7b4b4aeadb97cdc73267ba0478198c5406de832",
-      "commits_above_public_base": 1,
-      "tracked_worktree_paths_above_historical_head": 1,
-      "expected_candidate_tree": "22fe534b15542997d37f97a9079b4a1ac7961a18"
+      "commit": "c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15",
+      "expected_candidate_tree": "89a891fe83ac93f6a5f3cc6362fff4a1ea6e2386"
     },
     "vllm-ascend": {
       "repository": "https://github.com/vllm-project/vllm-ascend.git",
-      "commit": "83c11467418f6ace4ba8fb4c1b86ffd487fe5fbc",
-      "expected_candidate_tree": "129eda0d3a8e45edd0cfd212ba6f92ce6d3a5f70",
+      "commit": "bca75e4f6bca22932eedcde181ce3c98184f1f1d",
+      "expected_candidate_tree": "c6c373f78188c69c4161107228590818576f6e28",
       "candidate_patch_series": [
         "vllm-ascend.patch"
       ],
-      "candidate_patch_series_sha256": "19d4f37e437a4f47504b9a4e4432d2c59ac73ec2c1253926a4ed1e3f993f0677",
-      "ref": "releases/v0.30.0"
+      "candidate_patch_series_sha256": "63c49b0a0128b954f2ae60604e41d58ef8689dbcd8fb33050874a1b6ae26d843",
+      "ref": "main"
     }
   },
   "runtime_validated": false,
@@ -99,5 +96,16 @@
     "torch_npu": "2.10.0.post7",
     "cann_standard_a5": "9.2.1",
     "transformers": "5.14.1"
+  },
+  "artifact_patches": {
+    "Processor": {
+      "base_release": "https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1",
+      "base_asset": "c05-post4-input-preparation.zip",
+      "base_asset_sha256": "43588979d1694cde07954a448abe25632d0684db1a6bc6d5afc57c6748a3b1fc",
+      "patch": "Processor.patch",
+      "patch_sha256": "8e5322ca0f1c918b4ba52c746530cdfc49546521618fe02840a7c648d704ab94",
+      "processor_source_sha256": "6db6d5980a04d1d29b8e00b18299714ac2d132ead408b3e25381ce4c9af7c613",
+      "required_interface": "prepare_media_inputs"
+    }
   }
 }

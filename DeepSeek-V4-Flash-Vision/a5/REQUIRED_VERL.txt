@@ -1,5 +1,5 @@
-# Base veRL revision for the repository installer. See source-lock-post7.json for the patch lock.
+# Base veRL revision before applying Vision patches. See source-lock-post7.json for the patch lock.
 MODE=pinned_commit
 UPSTREAM=https://github.com/verl-project/verl.git
-COMMIT=5b550b0c3dad8c7bb7aab834a3fe195f8cdfc517
-PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@5b550b0c3dad8c7bb7aab834a3fe195f8cdfc517
+COMMIT=cc4a859f58bbab984339e570b9d7b8573e25f651
+PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@cc4a859f58bbab984339e570b9d7b8573e25f651

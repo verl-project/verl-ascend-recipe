@@ -1,0 +1,96 @@
+diff --git a/processor_source/processing_deepseek_v4.py b/processor_source/processing_deepseek_v4.py
+index daf975a..b106f4f 100644
+--- a/processor_source/processing_deepseek_v4.py
++++ b/processor_source/processing_deepseek_v4.py
+@@ -520,41 +520,55 @@ class DeepseekV4Processor(ProcessorMixin):
+             raise ValueError("Image block is missing END")
+         return collapsed
+ 
+-    def expand_media_blocks(self, token_ids, images=None):
+-        """Replace each collapsed placeholder with its full image block.
+-
+-        Serve-equivalent expansion: every block position carries
+-        ``image_token_id``; the roles ride along in the per-image ``types``
+-        tensor (recomputed here through the exact ``__call__`` pipeline so
+-        lengths always match ``multi_modal_inputs``).
+-        """
++    def prepare_media_inputs(self, token_ids, images=None):
++        """Prepare features and boundaries from unpadded trajectory IDs."""
++        compact = self.collapse_media_blocks(token_ids)
++        text = self.tokenizer.decode(compact, skip_special_tokens=True)
++        features = self(text=text, images=images, return_tensors="pt")
++        expanded, metadata = self.expand_media_blocks(
++            token_ids, images=images, media_inputs=features, return_metadata=True
++        )
++        features.update(metadata)
++        return expanded, features
++
++    def expand_media_blocks(self, token_ids, images=None, *, media_inputs=None, return_metadata=False):
++        """Expand image placeholders and optionally return unpadded image boundaries."""
+         token_ids = [int(t) for t in token_ids]
+-        if not images:
++        if not images and not return_metadata:
+             return token_ids
+         original_ids = token_ids
+         token_ids = self.collapse_media_blocks(token_ids)
+         already_expanded = token_ids != original_ids
+-        if token_ids.count(self.image_token_id) != len(images):
++        if token_ids.count(self.image_token_id) != len(images or []):
+             raise ValueError("Image placeholder count does not match the supplied images")
+-        _metas = [self._block_meta(im) for im in images]
+-        block_lens = [int(m[0].numel()) for m in _metas]
+-        _block_types = [m[0] for m in _metas]
++        if media_inputs is None:
++            block_types = [self._block_meta(im)[0] for im in images or []]
++        else:
++            types = media_inputs.get("types", torch.empty(0, dtype=torch.long))
++            ends = (types == IMAGE_END).nonzero().flatten().add(1).tolist()
++            block_types = [types[a:b] for a, b in zip([0] + ends, ends)]
++            if len(block_types) != len(images or []) or (ends and ends[-1] != len(types)):
++                raise ValueError("Image feature roles do not match the supplied images")
+         out, k = [], 0
++        starts, lengths, expanded_types = [], [], []
+         for t in token_ids:
+-            if t == self.image_token_id and k < len(block_lens):
+-                # serve mm_preprocess._apply_prompt_updates prepends compressor-
+-                # alignment pads so IMAGE_START lands 4-aligned:
+-                #   compress_pad = COMPRESS_PAD_TO - 1 - start % COMPRESS_PAD_TO
+-                # start = block position in the final sequence == len(out) here.
++            if t == self.image_token_id:
+                 cpad = (COMPRESS_PAD_TO - 1) - len(out) % COMPRESS_PAD_TO
+-                if cpad:
+-                    out.extend([self._SENTINEL_BASE + IMAGE_PAD] * cpad)
+-                out.extend((self._SENTINEL_BASE + _block_types[k]).tolist())
++                block = [IMAGE_PAD] * cpad + block_types[k].tolist()
++                starts.append(len(out))
++                lengths.append(len(block))
++                expanded_types.extend(block)
++                out.extend(self._SENTINEL_BASE + role for role in block)
+                 k += 1
+             else:
+                 out.append(t)
+-        if k != len(block_lens):
+-            raise RuntimeError(f"expand_media_blocks: {len(block_lens)} images but only {k} placeholders in prompt")
+         if already_expanded and out != original_ids:
+             raise ValueError("Expanded image blocks do not match processor features or alignment")
++        if return_metadata:
++            return out, {
++                "vision_image_counts": torch.tensor([k], dtype=torch.long),
++                "vision_image_starts": torch.tensor(starts, dtype=torch.long),
++                "vision_block_lengths": torch.tensor(lengths, dtype=torch.long),
++                "vision_block_types": torch.tensor(expanded_types, dtype=torch.long),
++            }
+         return out
+diff --git a/source_manifest.json b/source_manifest.json
+index ccf37d7..c428602 100644
+--- a/source_manifest.json
++++ b/source_manifest.json
+@@ -7,7 +7,7 @@
+     "tokenizer.json": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
+   },
+   "processor_code": {
+-    "processing_deepseek_v4.py": "d272c8a5668db50461d38f94e74e9cd0a41efdb58843aa56a94943ffcea5ce24",
++    "processing_deepseek_v4.py": "6db6d5980a04d1d29b8e00b18299714ac2d132ead408b3e25381ce4c9af7c613",
+     "encoding_dsv4.py": "b4bbb74bbb11a9c8ada04daa30cc7de7dba3abba08e9ade06d38b51a3d0d1701"
+   },
+   "status": "recipe Processor candidate assembled from pinned public model files"

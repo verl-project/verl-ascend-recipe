@@ -1,4 +1,4 @@
-"""Launch the validated full-BF16 THD/R3 four-node A5 profile."""
+"""Launch the full-BF16 THD/R3 four-node A5 profile."""
 
 import argparse
 import ipaddress
@@ -304,7 +304,7 @@ actor_rollout_ref.rollout.max_model_len=4096
 actor_rollout_ref.rollout.max_num_seqs=8
 actor_rollout_ref.rollout.max_num_batched_tokens=4096
 actor_rollout_ref.rollout.enable_chunked_prefill=False
-actor_rollout_ref.rollout.enable_prefix_caching=False
+actor_rollout_ref.rollout.enable_prefix_caching=True
 actor_rollout_ref.rollout.enforce_eager=False
 actor_rollout_ref.rollout.free_cache_engine=True
 actor_rollout_ref.rollout.load_format=safetensors
@@ -357,7 +357,6 @@ transfer_queue.backend.SimpleStorage.num_data_storage_units=8
 ++ray_kwargs.ray_init.runtime_env.env_vars.VERL_FAIL_ON_NONFINITE_GRAD="1"
 ++ray_kwargs.ray_init.runtime_env.env_vars.KIMI_RUN_TOKEN="${RUN_TOKEN}"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_FORCE_MOE_ALLTOALL="0"
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_VLLM_SLEEP_LEVEL="2"
 ++ray_kwargs.ray_init.runtime_env.env_vars.SMLA_VALIDATE="0"
 ++ray_kwargs.ray_init.runtime_env.env_vars.SMLA_DISABLE_ORI_SPARSE="0"
 ++ray_kwargs.ray_init.runtime_env.env_vars.SMLA_DENSE_CMP_IDX="1"

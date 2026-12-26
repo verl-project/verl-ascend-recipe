@@ -8,21 +8,42 @@
 
 ## 1. 准备源码和运行环境
 
-| 组件 | 固定版本或配置 |
+当前版本已通过裁剪模型单机 10 步验证，完整权重四机待验。见[验证结果](#验证)和[补丁维护](#补丁维护)。
+
+### 训练和推理版本
+
+| 运行项 | 配置 |
 | --- | --- |
-| 系统与 Python | Linux，Python 3.12 |
-| A5 运行环境 | CANN 9.2.1，torch-npu 2.10.0.post7 |
-| Transformers | 5.14.1 |
-| veRL 基础版本 | [`5b550b0c3dad8c7bb7aab834a3fe195f8cdfc517`](https://github.com/verl-project/verl/commit/5b550b0c3dad8c7bb7aab834a3fe195f8cdfc517) |
-| veRL 配套补丁 | [verl-dsv4-vision-a5.patch](../patch/verl-dsv4-vision-a5.patch)，必须应用到上述基础提交 |
-| 推理 | vLLM 0.30.0，vLLM Ascend `83c11467`，应用锁文件中的补丁 |
-| 源码 | 10 个仓库的精确提交、6 份补丁，见 `source-lock-post7.json` |
+| 系统 | Linux AArch64，Python 3.12，CANN 9.2.1，PyTorch 2.10.0，torch-npu 2.10.0.post7 |
+| Transformers | 5.14.1，实验固定版本，超出上游声明范围。安装后复查依赖解析结果 |
+| 训练与参考模型 | veRL + Megatron-LM，use_mbridge=True，TP1 / PP4 / CP1 / EP8 / ETP1 |
+| 推理 | vLLM + vLLM-Ascend，Worker V2，TP1 / DP32 / EP32。R3 的 AuxOutput Connector 需要开启前缀缓存 |
 
-实际运行的 veRL 为上述基础提交加配套补丁，不能只安装基础提交；应用后的预期 Git tree 和补丁 SHA-256 由 `source-lock-post7.json` 校验。
+下表按[源码锁](source-lock-post7.json)列出全部 10 个仓库。提交短码用于阅读，回放使用完整 commit。MindSpeed-Bridge 的基线为 `26.3.0_v0.5.0`，其余 6 个训练依赖位于该仓库的 `3rdparty/` 下。锁中的 `patch_prs` 记录来源，回放只应用列出的补丁，无需另行 cherry-pick。
 
-根目录安装器从 [REQUIRED_VERL.txt](REQUIRED_VERL.txt) 读取 veRL 基础提交和安装命令。补丁的版本信息统一由源码清单维护。回放脚本根据 [post7 源码清单](source-lock-post7.json) 校验[仓内补丁目录](../patch/)的顺序、SHA-256 和预期 Git tree。使用 Linux、Python 3.12 和 Git。单独运行 `python3 replay_source_patches.py` 可离线验证清单和补丁文件；加 `--output` 会获取固定上游源码并回放补丁。
+| 组件 | 基础提交 | 按顺序应用的源码补丁 |
+| --- | --- | --- |
+| verl | [`cc4a859f`](https://github.com/verl-project/verl/commit/cc4a859f58bbab984339e570b9d7b8573e25f651) | [verl-dsv4-vision-a5.patch](../patch/verl-dsv4-vision-a5.patch) |
+| MindSpeed-Bridge | [`626fd922`](https://gitcode.com/Ascend/MindSpeed-Bridge/commit/626fd9220ad09e51babcd2f3b1306af394f3fed1) | [MindSpeed-Bridge.patch](../patch/MindSpeed-Bridge.patch) |
+| Megatron-Bridge | [`fcbb6031`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/commit/fcbb6031103d0ca845c1a54d4fee55ecfcca17b6) | [Megatron-Bridge.patch](../patch/Megatron-Bridge.patch) |
+| Megatron-LM | [`ba7b5ebc`](https://github.com/NVIDIA/Megatron-LM/commit/ba7b5ebce12af60627a80985792a1449ce45f46c) | [Megatron-LM.patch](../patch/Megatron-LM.patch) |
+| MindSpeed | [`83654268`](https://gitcode.com/Ascend/MindSpeed/commit/83654268ad10020d332a40718eee1a49f9c5178c) | 无 |
+| TransformerEngineNPU | [`87b4ded2`](https://gitcode.com/Ascend/TransformerEngineNPU/commit/87b4ded237b18cddb87aecb57c366016766411a4) | [TransformerEngineNPU.patch](../patch/TransformerEngineNPU.patch) |
+| MindSpeed-Ops | [`d8a49661`](https://gitcode.com/Ascend/MindSpeed-Ops/commit/d8a496617404245c02d2f91fb65fafffda9072dd) | 无 |
+| MegatronAdaptor | [`76688321`](https://gitcode.com/Ascend/MegatronAdaptor/commit/76688321d3cd26759ce714f4c7eb612d787ae232) | 无 |
+| vllm | [`c410543d`](https://github.com/vllm-project/vllm/commit/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15) | 无 |
+| vllm-ascend | [`bca75e4f`](https://github.com/vllm-project/vllm-ascend/commit/bca75e4f6bca22932eedcde181ce3c98184f1f1d) | [vllm-ascend.patch](../patch/vllm-ascend.patch) |
+
+本轮从 vLLM `ced6857a`、vLLM-Ascend `83c11467` 升级到上表的 0.34 开发提交。实验环境对应的本地包标识分别为 `0.34.0rc1.dev388+gc410543d` 和 `0.34.0.dev0+gbca75e4f`。这些标识用于排查旧包混用，构建以源码提交为准。veRL 补丁使用 vLLM 原生单请求取消接口，Ascend 补丁复用原生 Indexer 写入并适配视觉 C128、BF16 加载和 Worker V2 缓存。
+
+### 从干净源码回放
+
+[REQUIRED_VERL.txt](REQUIRED_VERL.txt) 只指定 veRL 基础版本。请用 [回放脚本](replay_source_patches.py) 将源码检出到新目录，自动应用 6 份源码补丁。无需手动重复应用。另有 1 份 Processor 补丁，在第 2 节单独处理。
 
 ```bash
+# 离线检查清单、文件集合与摘要
+python3 replay_source_patches.py
+# 联网拉取源码、顺序应用 6 份源码补丁并验证 10 个 Git tree
 python3 replay_source_patches.py --output "$PWD/sources"
 export VERL_DIR="$PWD/sources/verl"
 bridge="$PWD/sources/MindSpeed-Bridge"
@@ -30,13 +51,38 @@ third_party="$bridge/3rdparty"
 export LEGACY_PYTHONPATH="$VERL_DIR:$bridge:$third_party/Megatron-LM:$third_party/Megatron-Bridge/src:$third_party/MindSpeed:$third_party/MegatronAdaptor:$third_party/TransformerEngineNPU"
 ```
 
-按 [vLLM Ascend 0.30.0 发布说明](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0.post2) 准备 post7 的 A5 构建环境，从回放后的 `sources/vllm` 和 `sources/vllm-ascend` 构建并安装配套 wheel。将 `HC_POST_LIBRARY` 指向这套环境对应的 HC post 原生共享库。扩展缓存也应由该环境独立准备。
+按锁定提交准备 post7 的 A5 构建环境，从回放后的 `sources/vllm` 和 `sources/vllm-ascend` 构建并安装配套 wheel。将 `HC_POST_LIBRARY` 指向这套环境对应的 HC post 原生共享库。扩展缓存也应由该环境独立准备。同步构建匹配的 A5 OPP 与主机扩展，避免旧镜像中的同名模块或版本元数据覆盖新构建。
 
-补丁包含完整 BF16 Vision 接入、THD/R3 路由接线和视觉注意力适配，不包含 wheel、原生共享库或扩展缓存。源码回放不代替依赖安装和原生扩展构建。
+在每个节点的训练环境中检查版本和导入位置。veRL 应指向回放后的工作树，推理包应来自本次构建。排除旧 0.30 安装路径、重复的 dist-info 及旧 OPP 后，再启动 Ray。
+
+```bash
+export HC_POST_LIBRARY=/path/to/matching/hc_post.so
+PYTHONPATH="$LEGACY_PYTHONPATH" python3 - <<'PY'
+from importlib import metadata, util
+for package, module in [('torch','torch'), ('torch-npu','torch_npu'), ('transformers','transformers'),
+                        ('vllm','vllm'), ('vllm-ascend','vllm_ascend')]:
+    print(package, metadata.version(package), util.find_spec(module).origin)
+print("verl", util.find_spec("verl").origin)
+PY
+```
+
+源码回放不包含依赖安装、wheel、原生共享库或扩展缓存。
 
 ## 2. 准备模型和数据
 
 按[公开输入准备包](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1)内的说明构建 Processor 和 BF16 权重。需要预检时，从解压后的准备包运行 `python check_checkpoint.py /path/to/bf16-model`。启动器也会检查模型配置和 48 个分片是否齐全。 Processor 必须使用准备包生成的完整目录，包含 `processor_config.json` 的 `auto_map` 和配套源码；加载统一使用 `AutoProcessor.from_pretrained()`。
+
+Processor 需先应用本 recipe 的 [Processor.patch](../patch/Processor.patch)，再构建新产物；旧产物没有显式图片边界接口。此补丁针对上述准备包，不由十仓源码回放自动安装。对新解压的独立准备目录执行：
+
+```bash
+export RECIPE_ROOT=/path/to/verl-ascend-recipe/DeepSeek-V4-Flash-Vision
+export INPUT_PREPARATION=/path/to/extracted-input-preparation
+# 先按 source-lock-post7.json 的 artifact_patches.Processor 校验准备包 SHA-256。
+(cd "$INPUT_PREPARATION" && git apply --check "$RECIPE_ROOT/patch/Processor.patch" && git apply "$RECIPE_ROOT/patch/Processor.patch")
+python "$INPUT_PREPARATION/build_processor.py" --cache /path/to/public-input-cache --output /path/to/new-processor
+```
+
+边界与图片展开使用同一套原始 Token ID，在去 padding 和 THD 打包前生成；不要用解码后的文本位置替代。新接口与本 veRL 补丁须成套使用。
 
 使用已有的 veRL 格式 Geo3K 数据，或下载[固定版本的原始数据](https://huggingface.co/datasets/hiyouga/geometry3k/tree/fd21e533e1e50d0662a2bf7b223e60511bd5f8b7)。将两个 Parquet 文件放入 `geo3k-raw/data/`，再运行固定 veRL 版本自带的预处理脚本。将下列路径换成实际目录。
 
@@ -79,6 +125,7 @@ for path, data in files:
             stream.write(data)
 processor = AutoProcessor.from_pretrained(model, trust_remote_code=True, local_files_only=True)
 assert processor.image_processor is not None
+assert callable(getattr(processor, "prepare_media_inputs", None)), "Rebuild Processor with Processor.patch"
 print(type(processor).__name__)
 PY
 ```
@@ -86,6 +133,8 @@ PY
 不要将 Processor 产物的 `config.json` 覆盖模型配置，也不要将 `save_pretrained()` 直接写入权重目录。若 BF16 转换产物没有 Tokenizer，应先加入同一固定模型版本的 `tokenizer.json` 和 `tokenizer_config.json`，再执行上述检查。权重分片、索引及 BF16 配置保持不变。
 
 ## 3. 启动四机任务
+
+在 head 节点设置完下方变量后运行 `--dry-run` 核对参数。下方 `--check-config` 检查文件、torch-npu 和 Hydra 配置，未执行模型前向。仅在检查通过且节点就绪后执行 `--launch`。训练日志位于 `$OUTPUT_ROOT/console.log`。
 
 四个节点使用同一运行环境、源码和共享输入路径，各有八张可见 A5 卡。以下为示例地址。每个 worker 的 `NODE_IP` 填自己的地址，`COMM_IFACE` 填四节点共用的通信网卡名。
 
@@ -110,37 +159,31 @@ export RAY_NODE_IPS=192.0.2.10,192.0.2.11,192.0.2.12,192.0.2.13
 export EXTENSIONS_DIR=/shared/dsv4/extensions/run-01
 export OUTPUT_ROOT=/shared/dsv4/runs/run-01
 
+python launch_dsv4_vision_a5_grpo.py --dry-run
 python launch_dsv4_vision_a5_grpo.py --check-config
 python launch_dsv4_vision_a5_grpo.py --launch
 ```
 
-[启动脚本](launch_dsv4_vision_a5_grpo.py) 内含训练、Rollout、HCCL／TransferQueue 和数值对齐参数。已移除固定源码和历史加载路径均未使用的相关性转储与不匹配暂停开关。`--example` 可查看启动参数示例，`--dry-run` 可预览实际参数。
-
-## 文件说明
-
-| 文件 | 用途 |
-| --- | --- |
-| [README.md](README.md) | 说明四机运行步骤、默认 Geo3K 奖励与历史基线的差异，以及验证结果。 |
-| [REQUIRED_VERL.txt](REQUIRED_VERL.txt) | 记录 veRL 基础提交和通用安装器使用的版本信息。 |
-| [source-lock-post7.json](source-lock-post7.json) | 锁定 10 个仓库、6 份补丁的顺序与 SHA-256，并记录预期 Git tree。 |
-| [replay_source_patches.py](replay_source_patches.py) | 校验仓内补丁并应用到固定源码。 |
-| [launch_dsv4_vision_a5_grpo.py](launch_dsv4_vision_a5_grpo.py) | 内嵌四机 Hydra 参数，检查运行输入和 Ray 资源，启动 GRPO。 |
-| [verl-dsv4-vision-a5.patch](../patch/verl-dsv4-vision-a5.patch) | 提供固定 veRL 版本所需的 DSv4 Vision 训练和 Rollout 适配。 |
-| [readme_A5.md](../../DeepSeek-V4-Flash/readme_A5.md) | 在现有 A5 指南中添加这套四机 Vision recipe 的入口。 |
-| [training-100steps.png](training-100steps.png) | 完整 BF16 四机 100 步的 reward、准确率和训推一致性趋势图。 |
-| [training-100steps.csv](training-100steps.csv) | 趋势图对应的逐步指标，包含评测点和 step 耗时。 |
+[启动脚本](launch_dsv4_vision_a5_grpo.py) 内含训练、Rollout 和通信参数。可用 `--example` 查看示例。
 
 ## 验证
 
-### 清理前 post7 完整权重验收
+### 2026-12-26 单机 CountBenchQA
+
+veRL 补丁 +165/-30，vLLM-Ascend 补丁 +170/-36。两轮使用 8 张 A5、TP1/PP1/EP8、BF16、batch 8，均完成 10 步，训练退出码为 0。精度指标取 10 步平均，性能取第 2–10 步平均。
+
+| 单机版本 | Pearson | 概率绝对差 | 对数概率绝对差 | 秒/步 | tokens/s/卡 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 原推理版本，veRL +161 | 0.99983260 | 0.00298285 | 0.02549554 | 157.06 | 38.81 |
+| 新推理版本，Ascend +170 | 0.99985083 | 0.00287300 | 0.02449737 | 127.29 | 47.65 |
+
+新版本使用前缀缓存、单机专家映射和训练侧 Bridge 覆盖。单机专用适配已移除。该结果不覆盖完整权重 PP4、checkpoint 保存和续训。
+
+### 历史 post7 完整权重验收（旧推理版本）
 
 ![四机完整 BF16 权重 100 步训练趋势](training-100steps.png)
 
-数据来自 `four62-fix6-ipc-retry1-20261221` 的 TaskRunner 指标，见[逐步数据](training-100steps.csv)。浅色曲线为每步实测值，深色为后向 5 步均值；测试集准确率每 10 步评测一次，连线仅辅助阅读。图表对应清理前运行版本，当前补丁的验证范围见[当前补丁的验证范围](#当前补丁的验证范围)。
-
-四机 32 张 A5，训练/Reference TP1、PP4、EP8、CP1；Rollout TP1、DP32、EP32、sleep2。
-BS32、每题 8 个响应、输入上限 1024、输出上限 512，100 steps、4 epochs，每 10 步评测、不保存 checkpoint。
-训练与 Reference 使用 THD，Rollout Routing Replay 开启，MTP 关闭。推理 token budget 4096、最大并发 8、chunked prefill 关闭。
+[逐步数据](training-100steps.csv)来自旧版 Geo3K 四机 32 卡运行，含当时的 IPC 和缓存保护。每 10 步评测一次。图中深色曲线为后向 5 步均值。
 
 | 指标 | 结果 |
 | --- | ---: |
@@ -159,19 +202,91 @@ BS32、每题 8 个响应、输入上限 1024、输出上限 512，100 steps、4
 每一步均满足 Pearson ≥ 0.99、log_ppl_diff mean ≤ 0.01。平均 step 尚未达到 200 秒目标。
 最终评测后有 DataLoader worker 清理警告，主进程正常退出；本轮没有验证 checkpoint 保存与恢复。
 
-### 当前补丁的验证范围
+## 补丁维护
 
-| 检查 | 结果与边界 |
-| --- | --- |
-| 源码与补丁 | 固定提交上的补丁重放、SHA-256 和预期 Git tree 校验通过。 |
-| Processor | 标准加载、三种尺寸图像对照与保存重载通过 CPU 检查；Linux／Transformers 5.14.1 下两个独立进程通过同目录 `HFModelConfig` 加载、视觉 Builder 选择和媒体 Token 往返。未启动 Ray 服务或模型前向。 |
-| Bridge 与权重导出 | 配置分发、Provider 字段和 PP 导出异常处理的 CPU 检查通过；不替代真实模型构造和 PP 通信。 |
-| 权重复制 | BF16/FP32 复制的 CPU 对照通过；NPU 加载尚待回归。 |
-| 完整包测试 | Windows 上原 tokenizer 测试收集被 TransferQueue 的 Linux 专用 `os.register_at_fork` 接口阻断，不计为通过。 |
-| 四机运行 | 当前精简版本尚未完成硬件回归；checkpoint 保存与续训未验收。 |
+部署现有版本只需按第 1–3 节操作。以下命令用于维护 [源码锁](source-lock-post7.json) 和 [补丁目录](../patch/)。每个仓库按数组顺序应用补丁，路径相对补丁目录。跨仓库改动分别导出。Bridge 子仓库需在对应的 `3rdparty/<仓库名>` 内执行 Git 命令。
 
-清理前运行使用了 A5 IPC 早返回及扩展缓存保护。当前版本恢复上游 IPC、缓存处理、vLLM 权重复制和 120 秒 Coordinator 等待，并精简了 Bridge／Processor 加载和导出兼容逻辑。因此仍需验证冷启动、多 worker 并发初始化、权重同步及训推一致性。原 IPC 路径曾出现 `npu-smi` 查询退出码 206，扩展缓存锁处理也存在删除缓存目录的风险；请使用任务专属扩展缓存目录。
+<details>
+<summary>展开查看追加、合并与版本升级命令</summary>
 
-初始加载使用原生 HF 权重入口（`use_dist_checkpointing=False`）。当前配置关闭保存和续训；若需要分布式 checkpoint，应显式配置对应路径并另行验收。TP1 数值对齐复用 veRL 的 `logprobs_from_logits_naive()`，保留 FP32 计算和 TP 分支条件。
+### 追加增量补丁
 
-上述配置替代与函数复用已通过 36 组 CPU 输出／梯度逐元素对照、6 组分支检查和初始 HF 加载调用对照；TP 组和分布式 CE 在该检查中使用测试替身，不作为真实 TP 通信或 checkpoint 保存恢复的验收。
+以 vLLM-Ascend 为例。在同一个 Bash 会话中分段执行。指定新的回放目录和未占用的补丁文件名。
+
+```bash
+set -euo pipefail
+export REPO=vllm-ascend
+export EXTRA=vllm-ascend-followup.patch
+export SRC="$PWD/sources-edit/$REPO"
+python3 replay_source_patches.py --output "$PWD/sources-edit"
+BEFORE=$(git -C "$SRC" write-tree)
+export BEFORE
+git -C "$SRC" diff --exit-code
+```
+
+回放使用 `git apply --index`，原补丁已在暂存区。此时 HEAD 仍是上游基础提交。先记录上面的树，再编辑源码。下方用一个文件演示，按实际改动替换路径，新增文件也要明确加入暂存区。
+
+```bash
+git -C "$SRC" add -- vllm_ascend/attention/dsa_v1.py
+git -C "$SRC" diff --exit-code
+git -C "$SRC" diff --cached --check "$BEFORE"
+git -C "$SRC" diff --cached --stat "$BEFORE"
+AFTER=$(git -C "$SRC" write-tree)
+export AFTER
+test -n "$AFTER" && test -n "$BEFORE"
+test "$AFTER" != "$BEFORE"
+test ! -e "../patch/$EXTRA"
+git -C "$SRC" diff --cached --binary --full-index --no-ext-diff --no-textconv "$BEFORE" > "../patch/$EXTRA"
+```
+
+以 `BEFORE` 为基准可排除原补丁。用下面的命令将新文件追加到对应数组末尾，更新摘要和最终树。摘要按数组顺序对所有补丁原始字节直接拼接后计算，文件之间不加分隔符。
+
+```bash
+python3 - <<'PY'
+import hashlib, json, os
+from pathlib import Path
+
+lock = Path('source-lock-post7.json')
+data = json.loads(lock.read_text(encoding='utf-8'))
+pin = data['sources'][os.environ['REPO']]
+assert pin['expected_candidate_tree'] == os.environ['BEFORE']
+series = pin.setdefault('candidate_patch_series', [])
+extra = os.environ['EXTRA']
+assert extra not in series and Path(extra).name == extra and extra.endswith('.patch')
+series.append(extra)
+payload = b''.join((Path('../patch') / name).read_bytes() for name in series)
+pin['candidate_patch_series_sha256'] = hashlib.sha256(payload).hexdigest()
+pin['expected_candidate_tree'] = os.environ['AFTER']
+data['runtime_validated'] = False
+lock.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+PY
+python3 replay_source_patches.py
+python3 replay_source_patches.py --output "$PWD/sources-verify"
+```
+
+离线模式检查文件集合、摘要和提交格式。指定新的输出目录才会按 commit 拉取仓库，逐份执行 `git apply --index --check`、`git apply --index`，逐仓比较 `git write-tree`。核对目标仓库打印的树等于 `AFTER`。验证失败时先排查基线、补丁顺序、漏加文件或换行符。不要仅改预期树来消除报错。
+
+### 合并补丁或升级版本
+
+如果希望维持每仓一份补丁，在上面完成暂存后改用以下命令生成完整替换版本。选择追加和替换中的一种。
+
+```bash
+git -C "$SRC" diff --cached --binary --full-index --no-ext-diff --no-textconv HEAD > "$PWD/replacement.patch"
+git -C "$SRC" write-tree
+sha256sum "$PWD/replacement.patch"
+```
+
+先核实 HEAD 等于目标基础提交，再以该文件替换原仓库补丁。将该仓库的数组改为只列完整补丁，去掉已合并的旧增量文件。用命令输出更新预期树和 SHA-256，重新执行两种校验。使用新基线时，在新提交上重建和审查差异，已经由上游提供的改动无需保留。
+
+- 升级 veRL 时同步修改 [REQUIRED_VERL.txt](REQUIRED_VERL.txt) 的 COMMIT 与 PIP_INSTALL、锁文件和版本表。
+- 升级训练子仓库时核对 MindSpeed-Bridge 对应 gitlink 和子仓库 commit，检查训练端导出及推理端重载。
+- 升级 vLLM 或 vLLM-Ascend 时共同核对接口、主机扩展、A5 OPP 和依赖版本。重新构建受影响的 wheel 和原生产物，并按第 1 节 检查每台机器的实际导入路径。
+- 提交补丁和锁文件时同步更新版本表、补丁数量与验收范围。回放成功后还需重新执行适用的 CPU 检查和设备验收。
+
+### 更新 Processor
+
+先对下载的原始压缩包执行 `sha256sum`，与 `artifact_patches.Processor.base_asset_sha256` 比对。对干净解压目录一次性应用 [Processor.patch](../patch/Processor.patch)，再构建 Processor，详见 [输入准备](#2-准备模型和数据)。不要对已有产物重复应用。
+
+更新接口时基于同一干净输入包重建单份补丁，更新 `patch_sha256` 和修补后 `processor_source/processing_deepseek_v4.py` 的 `processor_source_sha256`。如更换输入包，同时更新来源和压缩包摘要。回放脚本只检查这份补丁的文件摘要，输入包、生成源码、`prepare_media_inputs` 接口和媒体 Token 往返需另外验证。
+
+</details>

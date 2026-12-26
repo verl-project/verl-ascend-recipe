@@ -49,6 +49,13 @@ def verify(manifest, patch_dir):
         if patches and hashlib.sha256(b"".join(patches)).hexdigest() != pin["candidate_patch_series_sha256"]:
             raise ValueError(f"Patch series SHA-256 mismatch for {repo}")
         result[repo] = patches
+    for artifact, pin in manifest.get("artifact_patches", {}).items():
+        path = (patch_dir / pin["patch"]).resolve()
+        if not path.is_relative_to(patch_dir) or path.suffix != ".patch" or path in listed:
+            raise ValueError(f"Invalid artifact patch path for {artifact}")
+        listed.add(path)
+        if hashlib.sha256(path.read_bytes()).hexdigest() != pin["patch_sha256"]:
+            raise ValueError(f"Artifact patch SHA-256 mismatch for {artifact}")
     if listed != {path.resolve() for path in patch_dir.rglob("*.patch")}:
         raise ValueError("Patch directory and source manifest contain different files")
     return result
