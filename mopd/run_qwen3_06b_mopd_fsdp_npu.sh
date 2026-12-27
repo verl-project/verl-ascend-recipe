@@ -61,6 +61,11 @@ if ((student_world_size % rollout_tp != 0)); then
     exit 2
 fi
 TEACHER_WORLD_SIZE=$(((TEACHER_NUM_REPLICAS_GSM8K + TEACHER_NUM_REPLICAS_MATH) * teacher_tp))
+if ((TEACHER_WORLD_SIZE % TEACHER_NNODES != 0)); then
+    echo "TEACHER_NNODES must divide the total teacher NPU count ($TEACHER_WORLD_SIZE)." >&2
+    exit 2
+fi
+TEACHER_NPUS_PER_NODE=$((TEACHER_WORLD_SIZE / TEACHER_NNODES))
 
 DATA_DIR=${DATA_DIR:-$HOME/data_mopd_nonthinking}
 gsm8k_train=$DATA_DIR/gsm8k/train.parquet
@@ -73,8 +78,8 @@ export TOKENIZERS_PARALLELISM=false
 export USE_OPTIMIZED_MODEL=0
 export VLLM_USE_V1=1
 # Device IDs must come from the container's actual device mapping, including teacher resources.
-TOTAL_NPUS=$((student_world_size + TEACHER_NNODES * TEACHER_WORLD_SIZE))
-echo "Student NPUs=$student_world_size; teacher NPUs=$((TEACHER_NNODES * TEACHER_WORLD_SIZE)); total=$TOTAL_NPUS" >&2
+TOTAL_NPUS=$((student_world_size + TEACHER_WORLD_SIZE))
+echo "Student NPUs=$student_world_size; teacher NPUs=$TEACHER_WORLD_SIZE; total=$TOTAL_NPUS" >&2
 
 train_files="['$gsm8k_train', '$math_train']"
 val_files="['$gsm8k_test', '$math_test']"
@@ -152,7 +157,7 @@ TRAINER=(
 # entry is silently popped when other teacher entries are added.
 EXTRA=(
     distillation.enabled=True
-    distillation.n_gpus_per_node=${TEACHER_WORLD_SIZE}
+    distillation.n_gpus_per_node=${TEACHER_NPUS_PER_NODE}
     distillation.nnodes=${TEACHER_NNODES}
     distillation.teacher_key=data_source
     # --- gsm8k teacher (text) ---
