@@ -1,259 +1,29 @@
-diff --git a/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py b/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
---- a/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
-+++ b/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
-@@ -18,6 +18,7 @@
- # inherited state such as _all_gather_result and _post_reduce_event.
- # pylint: disable=attribute-defined-outside-init,access-member-before-definition
- import inspect
-+from concurrent.futures import ThreadPoolExecutor
- from typing import Any
+--- a/fsdp_turbo/models/hunyuan/hy4_flash/state_dict_adapter.py
++++ b/fsdp_turbo/models/hunyuan/hy4_flash/state_dict_adapter.py
+@@ -55,13 +55,14 @@
+     checkpoint_dir: str | Path,
+     *,
+     rows_per_chunk: int = 65_536,
+-) -> None:
++) -> dict[str, str]:
+     """Load all persistent model state from a local published or native checkpoint.
  
- import torch
-@@ -44,6 +45,22 @@
- )
- 
- 
-+HY4_EPOCH = 0
-+
-+
-+def hy4_key(fp, w, y):
-+    return (
-+        HY4_EPOCH,
-+        id(fp.sharded_param),
-+        w.data_ptr(),
-+        fp.sharded_param._version,
-+        y.data_ptr(),
-+        y.untyped_storage().nbytes(),
-+        tuple(y.shape),
-+        y.dtype,
-+    )
-+
-+
- def _get_foreach_reduce_sig() -> inspect.Signature:
+     FSDP2 storage must already be materialized. Each process reads only
+     its destination slices. The pinned Transformers renaming rules are used
+     for the published layout. Only native tied aliases and the serving
+     draft layers recognized by Transformers are exempt from exact key coverage.
++    Return the native-to-checkpoint names for subsequent rollout updates.
      """
-     Return the real ``inspect.Signature`` of ``foreach_reduce``.
-@@ -61,6 +78,161 @@
- _FOREACH_REDUCE_SIG = _get_foreach_reduce_sig()
- 
- 
-+# Only change the transport for the two EP tensors per layer, after native FP32 scaling.
-+
-+
-+def _h4_init_local():
-+    import os
-+
-+    r = torch.distributed.get_rank()
-+    allowed = os.sched_getaffinity(0)
-+    if os.getenv("HY4_COPY_LOCAL") == "1":
-+        # Spread first touches over all four memory controllers, two ranks per node.
-+        lo = [144, 96, 0, 48, 24, 72, 120, 168][r]
-+        mask = set(range(lo + 2, lo + 22)) & allowed
-+        if len(mask) >= 8:
-+            os.sched_setaffinity(0, mask)
-+    torch.init_num_threads()
-+    if os.getenv("HY4_COPY_THREADS"):
-+        import ctypes
-+
-+        # Set the OpenMP control for this specific pool, leaving the owner thread unchanged.
-+        for path in sorted({line.split()[-1] for line in open("/proc/self/maps") if "/libtorch_cpu.so" in line}):
-+            omp = getattr(ctypes.CDLL(path), "omp_set_num_threads", None)
-+            if omp is not None:
-+                omp(int(os.environ["HY4_COPY_THREADS"]))
-+
-+
-+_H4_CPU = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hy4acc", initializer=_h4_init_local)
-+_H4_FUT = {}
-+_H6_SQ = {}
-+_H6_FINAL = False
-+_H4_DEST = {}
-+_H4_RING = {}
-+_H4_PENDING = {}
-+_H4_NATIVE = None
-+_H4_SEQ = {}
-+_H4_SEEN = set()
-+_H4_MET = [0, 0.0, 0.0, 0.0]
-+
-+
-+def _h4_copy(dst, src, acc):
-+    import time
-+
-+    t = time.perf_counter()
-+    with torch.no_grad():
-+        if acc:
-+            dst.add_(src)
-+        else:
-+            dst.copy_(src)
-+        if _H6_FINAL:
-+            assert dst.numel() % 4096 == 0
-+            _H6_SQ[dst.data_ptr()] = (
-+                dst._version,
-+                dst.numel(),
-+                torch.linalg.vector_norm(dst.view(-1, 4096), dim=1).square().sum(),
-+            )
-+    end = time.perf_counter()
-+    return end - t
-+
-+
-+def _h4_finish(k):
-+    import time
-+
-+    fut = _H4_FUT.pop(k, None)
-+    if fut is not None:
-+        t = time.perf_counter()
-+        _H4_MET[2] += fut.result()
-+        _H4_MET[3] += time.perf_counter() - t
-+
-+
-+def _h4_wait(k):
-+    import time
-+
-+    item = _H4_PENDING.pop(k, None)
-+    if item is None:
-+        return
-+    ev, dst, acc = item
-+    t = time.perf_counter()
-+    ev.synchronize()
-+    u = time.perf_counter()
-+    assert k not in _H4_FUT
-+    _H4_FUT[k] = _H4_CPU.submit(_h4_copy, dst, _H4_RING[k], acc)
-+    _H4_MET[0] += 1
-+    _H4_MET[1] += u - t
-+
-+
-+def _h4_submit(fp, g, stream):
-+    p = fp.sharded_param
-+    assert fp.offload_to_cpu and not fp.pin_memory and p.device.type == "cpu"
-+    assert fp.grad_offload_event is None and not getattr(p, "_post_accumulate_grad_hooks", None)
-+    assert g.dtype == p.dtype == torch.float32 and g.is_contiguous()
-+    assert id(p) not in _H4_SEEN
-+    _H4_SEEN.add(id(p))
-+    acc = p.grad is not None
-+    if not acc:
-+        if id(p) not in _H4_DEST:
-+            _H4_DEST[id(p)] = torch.empty(g.shape, device="cpu", dtype=torch.float32, pin_memory=False)
-+        dst = _H4_DEST[id(p)]
-+        p.grad = fp.to_sharded_dtensor(dst)
-+        assert p.grad._local_tensor.data_ptr() == dst.data_ptr()
-+    dst = p.grad._local_tensor
-+    assert dst.shape == g.shape and dst.is_contiguous() and dst.dtype == g.dtype
-+    shape = tuple(g.shape)
-+    j = _H4_SEQ.get(shape, 0)
-+    k = (shape, j % 3)
-+    _H4_SEQ[shape] = j + 1
-+    _h4_wait((shape, (j + 1) % 3))
-+    assert k not in _H4_PENDING
-+    _h4_finish(k)
-+    if k not in _H4_RING:
-+        assert len(_H4_RING) < 6
-+        _H4_RING[k] = torch.empty(g.shape, device="cpu", dtype=g.dtype, pin_memory=True)
-+        assert _H4_RING[k].is_pinned()
-+    _H4_RING[k].copy_(g, non_blocking=True)
-+    _H4_PENDING[k] = (stream.record_event(), dst, acc)
-+
-+
-+def hy4_grad_flush():
-+    with torch.no_grad():
-+        for k in list(_H4_PENDING):
-+            _h4_wait(k)
-+        for k in list(_H4_FUT):
-+            _h4_finish(k)
-+    assert not _H4_FUT and len(_H4_DEST) <= 82
-+    assert len(_H4_SEEN) == _H4_MET[0] == 82 and len(_H4_RING) == 6 and not _H4_PENDING
-+    if torch.distributed.get_rank() == 0:
-+        print("HY4 STAGE4", _H4_MET, "ring_bytes", sum(x.nbytes for x in _H4_RING.values()), flush=True)
-+    _H4_MET[:] = [0, 0.0, 0.0, 0.0]
-+    _H4_SEEN.clear()
-+
-+
-+def _h4_run(kwargs):
-+    global _H4_NATIVE
-+    if _H4_NATIVE is None:
-+        ref = inspect.unwrap(foreach_reduce)
-+        source = inspect.getsource(ref)
-+        start = source.index("def foreach_reduce(")
-+        source = source[start:]
-+        first = source.index("            to_accumulate_grad = fsdp_param.sharded_param.grad is not None")
-+        last = source.index("            padded_sharded_numel = ", first)
-+        assert source.count("            padded_sharded_numel = ") == 1
-+        alloc = "reduce_output.copy_(reduce_scatter_input / gradient_divide_factor)"
-+        assert source.count(alloc) == 1
-+        scope = ref.__globals__.copy()
-+        scope.update(_h4_submit=_h4_submit)
-+        source = (
-+            source[:first]
-+            + "            _h4_submit(fsdp_param,new_sharded_grad,post_reduce_stream)"
-+            + chr(10)
-+            + source[last:]
-+        )
-+        source = source.replace(alloc, "torch.div(reduce_scatter_input,gradient_divide_factor,out=reduce_output)")
-+        exec(compile(source, "hy4_stage_reduce", "exec"), scope)
-+        _H4_NATIVE = torch.no_grad()(scope["foreach_reduce"])
-+    return _H4_NATIVE(**kwargs)
-+
-+
- def _call_foreach_reduce(**kwargs: Any):
-     """
-     Call ``foreach_reduce`` with only the keyword arguments that the installed
-@@ -77,6 +249,9 @@
-     """
-     valid = _FOREACH_REDUCE_SIG.parameters
-     filtered = {k: v for k, v in kwargs.items() if k in valid}
-+    if filtered.get("fsdp_params") and all(getattr(fp, "_hy4_stage4", False) for fp in filtered["fsdp_params"]):
-+        assert len(filtered["fsdp_params"]) == 2 and filtered["reduce_dtype"] == torch.float32
-+        return _h4_run(filtered)
-     return foreach_reduce(**filtered)
- 
- 
-@@ -118,17 +293,34 @@
-         if self.mesh_info.shard_mesh_size == 1:
-             for fsdp_param in self.fsdp_params:
-                 src = fsdp_param._sharded_local_tensor
--                existing = getattr(fsdp_param, '_unsharded_param', None)
-+                existing = getattr(fsdp_param, "_unsharded_param", None)
-                 if existing is not None:
-                     target = existing._local_tensor if fsdp_param.is_dtensor else existing
-                     if target.device == self.device:
-+                        if getattr(fsdp_param, "_hy4_stage4", False):
-+                            key = hy4_key(fsdp_param, src, target)
-+                            if (
-+                                key == getattr(fsdp_param, "_ep_key", None)
-+                                and target.untyped_storage().nbytes() >= target.numel() * target.element_size()
-+                            ):
-+                                continue
-+                            fsdp_param._ep_key = key
-                         target.data.copy_(src, non_blocking=True)
-                         continue
-                 with torch.no_grad():
--                    unsharded_param = src.to(self.device, non_blocking=True)
-+                    unsharded_param = src.to(
-+                        device=self.device,
-+                        dtype=(fsdp_param.param_dtype or src.dtype)
-+                        if getattr(fsdp_param, "_hy4_stage4", False)
-+                        else src.dtype,
-+                        non_blocking=True,
-+                    )
-                 if fsdp_param.is_dtensor:
-                     unsharded_param = _from_local_no_grad(unsharded_param, fsdp_param._tp_spec)
-                 fsdp_param._unsharded_param = unsharded_param
-+                if getattr(fsdp_param, "_hy4_stage4", False):
-+                    y = unsharded_param._local_tensor if fsdp_param.is_dtensor else unsharded_param
-+                    fsdp_param._ep_key = hy4_key(fsdp_param, src, y)
-             self._to_unsharded()
-             self._all_gather_result = None
-             return
-diff --git a/fsdp_turbo/models/hunyuan/hy4_flash/engram.py b/fsdp_turbo/models/hunyuan/hy4_flash/engram.py
+     checkpoint_dir = Path(checkpoint_dir)
+     shards = _checkpoint_shards(checkpoint_dir)
+@@ -130,3 +131,4 @@
+                 for start in range(0, local.shape[0], chunk):
+                     stop = min(start + chunk, local.shape[0])
+                     local[start:stop].copy_(source[(slice(offset[0] + start, offset[0] + stop), *trailing)])
++    return covered
 --- a/fsdp_turbo/models/hunyuan/hy4_flash/engram.py
 +++ b/fsdp_turbo/models/hunyuan/hy4_flash/engram.py
-@@ -6,6 +6,8 @@
- from __future__ import annotations
- 
- from typing import TYPE_CHECKING
-+
-+import os
- 
- import torch
- import torch.distributed as dist
-@@ -42,7 +44,7 @@
+@@ -42,7 +42,7 @@
          owner_ids = received[is_row] - table.row_start
          vectors = table.weight.new_zeros((received.numel(), table.embedding_dim))
          vectors[is_row] = table.weight.detach().index_select(0, owner_ids)
@@ -262,7 +32,7 @@ diff --git a/fsdp_turbo/models/hunyuan/hy4_flash/engram.py b/fsdp_turbo/models/h
  
          response = vectors.new_empty((send_ids.numel(), table.embedding_dim))
          dist.all_to_all_single(response, vectors, send_sizes, recv_sizes, group=group)
-@@ -57,6 +59,7 @@
+@@ -57,6 +57,7 @@
      def backward(ctx, gradient):
          sample_positions, is_row, owner_ids = ctx.saved_tensors
          table = ctx.table
@@ -270,7 +40,7 @@ diff --git a/fsdp_turbo/models/hunyuan/hy4_flash/engram.py b/fsdp_turbo/models/h
          requests_grad = gradient.new_zeros((sum(ctx.send_sizes), table.embedding_dim))
          requests_grad.index_add_(0, sample_positions, gradient.reshape(-1, table.embedding_dim))
          owner_grad = gradient.new_empty((sum(ctx.recv_sizes), table.embedding_dim))
-@@ -66,7 +69,7 @@
+@@ -66,7 +67,7 @@
  
  
  class HostEngramEmbedding(nn.Module):
@@ -279,17 +49,7 @@ diff --git a/fsdp_turbo/models/hunyuan/hy4_flash/engram.py b/fsdp_turbo/models/h
  
      uses_host_offload = True
  
-@@ -80,7 +83,8 @@
-         self.layer_id = layer_id
-         self.initializer_range = initializer_range
-         self._initialize_weight = initialize_weight
--        self.weight = nn.Parameter(torch.empty(num_embeddings, embedding_dim, device="meta", dtype=torch.bfloat16))
-+        dtype = torch.float32 if os.getenv("HY4_GRPO_UNFROZEN") == "1" else torch.bfloat16
-+        self.weight = nn.Parameter(torch.empty(num_embeddings, embedding_dim, device="meta", dtype=dtype))
-         self.row_start = 0
-         self._rows_per_owner = 0
-         self._group = None
-@@ -97,7 +101,7 @@
+@@ -97,7 +98,7 @@
          self._rows_per_owner = (self.num_embeddings + mesh.size() - 1) // mesh.size()
          self.row_start = mesh.get_local_rank() * self._rows_per_owner
          local_rows = max(0, min(self._rows_per_owner, self.num_embeddings - self.row_start))
@@ -298,67 +58,14 @@ diff --git a/fsdp_turbo/models/hunyuan/hy4_flash/engram.py b/fsdp_turbo/models/h
          if self._initialize_weight:
              generator = torch.Generator(device="cpu")
              generator.manual_seed((torch.initial_seed() + 10007 * self.layer_id + self.row_start) % 2**64)
-diff --git a/fsdp_turbo/models/hunyuan/hy4_flash/engram_optimizer.py b/fsdp_turbo/models/hunyuan/hy4_flash/engram_optimizer.py
---- a/fsdp_turbo/models/hunyuan/hy4_flash/engram_optimizer.py
-+++ b/fsdp_turbo/models/hunyuan/hy4_flash/engram_optimizer.py
-@@ -84,7 +84,7 @@
-                 state["exp_avg_sq"].index_copy_(0, positions, square_moment)
- 
-                 before = parameter.index_select(0, row_ids)
--                updated = before.float().mul_(1 - lr * group["weight_decay"])
-+                updated = before.float().clone().mul_(1 - lr * group["weight_decay"])
-                 denominator = square_moment.sqrt().div_((1 - beta2**step) ** 0.5).add_(group["eps"])
-                 updated.addcdiv_(moment, denominator, value=-lr / (1 - beta1**step))
-                 after = updated.to(parameter.dtype)
-diff --git a/fsdp_turbo/training/clip_grads.py b/fsdp_turbo/training/clip_grads.py
---- a/fsdp_turbo/training/clip_grads.py
-+++ b/fsdp_turbo/training/clip_grads.py
-@@ -30,6 +30,7 @@
- single gradient copy is resident at any moment.
- """
- 
-+import os
- from collections import defaultdict
- from typing import Optional, Union
- 
-@@ -169,7 +170,7 @@
-             local_g = local_g.detach()
-         shard_groups = _get_shard_groups_if_dtensor(grad, group)
-         sig = tuple(id(g) for g in shard_groups)
--        if local_g.device != dev:
-+        if local_g.device != dev or (os.getenv("HY4_GRPO_UNFROZEN") == "1" and local_g.device.type == "npu"):
-             grouped_host_grads[sig].append(local_g)
-         else:
-             grouped_grads[sig].append(local_g)
-@@ -210,8 +211,30 @@
-             for bucket in by_dtype.values():
-                 local_sum += _batched_sum_of_squares(bucket)
-             # Host grads (cpu_offload): FP32-upcast one at a time.
-+            cpu_sq = []
-             for g in host_grads:
--                local_sum += g.to(dev, non_blocking=True).float().norm() ** 2
-+                if (
-+                    os.getenv("HY4_GRPO_UNFROZEN") == "1"
-+                    and g.device.type == "cpu"
-+                    and g.dtype == torch.float32
-+                    and g.is_contiguous()
-+                    and g.numel() >= 2**24
-+                    and g.numel() % 4096 == 0
-+                ):
-+                    from fsdp_turbo.distributed.fine_grained_fully_shard import (
-+                        param_group as pg6,
-+                    )
-+
-+                    hit = pg6._H6_SQ.pop(g.data_ptr(), None)
-+                    if hit is not None and hit[:2] == (g._version, g.numel()):
-+                        cpu_sq.append(hit[2])
-+                    else:
-+                        cpu_sq.append(torch.linalg.vector_norm(g.view(-1, 4096), dim=1).square().sum())
-+                else:
-+                    local_sum += g.to(dev, non_blocking=True).float().norm() ** 2
-+            if cpu_sq:
-+                sums = torch.stack(cpu_sq).sum()
-+                local_sum += sums.to(dev)
-         else:
-             for g in local_grads:
-                 local_sum += g.float().norm(norm_type) ** norm_type
+--- a/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
++++ b/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
+@@ -125,7 +125,7 @@
+                         target.data.copy_(src, non_blocking=True)
+                         continue
+                 with torch.no_grad():
+-                    unsharded_param = src.to(self.device, non_blocking=True)
++                    unsharded_param = src.to(self.device, dtype=fsdp_param.param_dtype or src.dtype, non_blocking=True)
+                 if fsdp_param.is_dtensor:
+                     unsharded_param = _from_local_no_grad(unsharded_param, fsdp_param._tp_spec)
+                 fsdp_param._unsharded_param = unsharded_param
