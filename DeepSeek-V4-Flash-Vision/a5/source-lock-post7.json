@@ -27,11 +27,11 @@
         "MindSpeed-Ops": "d8a496617404245c02d2f91fb65fafffda9072dd",
         "TransformerEngineNPU": "87b4ded237b18cddb87aecb57c366016766411a4"
       },
-      "expected_candidate_tree": "729b1c035cce56788ae4f933a3c1f89efcd9aaf7",
+      "expected_candidate_tree": "1cbae55860067364c67bd3a9ebf07e45166fb436",
       "candidate_patch_series": [
         "MindSpeed-Bridge.patch"
       ],
-      "candidate_patch_series_sha256": "50be3c0140cff1a32f4b2be41dd0376d209af3b8a00525d977fdfb12a722454f"
+      "candidate_patch_series_sha256": "ba27e2dece9a3e01392e6ef4347e4ff022c9e57bbda2c19a965eecf34a9ad2c2"
     },
     "Megatron-Bridge": {
       "repository": "https://github.com/NVIDIA-NeMo/Megatron-Bridge.git",
@@ -45,11 +45,11 @@
     "Megatron-LM": {
       "repository": "https://github.com/NVIDIA/Megatron-LM.git",
       "commit": "ba7b5ebce12af60627a80985792a1449ce45f46c",
-      "expected_candidate_tree": "168b78715284e1e326a6bf32be620c53185c3cd3",
+      "expected_candidate_tree": "2b1ea5369880807d9cf9eac219497fafad349628",
       "candidate_patch_series": [
         "Megatron-LM.patch"
       ],
-      "candidate_patch_series_sha256": "272c7b4cb82386e2a21d043a319a5569b1bf069a7cb76ce50a78cf944c1ca129"
+      "candidate_patch_series_sha256": "e0c6826107f5f7f9442dd0205dd356cf2142e6cbdbf996774273bfbd27d3657e"
     },
     "MindSpeed": {
       "repository": "https://gitcode.com/Ascend/MindSpeed.git",
@@ -59,11 +59,11 @@
     "TransformerEngineNPU": {
       "repository": "https://gitcode.com/Ascend/TransformerEngineNPU.git",
       "commit": "87b4ded237b18cddb87aecb57c366016766411a4",
-      "expected_candidate_tree": "47af366b3ec406003fd3555bbf710d099a229cd5",
+      "expected_candidate_tree": "0b36b20a585bd569a13744d24a1a9e6a48f9e815",
       "candidate_patch_series": [
         "TransformerEngineNPU.patch"
       ],
-      "candidate_patch_series_sha256": "e8691284bfb4673cecf5a8fe09991fb63a46178ebbd0f6fc83679b65985e8b93"
+      "candidate_patch_series_sha256": "d03a7c6c9ec70c130f9767db5c09387d7813f72b2031bae398bcbce862b491ad"
     },
     "MindSpeed-Ops": {
       "repository": "https://gitcode.com/Ascend/MindSpeed-Ops.git",

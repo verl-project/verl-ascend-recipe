@@ -108,7 +108,7 @@ index 94fbba5..2779c94 100644
      if torch.is_grad_enabled():
          # Short documents/padding-only ranks can skip entire modules. Keep
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_fused.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_fused.py
-index 5c85f91..f08cc61 100644
+index 5c85f91..b55a156 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_fused.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_fused.py
 @@ -228,7 +228,7 @@ def _smla_metadata_cached(
@@ -184,26 +184,24 @@ index 5c85f91..f08cc61 100644
              dqs, doris, dcmps, dsinks = [], [], [], []
              for i in range(b):
                  dq, dori, dcmp, dsink, _, _ = sparse_flash_mla_grad(
-@@ -780,6 +781,22 @@ def fused_compressed_sparse_attn(
+@@ -780,6 +781,20 @@ def fused_compressed_sparse_attn(
          sq = query.size(0)
          n_kv = kv_full.size(0)
          topk_width = topk_indices.size(-1)
 +        import os
 +        if os.environ.get("DSV4_ALIGN_SMLA_FORWARD") == "1":
-+            # Match the established eager sink rounding and serving arithmetic.
++            # Serving accepts unpadded SWA and dense CSA; prefix shards stay eager.
 +            attn_sink = attn_sink.to(query.dtype).float()
-+            ori = sq if ori_len is None else ori_len
-+            # Validated on CANN 9.2 / Ascend 950, including backward.
-+            # Leave CP and other kernel contracts on the existing dispatcher.
-+            if ori == sq and n_kv == sq and topk_width == _WINDOW_WIDTH:
-+                return _SmlaSwaFunction.apply(query, kv_full, attn_sink, topk_indices, softmax_scale, ori_len)
-+            n_cmp = n_kv - ori
-+            if ori == sq and n_cmp > 0 and n_cmp == sq // 4 and topk_width == _WINDOW_WIDTH + n_cmp:
-+                return _SmlaCsaFunction.apply(query, kv_full, attn_sink, topk_indices, softmax_scale, ori_len)
-+            if ori == sq and n_cmp > 0 and n_cmp == sq // 128 and topk_width == _WINDOW_WIDTH + n_cmp:
-+                return _SmlaHcaFunction.apply(query, kv_full, attn_sink, topk_indices, softmax_scale, ori_len)
-+            # Keep CP and unverified shapes on the established eager path.
-+            return _EAGER_FALLBACK(query, kv_full, attn_sink, topk_indices, softmax_scale, ori_len)
++            n_cmp = n_kv - sq
++            fn = _EAGER_FALLBACK
++            if ori_len in (None, sq) and topk_width == _WINDOW_WIDTH + n_cmp:
++                if n_cmp == 0:
++                    fn = _SmlaSwaFunction.apply
++                elif n_cmp > 0 and n_cmp == sq // 4:
++                    fn = _SmlaCsaFunction.apply
++                elif _is_hca_layer(sq, n_kv, topk_width, ori_len):
++                    fn = _SmlaHcaFunction.apply
++            return fn(query, kv_full, attn_sink, topk_indices, softmax_scale, ori_len)
          if _is_hca_layer(sq, n_kv, topk_width, ori_len):
              return _SmlaHcaFunction.apply(query, kv_full, attn_sink, topk_indices, softmax_scale, ori_len)
          if _is_csa_layer(sq, n_kv, topk_width, ori_len):
@@ -288,21 +286,10 @@ index 71ad871..c54188e 100644
          fused = next(value for value in fused if isinstance(value, torch.Tensor))
      if tuple(fused.shape) == (batch, sequence, streams * hidden):
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
-index ae4447a..2a91405 100644
+index ae4447a..9cf7bfe 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
-@@ -34,6 +34,10 @@ import torch
- import torch.nn.functional as F
- 
- from megatron.core.transformer.moe.router import TopKRouter
-+from megatron.core.transformer.moe.moe_utils import (
-+    apply_router_token_dropping,
-+    compute_routing_scores_for_aux_loss,
-+)
- 
- _tls = threading.local()
- 
-@@ -128,10 +132,145 @@ class Dsv4HashRouter(TopKRouter):
+@@ -128,10 +128,27 @@ class Dsv4HashRouter(TopKRouter):
          if not hasattr(self, "tid2eid"):
              self.register_buffer("tid2eid", torch.zeros(config.vocab_size, self.topk, dtype=torch.long))
  
@@ -311,234 +298,106 @@ index ae4447a..2a91405 100644
 +            self.register_buffer("bias_vl", torch.zeros(config.num_moe_experts, dtype=torch.float32))
 +
 +    def _apply(self, fn, recurse=True):
-+        # Preserve the checkpoint's FP32 bias through model-wide BF16 casts.
++        # Preserve FP32 checkpoint values. Meta buffers have no values to restore.
 +        bias = getattr(self, "bias_vl", None)
-+
-+        def apply_with_fp32_bias(tensor):
-+            converted = fn(tensor)
-+            if tensor is bias and converted.dtype != torch.float32:
-+                if not tensor.is_meta and not converted.is_meta:
-+                    # Recover values before a lossy dtype conversion. For meta
-+                    # materialization, retain fn's newly allocated storage.
-+                    return tensor.to(device=converted.device, dtype=torch.float32)
-+                return converted.float()
-+            return converted
-+
-+        return super()._apply(apply_with_fp32_bias, recurse=recurse)
-+
-+    def _vision_input_ids(self, logits):
-+        """Align full CP-local IDs to the router's contiguous TP sequence shard."""
-+        ids = _get_input_ids()
-+        expected = (logits.shape[1], logits.shape[0])
-+        if ids is not None and tuple(ids.shape) == expected:
-+            return ids
-+        if ids is not None and ids.ndim == 2 and getattr(self.config, "sequence_parallel", False):
-+            # Keep the scoped IDs intact for checkpoint replay.
-+            # Use the router's actual TP group, not a global rank or EP group.
-+            group = self.tp_group
-+            if group is not None and tuple(ids.shape) == (expected[0], expected[1] * group.size()):
-+                return ids.narrow(1, group.rank() * expected[1], expected[1])
-+        raise RuntimeError("Vision routing requires aligned [batch, sequence] input_ids")
-+
-+    def _vision_image_mask(self, logits):
-+        ids = self._vision_input_ids(logits)
-+        ids = ids.t().reshape(-1)
-+        vocab = self.config.vocab_size
-+        return ((ids >= 129257) & (ids < 129262)) | ((ids >= vocab) & (ids < vocab + 5))
-+
-+    def _routing_vision_learned(self, logits, padding_mask=None):
-+        """Top-k routing function
-+
-+        Args:
-+            logits (torch.Tensor): Logits tensor after gating.
-+            padding_mask (torch.Tensor, optional): Boolean mask indicating non-padding tokens.
-+                                                   Shape [seq_length, bsz]. True for valid tokens,
-+                                                   False for padding tokens. Defaults to None.
-+
-+        Returns:
-+            probs (torch.Tensor): The probabilities of token to experts assignment.
-+            routing_map (torch.Tensor): The mapping of token to experts assignment,
-+                with shape [num_tokens, num_experts].
-+        """
-+        if self.score_function != "sqrtsoftplus" or self.routing_type == "sinkhorn":
-+            raise ValueError("DSv4 vision routing requires sqrtsoftplus top-k routing")
-+        image_mask = self._vision_image_mask(logits)
-+        text_bias = self.expert_bias
-+        if text_bias is None:
-+            text_bias = torch.zeros_like(self.bias_vl)
-+        row_bias = torch.where(image_mask.unsqueeze(1), self.bias_vl, text_bias)
-+        seq_length, bsz = logits.shape[:2]
-+        logits = logits.view(-1, self.config.num_moe_experts)
-+
-+        # Flatten padding_mask to [num_tokens] if provided
-+        if padding_mask is not None:
-+            padding_mask = padding_mask.reshape(-1)
-+
-+        # Apply Z-Loss
-+        logits = self.apply_z_loss(logits, padding_mask=padding_mask)
-+
-+        scores = F.softplus(logits.float()).sqrt()
-+        native = (scores + row_bias).topk(self.topk, dim=-1).indices
-+        indices = native
-+        if self.router_replay is not None:
-+            _, indices = self.router_replay.get_replay_topk(
-+                scores, self.topk,
-+                default_compute_topk=lambda *args, **kwargs: (scores.gather(1, native), native),
-+            )
-+        per_slot_probs, _ = _topk_probs_with_indices(
-+            logits, self.topk, indices, self.config.moe_router_pre_softmax,
-+            self.score_function, self.config.moe_router_topk_scaling_factor,
-+        )
-+        probs, routing_map = self._routing_map_from_slots(logits, indices, per_slot_probs)
-+
-+        # Apply token dropping to probs and routing_map.
-+        if self.config.moe_expert_capacity_factor is not None:
-+            probs, routing_map = apply_router_token_dropping(
-+                probs,
-+                routing_map,
-+                router_topk=self.topk,
-+                capacity_factor=self.config.moe_expert_capacity_factor,
-+                drop_policy=self.config.moe_token_drop_policy,
-+                pad_to_capacity=self.config.moe_pad_expert_input_to_capacity,
-+            )
-+
-+        # Apply each aux loss type and attach aux loss autograd function to probs
-+        if self.training and torch.is_grad_enabled() and self.is_aux_loss_enabled():
-+            # Calculate scores and routing_map for aux loss
-+            routing_map_for_aux_loss, scores_for_aux_loss = compute_routing_scores_for_aux_loss(
-+                logits,
-+                self.topk,
-+                self.score_function,
-+                fused=self.config.moe_router_fusion,
-+                padding_mask=padding_mask,
-+            )
-+            probs = self._apply_aux_loss(
-+                probs,
-+                scores_for_aux_loss,
-+                routing_map_for_aux_loss,
-+                with_padding_mask=padding_mask is not None,
-+            )
-+            probs = self._apply_seq_aux_loss(
-+                probs,
-+                scores_for_aux_loss,
-+                routing_map_for_aux_loss,
-+                seq_length,
-+                bsz,
-+                with_padding_mask=padding_mask is not None,
-+            )
-+            probs = self._apply_global_aux_loss(
-+                probs,
-+                scores_for_aux_loss,
-+                routing_map_for_aux_loss,
-+                with_padding_mask=padding_mask is not None,
-+            )
-+
-+        # Optionally apply expert bias
-+        self._apply_expert_bias(routing_map, padding_mask=padding_mask)
-+
-+        return probs, routing_map
++        result = super()._apply(fn, recurse=recurse)
++        if bias is not None and self.bias_vl.dtype != torch.float32:
++            source = self.bias_vl if bias.is_meta else bias
++            self.bias_vl = source.to(device=self.bias_vl.device, dtype=torch.float32)
++        return result
 +
      def routing(self, logits, padding_mask=None):
-         if not _is_hash_layer(self):
-+            if hasattr(self, "bias_vl"):
-+                return self._routing_vision_learned(logits, padding_mask)
+-        if not _is_hash_layer(self):
++        is_hash = _is_hash_layer(self)
++        vision = hasattr(self, "bias_vl")
++        if not is_hash and not vision:
              return super().routing(logits, padding_mask)
--        input_ids = _get_input_ids()
-+        image_mask = self._vision_image_mask(logits) if hasattr(self, "bias_vl") else None
-+        input_ids = self._vision_input_ids(logits) if image_mask is not None else _get_input_ids()
+         input_ids = _get_input_ids()
++        if vision and (input_ids is None or input_ids.shape != (logits.shape[1], logits.shape[0])):
++            raise RuntimeError("Vision routing requires aligned [batch, sequence] input_ids")
          if input_ids is None:
              return super().routing(logits, padding_mask)
          # Entered with [seq, bs, E]; flatten as the original routing does
-@@ -146,6 +285,18 @@ class Dsv4HashRouter(TopKRouter):
-         if ids.numel() and bool((ids >= self.tid2eid.size(0)).any()):
-             ids = torch.where(ids >= self.tid2eid.size(0), torch.zeros_like(ids), ids)
-         indices = self.tid2eid[ids.long()].long()  # [T, topk]
-+        if image_mask is not None:
+@@ -143,9 +160,37 @@ class Dsv4HashRouter(TopKRouter):
+         # sentinel image-block ids (vocab_size + type) are out of the table
+         # range, so mask them to 0 like the official VL router does.
+         ids = input_ids.t().reshape(-1)[:T]
+-        if ids.numel() and bool((ids >= self.tid2eid.size(0)).any()):
+-            ids = torch.where(ids >= self.tid2eid.size(0), torch.zeros_like(ids), ids)
+-        indices = self.tid2eid[ids.long()].long()  # [T, topk]
++        if vision:
++            vocab = self.config.vocab_size
++            image = ((ids >= 129257) & (ids < 129262)) | ((ids >= vocab) & (ids < vocab + 5))
++        if is_hash:
++            lookup = torch.where(ids >= self.tid2eid.size(0), 0, ids)
++            indices = self.tid2eid[lookup.long()].long()
++            if vision:
++                scores = F.softplus(logits.float()).sqrt()
++                dynamic = (scores + self.bias_vl).topk(self.topk, dim=-1).indices
++                indices = torch.where(image[:, None], dynamic, indices)
++        else:
++            if self.score_function != "sqrtsoftplus" or self.routing_type == "sinkhorn":
++                raise ValueError("DSv4 vision routing requires sqrtsoftplus top-k routing")
++            if self.config.moe_expert_capacity_factor is not None or self.is_aux_loss_enabled():
++                raise ValueError("DSv4 vision routing requires dropless dispatch and no auxiliary loss")
++            if padding_mask is not None:
++                padding_mask = padding_mask.reshape(-1)
++            logits = self.apply_z_loss(logits, padding_mask=padding_mask)
 +            scores = F.softplus(logits.float()).sqrt()
-+            dynamic_ids = torch.topk(scores + self.bias_vl, k=self.topk, dim=-1, sorted=True).indices
-+            indices = torch.where(image_mask.unsqueeze(1), dynamic_ids, indices)
++            text_bias = self.expert_bias if self.expert_bias is not None else torch.zeros_like(self.bias_vl)
++            bias = torch.where(image[:, None], self.bias_vl, text_bias)
++            indices = (scores + bias).topk(self.topk, dim=-1).indices
++
 +        replay = getattr(self, "router_replay", None)
 +        if replay is not None:
-+            native_indices = indices
-+            def native_topk(scores, topk, num_groups=None, group_topk=None):
-+                return scores.gather(1, native_indices), native_indices
++            native = indices
++            replay_scores = logits.float() if is_hash else scores
 +            _, indices = replay.get_replay_topk(
-+                logits.float(), self.topk, default_compute_topk=native_topk
++                replay_scores, self.topk,
++                default_compute_topk=lambda *args, **kw: (replay_scores.gather(1, native), native),
 +            )
          per_slot_probs, _ = _topk_probs_with_indices(
              logits,
              self.topk,
-@@ -155,6 +306,10 @@ class Dsv4HashRouter(TopKRouter):
-             scaling_factor=self.config.moe_router_topk_scaling_factor,
-         )
+@@ -208,6 +253,8 @@ class Dsv4HashRouter(TopKRouter):
+         routing_probs = torch.zeros(T, E, dtype=torch.float32, device=logits.device)
+         routing_probs.scatter_(1, final_idx, final_w)
+         routing_probs = routing_probs.type_as(logits)
++        if not is_hash:
++            self._apply_expert_bias(routing_map, padding_mask=padding_mask)
+         return routing_probs, routing_map
  
-+        return self._routing_map_from_slots(logits, indices, per_slot_probs)
-+
-+    def _routing_map_from_slots(self, logits, indices, per_slot_probs):
-+        T = logits.shape[0]
-         # The official table allows the SAME expert twice in a token's top-k;
-         # duplicate slots would collapse in the (token, expert) routing map and
-         # break the all_to_all split (T*topk rows vs fewer map entries), so
+ 
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py
-index bb55037..5683b72 100644
+index bb55037..413a8b0 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py
-@@ -342,7 +342,13 @@ class DeepSeekV4FlashVisionBridge(DeepSeekV4Bridge):
- 
-     def mapping_registry(self) -> MegatronMappingRegistry:
-         text_mappings = [_prefix_language_model(m) for m in _patch_text_mappings(super().mapping_registry()).mappings]
--        return MegatronMappingRegistry(*text_mappings, *_get_vision_mappings())
-+        vision_bias_mappings = [
-+            ReplicatedMapping("language_model.decoder.layers.*.mlp.router.bias_vl", "layers.*.ffn.gate.bias_vl"),
-+            ReplicatedMapping(
-+                "language_model.mtp.layers.*.mtp_model_layer.mlp.router.bias_vl", "mtp.*.ffn.gate.bias_vl"
-+            ),
-+        ]
-+        return MegatronMappingRegistry(*vision_bias_mappings, *text_mappings, *_get_vision_mappings())
- 
-     # ------------------------------------------------------------------
-     # HF export
-diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_provider.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_provider.py
-index ac09715..8586ff1 100644
---- a/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_provider.py
-+++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_provider.py
-@@ -138,6 +138,7 @@ class DeepSeekV4FlashVisionModelProvider(DeepSeekV4FlashModelProvider):
-             vision_config=self.vision_config,
-             pre_process=language_model.pre_process,
-             post_process=language_model.post_process,
-+            vp_stage=vp_stage,
-         )
-         model.freeze(
-             self.freeze_language_model,
+@@ -240,6 +240,7 @@ def _patch_text_mappings(registry: MegatronMappingRegistry) -> MegatronMappingRe
+         ("decoder.layers.*", "layers.*"),
+         ("mtp.layers.*.mtp_model_layer", "mtp.*"),
+     ):
++        mappings.append(ReplicatedMapping(f"{layer_pfx}.mlp.router.bias_vl", f"{ck_pfx}.ffn.gate.bias_vl"))
+         seq_experts += [
+             GatedMLPMapping(
+                 megatron_param=f"{layer_pfx}.mlp.experts.local_experts.*.linear_fc1.weight",
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
-index 1da460d..5d8fa91 100644
+index 1da460d..4a54ce0 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
-@@ -224,8 +224,11 @@ class DeepSeekAligner(nn.Module):
- class DeepSeekV4FlashVisionModel(MegatronModule):
-     """Official DeepSeek vision tower + aligner + DeepSeek-V4-Flash text backbone."""
+@@ -226,6 +226,7 @@ class DeepSeekV4FlashVisionModel(MegatronModule):
  
--    def __init__(self, config, language_model, vision_config, pre_process: bool, post_process: bool) -> None:
-+    def __init__(
-+        self, config, language_model, vision_config, pre_process: bool, post_process: bool, vp_stage=None
-+    ) -> None:
+     def __init__(self, config, language_model, vision_config, pre_process: bool, post_process: bool) -> None:
          super().__init__(config=config)
-+        self.vp_stage = vp_stage
++        self.vp_stage = getattr(language_model, "vp_stage", None)
          self.pre_process = pre_process
          self.post_process = post_process
          self.language_model = language_model
-@@ -302,6 +305,30 @@ class DeepSeekV4FlashVisionModel(MegatronModule):
+@@ -302,6 +303,22 @@ class DeepSeekV4FlashVisionModel(MegatronModule):
          block[types == IMAGE] = embeds
          return block
  
 +    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-+        """Keep stage-local image sentinels distinct in distributed checkpoints.
-+
-+        Only the embedding stage consumes these parameters, but every pipeline
-+        stage owns them. Non-embedding stages must not claim replicas of the
-+        embedding stage's trained values. Keep local state-dict names unchanged
-+        while assigning separate checkpoint storage keys to those stages.
-+        """
++        """Keep sentinel storage keys distinct across stages without changing local names."""
 +        from megatron.core import parallel_state
 +
 +        state = super().sharded_state_dict(prefix, sharded_offsets, metadata)
@@ -548,17 +407,15 @@ index 1da460d..5d8fa91 100644
 +        for name in ("image_start", "image_end", "image_newline", "image_pad"):
 +            if getattr(self, name, None) is None:
 +                continue
-+            local_key = f"{prefix}{name}"
-+            if local_key not in state:
-+                raise KeyError(f"Missing checkpoint entry for registered vision parameter {local_key!r}")
++            sentinel = state[f"{prefix}{name}"]
 +            if not self.pre_process:
-+                state[local_key].key = f"{prefix}{stage}.{name}"
++                sentinel.key = f"{prefix}{stage}.{name}"
 +        return state
 +
      def forward(
          self,
          input_ids: torch.Tensor,
-@@ -316,6 +343,14 @@ class DeepSeekV4FlashVisionModel(MegatronModule):
+@@ -316,6 +333,14 @@ class DeepSeekV4FlashVisionModel(MegatronModule):
          images: list | None = None,
          **kwargs,
      ):
@@ -573,7 +430,7 @@ index 1da460d..5d8fa91 100644
          if self.pre_process:
              # Embedding zero-masks out-of-range ids (image blocks are
              # vocab_size + type); overwritten with the encoded blocks below.
-@@ -372,6 +407,20 @@ class DeepSeekV4FlashVisionModel(MegatronModule):
+@@ -372,6 +397,20 @@ class DeepSeekV4FlashVisionModel(MegatronModule):
                      decoder_input,
                      group=self.language_model.pg_collection.tp,
                  ).contiguous()

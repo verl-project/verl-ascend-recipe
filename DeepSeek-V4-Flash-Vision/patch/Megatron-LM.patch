@@ -1,16 +1,3 @@
-diff --git a/megatron/core/dist_checkpointing/strategies/filesystem_async.py b/megatron/core/dist_checkpointing/strategies/filesystem_async.py
-index 1b14482..20737e3 100644
---- a/megatron/core/dist_checkpointing/strategies/filesystem_async.py
-+++ b/megatron/core/dist_checkpointing/strategies/filesystem_async.py
-@@ -219,7 +219,7 @@ class FileSystemWriterAsync(FileSystemWriter):
-         transform_list = [self.transforms] if hasattr(self, "transforms") else []
-         return (
-             partial(self.write_preloaded_data_multithread, transform_list, self.use_msc),
--            partial(self.preload_tensors, self.write_buckets, True),
-+            partial(type(self).preload_tensors, self.write_buckets, True),
-             [torch.distributed.get_rank(), self.write_buckets, self.results_queue],
-         )
- 
 diff --git a/megatron/core/dist_checkpointing/strategies/nvrx.py b/megatron/core/dist_checkpointing/strategies/nvrx.py
 index e4b1c1a..46d4333 100644
 --- a/megatron/core/dist_checkpointing/strategies/nvrx.py
@@ -36,10 +23,17 @@ index e4b1c1a..46d4333 100644
  
      return PkgVersion(nvrx_version) >= PkgVersion(version)
 diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
-index c87ccd5..7772ee8 100644
+index c87ccd5..dc4ab11 100644
 --- a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
 +++ b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
-@@ -106,9 +106,14 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
+@@ -1,5 +1,6 @@
+ # Copyright (c) 2025, NVIDIA CORPORATION and Alibaba PAI. All rights reserved.
+ from collections import defaultdict
++from contextlib import suppress
+ from typing import Dict
+ 
+ import torch
+@@ -106,9 +107,12 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
  
                  param.requires_grad = False
                  if param not in self.cpu_copy_map_grad:
@@ -51,22 +45,19 @@ index c87ccd5..7772ee8 100644
 +                            param.shape, dtype=param.dtype, pin_memory=self.pin_cpu_grads, device="cpu"
 +                        )
 +                    except RuntimeError:
-+                        self.cpu_copy_map_grad[param] = torch.empty(  # MB_PIN_FALLBACK_20261023
-+                            param.shape, dtype=param.dtype, device="cpu"
-+                        )
++                        self.cpu_copy_map_grad[param] = param.new_empty(param.shape, device="cpu")
                      param.grad = self.cpu_copy_map_grad[param]
  
                  self.cpu_copy_map_grad[param].data.copy_(grad, non_blocking=True)
-@@ -271,7 +276,11 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
+@@ -271,7 +275,10 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                  orig_param = param
                  cpu_copy = False
                  if offload_params_numel < offload_threshold and param.is_cuda:
 -                    param = param.detach().clone().cpu().pin_memory()
-+                    try:
-+                        param = param.detach().clone().cpu().pin_memory()
-+                    except Exception:
-+                        param = param.detach().clone().cpu()  # MB_PIN_FALLBACK_20261023: container memlock=64MB
-+
++                    param = param.detach().clone().cpu()
++                    # Limited host memlock can prevent pinning an otherwise valid CPU copy.
++                    with suppress(RuntimeError):
++                        param = param.pin_memory()
                      offload_params_numel += param.numel()
                      cpu_copy = True
                  if self.param_update_in_fp32 and param.dtype != torch.float32:
