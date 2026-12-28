@@ -18,3 +18,6 @@ include = ["memory_estimator*"]
 
 [tool.ruff]
 line-length = 120
+
+[tool.setuptools.package-data]
+memory_estimator = ["report.template.html"]

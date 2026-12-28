@@ -1,0 +1,39 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>长序列显存对比 · BF16 Actor</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body{font:15px/1.65 "Microsoft Yahei",sans-serif;background:#f4f6fb;color:#142942;margin:3vw auto;width:95%;max-width:1380px}
+header,section{background:white;border:1px solid #dfe5ee;border-radius:14px;padding:20px;margin:14px 0;overflow:auto}
+h1,h2{margin:0 0 10px}small,footer{color:#566a80}select{font:inherit;background:#f5f8fc;color:#15304a;padding:5px 10px;border:1px solid #c9d6e5;border-radius:6px;margin-right:12px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;white-space:nowrap}th,td{text-align:right;padding:8px;border-bottom:1px solid #edf1f6}th{font-size:13px;color:#425870}td:first-child,th:first-child{text-align:left}td:first-child{font-weight:bold}td small{display:block;font-weight:400}tr:hover{background:#f4faff}
+.warn{color:#b34326}.good{color:#00695b}b{color:#085d86}label{white-space:nowrap}p{margin:9px 0}
+</style>
+<header><small>RL-Kernel　/　Ascend　/　8 × 16 卡　/　全参 PPO　/　CPU Adam</small>
+<h1>长序列显存对比</h1>
+<p>训练按单卡估算，推理按单条序列全模型汇总。所有容量单位均为 GiB。浅红色标出超过单卡 61.27 GiB 的静态状态。低于此值也可能因激活或工作区不足而失败。</p>
+<label>序列 <select id="len"><option value="262144">256K</option><option value="524288">512K</option><option value="1048576" selected>1M</option></select></label>
+<label>上下文并行 CP <select id="cp"><option>1</option><option>8</option><option>16</option><option>128</option></select></label>
+<label>显示 <select id="filter"><option>全部配置</option><option>仅配置范围内</option></select></label>
+</header>
+<section><h2>训练　·　每卡显存组成</h2>
+<p>前两列为两种分片策略下的权重和梯度，二选一。残差和逐层保存量为不同场景。历史与循环状态列分别取一个注意力层和一个线性层。<b>各列不能直接相加得到峰值。</b></p>
+<table><thead><tr><th>模型 / 结构</th><th>仅专家与大表分片</th><th>理想全分片</th><th>一份残差</th><th>全部层输入</th><th>单层 KV 历史</th><th>循环状态快照</th><th>主机 Adam 均值</th></tr></thead><tbody id="train"></tbody></table>
+<p><small>每块 512 token，CP 只划分训练序列。循环状态快照假设每块保留一个 FP32 状态。未计入参数聚合、通信、MoE 路由、反向工作区和其他角色。约数参数量会放大普通权重复制量的误差，尤其是 Kimi。</small></p></section>
+<section><h2>推理　·　每条序列的全模型缓存</h2>
+<p>假设 BF16 KV 与索引键、FP32 循环矩阵。QK 配对数按所有查询头和因果位置累加，不含线性层、索引检索和 FFN，不能据此推算端到端加速比。</p>
+<table><thead><tr><th>模型 / 结构</th><th>KV</th><th>索引键</th><th>循环及卷积状态</th><th>缓存合计</th><th>QK 配对上界（万亿）</th></tr></thead><tbody id="cache"></tbody></table></section>
+<footer>外推表示超过配置的位置上限。1M = 1,048,576。以上均为张量模型。此前 DeepSeek-V4.1-Flash 的 1M 单层计算加 39 层静态占位实测反向峰值为 55.482 GiB，不能用于校准其他模型的工作区。</footer>
+<script>
+const rows=/*DATA*/[];
+function draw(){
+ const get=id=>document.getElementById(id);
+ const data=rows.filter(r=>r.tokens==get('len').value && r.cp==get('cp').value && (!get('filter').selectedIndex||!r.extrapolated));
+ const render=(id,keys)=>get(id).innerHTML=data.map(r=>'<tr><td>'+r.model+(r.extrapolated?' <span class="warn">外推</span>':'')+'<small>'+r.attention+'</small></td>'+keys.map(k=>{
+ const v=r[k]; const state=k.includes('actor_GiB');const n=k.endsWith('MiB')?v/1024:v;
+ const style=state?'background:linear-gradient(90deg,'+(n>61.27?'#ffe5da':'#dcf2ef')+' '+Math.min(100,n/61.27*100)+'%,transparent 0)':'';
+ return '<td style="'+style+'" class="'+(state&&n>61.27?'warn':'')+'">'+n.toFixed(3)+'</td>'
+ }).join('')+'</tr>').join('');
+ render('train',['ep_actor_GiB','fully_sharded_actor_GiB','residual_GiB','all_layer_inputs_GiB','layer_history_MiB','delta_boundaries_MiB','cpu_adam_avg_GiB_per_rank']);
+ render('cache',['kv_GiB','index_GiB','recurrent_GiB','rollout_GiB','qk_pairs_T_upper'])
+}
+document.querySelectorAll('select').forEach(el=>el.onchange=draw);draw();
+</script></html>
