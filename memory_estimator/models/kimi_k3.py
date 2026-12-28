@@ -79,10 +79,20 @@ def text_shapes(h):
     yield "root", root + [(hidden,), (hidden,), (1, hidden)], 0
 
 
-def groups(hf, mesh, rank):
+def groups(hf, mesh, rank, *, use_framework=False):
+    # The same per-parameter dim-0 partition as DTensor, including empty ranks.
+    if use_framework:
+        from torch.distributed.tensor import Shard
+
+    def elements(shape, r):
+        if use_framework:
+            rows, _ = Shard.local_shard_size_and_offset(shape[0], mesh.fsdp, r)
+            return rows * prod(shape[1:])
+        return prod(shard_shape(shape, mesh.fsdp, r))
+
     def wrap(name, shapes, routed=0):
         def local(r):
-            return sum(prod(shard_shape(s, mesh.fsdp, r)) for s in shapes)
+            return sum(elements(s, r) for s in shapes)
 
         return Group(
             name,

@@ -26,12 +26,14 @@ def job(four=False):
     wraps.extend(["language_model.model.embed_tokens", "language_model.lm_head"])
     plan = dict(
         param_dtype="bf16",
+        output_dtype="bf16",
         reduce_dtype="bf16",
         num_to_forward_prefetch=1,
         num_to_backward_prefetch=1,
         apply_modules=dict.fromkeys(wraps, {}),
     )
     packed = dict(
+        dispatcher="custom_ep_forward_fused",
         apply_modules=experts,
         apply_efsdp_modules=experts,
         efsdp_shard_placements=[["gate_up_proj", 2], ["down_proj", 1]],
@@ -122,11 +124,11 @@ class KimiTest(unittest.TestCase):
     def test_two_rounds(self):
         report = run(job(), **assumptions())
         self.assertEqual(report["scenario_event"], "steady_generate")
-        self.assertAlmostEqual(report["scenario_peak"], 57.749139, places=6)
-        self.assertAlmostEqual(report["scenario_margin"], 2.250861, places=6)
+        self.assertAlmostEqual(report["scenario_peak"], 57.887497, places=6)
+        self.assertAlmostEqual(report["scenario_margin"], 2.112503, places=6)
         stages = report["stages"]
-        self.assertAlmostEqual(stages["first_generate"]["scenario"], 46.18, places=2)
-        self.assertAlmostEqual(stages["steady_backward"]["base"], 47.001808, places=6)
+        self.assertAlmostEqual(stages["first_generate"]["scenario"], 46.32, places=2)
+        self.assertAlmostEqual(stages["steady_backward"]["base"], 33.342278, places=6)
         self.assertEqual(
             stages["steady_generate"]["base"] - stages["first_generate"]["base"], report["state_bytes"]["adam"] / GIB
         )
@@ -140,23 +142,133 @@ class KimiTest(unittest.TestCase):
             report.export_json(path)
             self.assertEqual(json.loads(path.read_text()), report)
 
+    def test_ep_precedes_efsdp(self):
+        for ep in (896, 112, 56):
+            cfg = job()
+            for role in ("actor", "ref"):
+                dist = cfg["actor_rollout_ref"][role]["fsdp_config"]["turbo_config"]["distributed"]
+                dist.update(expert_parallel_size=ep, expert_fully_shard_parallel_size=896 // ep)
+            report = run(cfg, **assumptions())
+            state = report["state_bytes"]
+            self.assertEqual(state["routed_parameter"], 92 * 63 * MIB)
+            self.assertEqual(state["ep_parameter"], 92 * (896 // ep) * 63 * MIB)
+            self.assertEqual("init" in report["over_budget_stages"], ep == 56)
+            if ep == 56:
+                self.assertEqual(report["stages"]["init"]["base"], 90.5625)
+                self.assertIn("INIT_EP_HBM", report["failed_conditions"])
+                self.assertIsNone(report["scenario_peak"])
+
+    def test_reduced_budget(self):
+        cfg = job()
+        rollout = cfg["actor_rollout_ref"]["rollout"]
+        rollout["gpu_memory_utilization"] = 0.54
+        result = run(cfg, **assumptions())
+        self.assertEqual(result["cache"]["blocks"], 264)
+        self.assertEqual(result["scenario_event"], "steady_sync")
+        self.assertAlmostEqual(result["scenario_peak"], 54.987686, places=6)
+        rollout["gpu_memory_utilization"] = 0.52
+        result = run(cfg, **assumptions())
+        self.assertEqual((result["cache"]["blocks"], result["cache"]["capacity"]), (135, 19))
+        self.assertIn("CONCURRENCY_TARGET", result["failed_conditions"])
+        self.assertIsNone(result["scenario_peak"])
+
+    def test_resident_state_and_temporary_buffers(self):
+        report = run(job())
+        stages = report["stages"]
+        state = report["state_bytes"]
+        self.assertEqual(state["adam"], 2 * (state["parameter"] - state["vision_parameter"]))
+        for phase in ("forward", "backward"):
+            terms = report["micro_peaks"]["accumulating"][phase]["breakdown"]
+            self.assertEqual(terms["prior_grad"], state["gradient"])
+            self.assertNotIn("gradients", terms)
+        self.assertNotIn("pending_ag", stages["steady_backward"]["breakdown_bytes"])
+        for prefix in ("first_", "steady_"):
+            sync = stages[prefix + "sync"]["breakdown_bytes"]
+            self.assertEqual(sync["receiver_clone"], sync["export"])
+            self.assertEqual(sync["receiver_clone"], 2240 * MIB)
+            self.assertNotIn("receiver_clone", stages[prefix + "wake"]["breakdown_bytes"])
+            self.assertEqual(stages[prefix + "park"]["breakdown_bytes"]["r3_buffer"], 4096 * 93 * 16 * 12)
+            self.assertNotIn("r3_snapshot", stages[prefix + "sleep"]["breakdown_bytes"])
+
+    def test_amsgrad_and_first_rollout_epochs(self):
+        cfg = job()
+        actor = cfg["actor_rollout_ref"]["actor"]
+        actor["optim"]["override_optimizer_config"] = {"amsgrad": True}
+        actor["ppo_epochs"] = 2
+        report = run(cfg)
+        self.assertEqual(report["load"]["updates"], 2)
+        state = report["state_bytes"]
+        self.assertEqual(state["adam"], 3 * (state["parameter"] - state["vision_parameter"]))
+        self.assertEqual(report["stages"]["first_backward"]["breakdown_bytes"]["adam"], state["adam"])
+
+    def test_logprob_forward_uses_role_token_budget(self):
+        cfg = job()
+        root = cfg["actor_rollout_ref"]
+        root["rollout"]["n"] = 8
+        small = run(cfg)["stages"]
+        for role in ("rollout", "ref"):
+            root[role]["log_prob_max_token_len_per_gpu"] = 12288
+        large = run(cfg)["stages"]
+        for name in ("steady_old", "steady_ref"):
+            self.assertGreater(large[name]["base"], small[name]["base"])
+            self.assertIn("/mla", large[name]["operation"])
+            self.assertEqual(large[name]["breakdown_bytes"]["scores"], 2 * 8 * 96 * 1536**2)
+            self.assertNotIn("prior_grad", large[name]["breakdown_bytes"])
+        self.assertNotIn("r3", large["steady_ref"]["breakdown_bytes"])
+        root["ref"]["fsdp_config"]["turbo_config"]["model"]["attn_implementation"] = "flash_attention_2"
+        flash = run(cfg)["stages"]["steady_ref"]
+        self.assertEqual(flash["operation"], "lm_head/cast")
+        self.assertEqual(flash["breakdown_bytes"]["logits_fp32"], 4 * 12288 * 163840)
+
     def test_exchange_and_direct(self):
         cfg = job()
         gate, down = run(cfg)["sync"].values()
         self.assertEqual(gate["target_bytes"], 84 * MIB)
         self.assertEqual(gate["rounds"], [dict(send=n * MIB, receive=n * MIB) for n in (64, 20)])
         self.assertEqual(down["rounds"], [dict(send=42 * MIB, receive=42 * MIB)])
+        from memory_estimator.rl.weight_sync import sync_peak
+
+        _, buffers = sync_peak(0, {"gate_up_proj": gate})
+        self.assertEqual(sum(buffers.values()), 232 * MIB)
         cfg["actor_rollout_ref"]["rollout"].update(data_parallel_size=56, expert_parallel_size=896)
         gate = run(cfg)["sync"]["gate_up_proj"]
         self.assertEqual((gate["mode"], gate["additional_bytes"], gate["rounds"]), ("direct", 0, []))
+
+    def test_planner_peer_counts_are_used(self):
+        from memory_estimator.core.parallel.fsdp import Mesh
+        from memory_estimator.rl.weight_sync import transfer
+
+        def planner(*args):
+            self.assertEqual(args[-1], 128)
+            return [(0, (0, 7)), (1, (0, 3))], [(1, (0, 0, 0, 1, 5, 5))], 4, 2
+
+        mesh = Mesh(4, 4, 1, 4, 1, 1)
+        h = dict(num_experts=4, routed_expert_hidden_size=1, moe_intermediate_size=2)
+        plan = transfer(h, mesh, 2, 1, planner, 128)["gate_up_proj"]
+        self.assertEqual(plan["rounds"], [dict(send=14, receive=8), dict(send=6, receive=2)])
+
+    @unittest.skipUnless(os.getenv("TEST_K3_VERL") == "1", "requires K3 patched verl")
+    def test_patched_reshard_plan(self):
+        from memory_estimator.adapters.fsdp_turbo import reshard_planner
+        from memory_estimator.core.parallel.fsdp import Mesh
+        from memory_estimator.rl.weight_sync import transfer
+
+        planner, budget = reshard_planner()
+        self.assertIsNotNone(planner)
+        h = json.loads((EXAMPLE / "config.json").read_text())["text_config"]
+        for ep in (896, 56):
+            mesh = Mesh(896, 896, 1, ep, 896 // ep, 1)
+            for rank in (0, 123, 895):
+                with self.subTest(ep=ep, rank=rank):
+                    self.assertEqual(transfer(h, mesh, 448, rank, planner, budget), transfer(h, mesh, 448, rank))
 
     def test_shared_backing_and_page_boundary(self):
         cfg = job()
         cache = run(cfg, **assumptions())["cache"]
         self.assertEqual(cache["stride_bytes"], 24 * 384 * 1152)
         self.assertEqual(cache["minimum_blocks"], 225)
-        self.assertEqual(cache["blocks"], 750)
-        self.assertEqual(cache["budget_cap_blocks"], 977)
+        self.assertEqual(cache["blocks"], 653)
+        self.assertEqual(cache["budget_cap_blocks"], 866)
         cfg["data"]["max_response_length"] += 1
         root = cfg["actor_rollout_ref"]
         root["actor"]["ppo_max_token_len_per_gpu"] += 1
@@ -172,7 +284,7 @@ class KimiTest(unittest.TestCase):
         engine["kv_cache_memory_bytes"] = 225 * 10616832 + 1
         report = run(cfg, **assumptions())
         self.assertEqual(report["cache"]["blocks"], 225)
-        self.assertEqual(report["scenario_event"], "steady_backward")
+        self.assertEqual(report["scenario_event"], "steady_sync")
         self.assertEqual(run(cfg, blocks=250)["cache"]["blocks"], 250)
         self.assertIn("STARTUP_FREE", run(cfg, startup_free_gib=25)["failed_conditions"])
 
@@ -274,9 +386,11 @@ class KimiTest(unittest.TestCase):
         model = cfg["actor_rollout_ref"]["model"]
         model.update(
             hf_config_path=model["path"],
-            path="unused",
             override_config={"model_config": {"text_config": {"num_experts_per_token": 8}}},
         )
+        cfg["actor_rollout_ref"]["rollout"]["engine_kwargs"]["vllm"]["hf_overrides"] = model["override_config"][
+            "model_config"
+        ]
         self.assertEqual(2 * run(cfg)["cache"]["r3_transit_bytes"], a["cache"]["r3_transit_bytes"])
 
     def test_multiple_updates_and_workspace(self):
@@ -287,7 +401,10 @@ class KimiTest(unittest.TestCase):
         self.assertEqual(result["load"]["updates"], 4)
         self.assertNotIn("adam", stages["first_generate"]["breakdown_bytes"])
         self.assertIn("adam", stages["first_backward"]["breakdown_bytes"])
-        self.assertEqual(stages["steady_generate"]["base"] - stages["steady_wake"]["base"], 1.5)
+        self.assertEqual(
+            stages["steady_generate"]["base"] - stages["steady_wake"]["base"],
+            1.5 + result["cache"]["r3_snapshot_bytes"] / GIB,
+        )
         self.assertNotIn("forward_workspace", stages["profile"]["breakdown_bytes"])
 
     def test_vision_and_reduced_experts(self):
@@ -296,7 +413,11 @@ class KimiTest(unittest.TestCase):
         root["model"]["override_config"] = {
             "text_config": dict(num_hidden_layers=12, num_experts=16, num_experts_per_token=8)
         }
-        root["rollout"]["engine_kwargs"]["vllm"]["mm_encoder_tp_mode"] = "data"
+        with self.assertRaisesRegex(ValueError, "training and rollout"):
+            run(cfg)
+        root["rollout"]["engine_kwargs"]["vllm"].update(
+            mm_encoder_tp_mode="data", hf_overrides=root["model"]["override_config"]
+        )
         result = run(cfg)
         self.assertEqual(result["cache"]["weight_bytes"]["vision"], result["state_bytes"]["full_vision_parameter"])
         self.assertEqual(result["cache"]["mla_layers"], 3)
@@ -334,6 +455,8 @@ class KimiTest(unittest.TestCase):
             ("rollout.dtype", "fp16"),
             ("rollout.max_model_len", 1000),
             ("ref.log_prob_max_token_len_per_gpu", 1),
+            ("ref.fsdp_config.turbo_config.model.attn_implementation", "invalid"),
+            ("actor.use_fused_kernels", True),
             ("hybrid_engine", False),
         ]:
             cfg = job()
@@ -364,4 +487,13 @@ class KimiTest(unittest.TestCase):
                 cwd=ROOT,
                 stdout=subprocess.DEVNULL,
             )
-            self.assertEqual(json.loads(path.read_text()), expected)
+            actual = json.loads(path.read_text())
+            self.assertEqual(actual["sources"]["shards"], "DTensor.Shard")
+            self.assertEqual(actual["sources"]["optimizer"], "verl.build_optimizer")
+            self.assertEqual(actual["load"]["batch_source"], "verl.prepare_micro_batches")
+            # The two paths should agree on every numeric result and stage.
+            for report in (actual, expected):
+                report.pop("sources")
+                report["cache"].pop("planner_source")
+                report["load"].pop("batch_source")
+            self.assertEqual(actual, expected)

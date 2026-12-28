@@ -38,12 +38,13 @@ def estimate_from_config(
     require(extras is None or isinstance(extras, dict), "extras must map stage names to GiB")
     try:
         job, hf, ref, source, model = resolve(cfg)
-        mesh = topology(job, hf, ref)
-        validate_rollout(job, hf, mesh.world)
         use_verl = not isinstance(cfg, dict)
+        sources = {}
+        mesh = topology(job, hf, ref, use_framework=use_verl, provenance=sources)
+        validate_rollout(job, hf, mesh.world)
         load = workload(job, hf, mesh, ref, use_verl=use_verl)
         target = job["actor_rollout_ref"]["rollout"]["expert_parallel_size"]
-        planner = reshard_planner() if use_verl and mesh.ep != target else None
+        planner, budget = reshard_planner() if use_verl and mesh.ep != target else (None, None)
         return estimate(
             job,
             hf,
@@ -52,6 +53,9 @@ def estimate_from_config(
             source,
             model=model,
             planner=planner,
+            buffer_bytes=budget,
+            use_framework=use_verl,
+            sources=sources,
             hbm=gib(hbm_gib),
             reserve=gib(reserve_gib),
             rank=rank,

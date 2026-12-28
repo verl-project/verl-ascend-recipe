@@ -2,36 +2,42 @@
 
 from math import ceil
 
-from ..core.memory import aligned_bytes
 from .memory.attention import eager_score_elements
-from .memory.optimizer import state_bytes
+from .memory.optimizer import adamw_bytes_per_element, state_bytes
 
 
-def inventory(mesh, vision, text):
+def _gradient_bytes(group, world):
+    # .grad views share the padded BF16 reduce-scatter output.
+    return 2 * (group.padded // world + group.expert_shard)
+
+
+def inventory(mesh, vision, text, optim, *, use_framework=False):
     all_groups = vision + text
     local = sum(g.local for g in all_groups)
     padding = sum(g.padded // mesh.fsdp - g.owned for g in all_groups)
+    # Text-only GRPO never runs the vision encoder. AdamW initializes state
+    # lazily for parameters with a gradient, excluding inactive parameters.
+    active = sum(g.local for g in text)
+    amsgrad = (optim.get("override_optimizer_config") or {}).get("amsgrad", False)
+    width = adamw_bytes_per_element(amsgrad) if use_framework else state_bytes(1, 2 + int(amsgrad), 2, False)
     return dict(
         parameter=2 * local,
         weight_padding=2 * padding,
-        adam=state_bytes(local, 2, 2, False),
+        adam=active * width,
+        adam_bytes_per_element=width,
         vision_parameter=2 * sum(g.local for g in vision),
         full_vision_parameter=2 * sum(g.logical for g in vision),
-        gradient=2 * sum(g.local for g in text),
+        gradient=sum(_gradient_bytes(g, mesh.fsdp) for g in text),
+        # Turbo distributes all expert modules before it wraps any in eFSDP.
+        ep_parameter=2 * sum(g.expert for g in text),
         routed_parameter=2 * sum(g.expert_shard for g in text),
         global_parameters=sum(g.logical + g.expert * mesh.ep for g in all_groups),
     )
 
 
-def gradient_blocks(g, world, expert_width):
-    # One public and one packed expert allocation per wrapped group.
-    def block(size):
-        return aligned_bytes(size + 32, 512) if size else 0
-
-    return block(2 * (g.padded // world)) + block(expert_width * g.expert_shard)
-
-
-def microbatch(h, mesh, text, plan, batch, length, later, *, attention, chunk_tokens, replay):
+def microbatch(
+    h, mesh, text, plan, batch, length, later, *, attention, chunk_tokens, replay, log_prob_chunk, forward_only=False
+):
     """Peak over copy, compute and reduction events, excluding persistent state.
 
     Each key denotes a distinct allocation. Pending collectives are kept until
@@ -44,13 +50,17 @@ def microbatch(h, mesh, text, plan, batch, length, later, *, attention, chunk_to
     z, inner = h["routed_expert_hidden_size"], h["moe_intermediate_size"]
     lin = h["linear_attn_config"]
     full = set(lin["full_attn_layers"])
-    c = min(tokens, chunk_tokens or tokens)
+    # KimiMLP disables training-time chunking under no_grad.
+    c = tokens if forward_only else min(tokens, chunk_tokens or tokens)
     boundary = 2 * tokens * hidden
     scores = eager_score_elements([length] * batch, h["num_attention_heads"]) if attention == "eager" else 0
     root = text[-1]
     order = text[:-1]
-    prior = sum(gradient_blocks(g, world, 2) for g in order) if later else 0
-    live = dict(root_out=2 * root.padded, r3=10 * layers * rows if replay else 0, prior_grad=prior)
+    prior = sum(_gradient_bytes(g, world) for g in text) if later else 0
+    # The input rows (T-1) coexist with the aligned T rows during the model
+    # forward. Each row holds int64 expert IDs and BF16 weights.
+    route_width = 10 * layers * h["num_experts_per_token"] if replay else 0
+    live = dict(root_out=2 * root.padded, prior_grad=prior)
     peaks = {}
 
     def record(op, **terms):
@@ -61,7 +71,9 @@ def microbatch(h, mesh, text, plan, batch, length, later, *, attention, chunk_to
 
     for phase, seq in (("forward", order), ("backward", order[::-1])):
         back = phase == "backward"
-        depth = plan[f"num_to_{phase}_prefetch"]
+        if back and forward_only:
+            break
+        depth = plan.get(f"num_to_{phase}_prefetch", 0)
         if type(depth) is not int or depth < 0:
             raise ValueError("invalid prefetch depth")
         for j, g in enumerate(seq):
@@ -72,27 +84,24 @@ def microbatch(h, mesh, text, plan, batch, length, later, *, attention, chunk_to
             versions = ceil(nr / h["attn_res_block_size"])
             base = dict(
                 live,
-                hidden_inputs=nr * boundary,
-                attnres=versions * (versions + 1) // 2 * boundary,
-                topk_cache=max(0, nr - 1 - int(att and not back)) * rows * 12,
+                hidden_inputs=(min(nr, 1) if forward_only else nr) * boundary,
+                attnres=(versions if forward_only else versions * (versions + 1) // 2) * boundary,
+                topk_cache=0 if forward_only else max(0, nr - 1 - int(att and not back)) * rows * 12,
+                r3_input=0 if back else route_width * (tokens - batch),
+                r3=route_width * tokens if name != "embed_tokens" else 0,
             )
             if back and j:
-                base["pending_rs"] = 2 * seq[j - 1].padded
+                prev = seq[j - 1]
+                base["pending_rs"] = 2 * (prev.padded + prev.expert)
             out = 2 * g.padded
             record("copy_out", ag_out=out, ag_flat=out)
             fetch = seq[j + 1 : j + 1 + depth]
             prefetch = 2 * sum(a.padded for a in fetch)
-            work = dict(ag_out=out, pending_ag=out, prefetch=prefetch, full_gradient=2 * g.logical if back else 0)
+            # Native FSDP2 releases the all-gather result after backward
+            # copy-out. Only the unsharded parameters are used in compute.
+            gathered = dict(ag_out=out, pending_ag=0 if back else out, prefetch=prefetch)
+            work = dict(**gathered, full_gradient=2 * g.logical if back else 0)
             if name == "0.mlp":
-                if back and fetch:
-                    # During recomputation attention moves from prefetch to
-                    # compute, and the next prefetch can start on embedding.
-                    work.update(
-                        attention_out=2 * fetch[0].padded,
-                        attention_ag=2 * fetch[0].padded,
-                        prefetch=2 * sum(a.padded for a in seq[j + 2 : j + 2 + depth]),
-                        older_rs=2 * seq[j - 2].padded if j >= 2 else 0,
-                    )
                 dense = h["intermediate_size"]
                 if back and c < tokens:
                     work.update(partial_dw=2 * hidden * dense, add_output=2 * hidden * dense)
@@ -110,19 +119,19 @@ def microbatch(h, mesh, text, plan, batch, length, later, *, attention, chunk_to
                 experts = h["num_experts"]
                 record(
                     "route",
-                    ag_out=out,
-                    pending_ag=out,
-                    prefetch=prefetch,
+                    **gathered,
                     router_fp32=4 * (tokens * experts + tokens * hidden + experts * hidden),
                 )
-                # When eFSDP=1 the local expert is already resident.
-                ex = 2 * g.expert if ef > 1 else 0
-                if ex:
-                    record("expert_copy", ag_out=out, pending_ag=out, prefetch=prefetch, expert_out=ex, expert_flat=ex)
+                # The size-one path copies its input into an unsharded
+                # parameter. Shard(1/2) additionally repacks the all-gather.
+                ex = 2 * g.expert
+                if ef > 1:
+                    record("expert_copy", **gathered, expert_out=ex, expert_flat=ex, expert_repack=ex)
                 record(
                     "experts",
                     **work,
                     expert_out=ex,
+                    expert_flat=ex if ef > 1 and not back else 0,
                     expert_gradient=2 * g.expert if back else 0,
                     dispatch_send=2 * rows * z,
                     dispatch_recv=2 * rows * z,
@@ -133,18 +142,29 @@ def microbatch(h, mesh, text, plan, batch, length, later, *, attention, chunk_to
             elif name == "lm_head":
                 if not back:
                     record("cast", logits=2 * tokens * vocab, logits_fp32=4 * tokens * vocab)
+                    # Padded, unfused verl log-probability path concatenates
+                    # the unbound logits after the model's output dtype cast.
+                    width = 2 if plan.get("output_dtype") in ("bf16", "bfloat16") else 4
+                    record(
+                        "log_probs",
+                        logits=width * tokens * vocab,
+                        concatenated=width * tokens * vocab,
+                        fp32_chunk=4 * min(tokens, log_prob_chunk) * vocab if forward_only and width == 2 else 0,
+                    )
                 record("projection", **work, logits=2 * tokens * vocab)
             else:
                 record("embedding", **work, output=boundary)
             if back:
-                rs = 2 * (g.padded + (g.expert if ef > 1 else 0))
-                output = 2 * (g.padded // world + (g.expert_shard if ef > 1 else 0))
+                rs = 2 * (g.padded + g.expert)
+                output = _gradient_bytes(g, world)
                 record("pack", prefetch=prefetch, rs_input=rs, source_gradient=2 * (g.logical + g.expert))
                 record("reduce", prefetch=prefetch, rs_input=rs, rs_output=output)
-                # Accumulation can overlap prior BF16 .grad and temporary
-                # reductions with FP32-equivalent expert storage.
-                live["gradients"] = live.get("gradients", 0) + (gradient_blocks(g, world, 4) if later else 2 * g.local)
-    g = root
-    base = {k: v for k, v in live.items() if k != "root_out"}
-    record("root_reduce", root_gradient=2 * root.logical, root_rs_input=2 * root.padded)
+                # foreach_reduce installs the first output as .grad. Subsequent
+                # microbatches add into that same storage in place.
+                if not later:
+                    live["gradients"] = live.get("gradients", 0) + output
+    if not forward_only:
+        g = root
+        base = {k: v for k, v in live.items() if k != "root_out"}
+        record("root_reduce", root_gradient=2 * root.logical, root_rs_input=2 * root.padded)
     return peaks

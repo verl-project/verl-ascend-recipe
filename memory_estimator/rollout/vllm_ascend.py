@@ -35,6 +35,9 @@ def weights(h, tp, ep, kda, mla):
         dense=6 * hidden * h["intermediate_size"] // tp,
         kda=kda * kda_bytes,
         mla=mla * mla_bytes,
+        # AscendMLAImpl.process_weights_after_loading keeps kv_b_proj for
+        # prefill and materializes contiguous W_UK_T and W_UV for decode.
+        mla_decode=mla * 2 * heads * u * (nope + v),
         shared=(layers - 1) * 6 * hidden * h["num_shared_experts"] * inner // tp,
         replicated_router=(layers - 1) * (2 * (2 * hidden * z + z + hidden * e) + 4 * e),
         norm_residual=2 * (6 * layers + 3) * hidden,

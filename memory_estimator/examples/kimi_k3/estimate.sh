@@ -62,6 +62,7 @@ for role in actor ref; do
         "$dist.fsdp_plan.reduce_dtype=bf16"
         "++$dist.fsdp_plan.apply_modules=$fsdp_modules"
         "+$dist.ep_plan.apply_modules=['language_model.model.layers.{*}.block_sparse_moe.experts']"
+        "++$dist.ep_plan.dispatcher=custom_ep_forward_fused"
         "+$dist.ep_plan.apply_efsdp_modules=['language_model.model.layers.{*}.block_sparse_moe.experts']"
         "++$dist.ep_plan.efsdp_shard_placements=[[gate_up_proj,2],[down_proj,1]]"
         "+$turbo.model.attn_implementation=eager"

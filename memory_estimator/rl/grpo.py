@@ -2,11 +2,12 @@
 
 from dataclasses import asdict
 
+from ..adapters.vllm_ascend import vision_bytes
 from ..core.validation import positive, require
 from ..rollout.kv_cache import plan_cache
 from ..training.fsdp_turbo import inventory, microbatch
 from ..utils.report import Report, summarize
-from .weight_sync import transfer
+from .weight_sync import sync_peak, transfer
 
 
 def estimate(
@@ -18,6 +19,9 @@ def estimate(
     *,
     model,
     planner,
+    buffer_bytes,
+    use_framework,
+    sources,
     hbm,
     reserve,
     rank,
@@ -37,32 +41,41 @@ def estimate(
     root = job["actor_rollout_ref"]
     h, r = hf["text_config"], root["rollout"]
     plan = root["actor"]["fsdp_config"]["turbo_config"]["distributed"]["fsdp_plan"]
-    vision_groups, text = model.groups(hf, mesh, rank)
-    state = inventory(mesh, vision_groups, text)
-    engine = r.get("engine_kwargs", {}).get("vllm") or {}
+    vision_groups, text = model.groups(hf, mesh, rank, use_framework=use_framework)
+    state = inventory(mesh, vision_groups, text, root["actor"]["optim"], use_framework=use_framework)
     if vision is None:
-        vision = state["full_vision_parameter"] if engine.get("mm_encoder_tp_mode") == "data" else 0
-    cache = plan_cache(h, r, load, hbm, profile, blocks, vision)
-    sync = transfer(h, mesh, r["expert_parallel_size"], rank, planner)
+        vision = vision_bytes(hf, r, state["full_vision_parameter"])
+    cache = plan_cache(h, r, load, hbm, profile, blocks, vision, use_framework=use_framework)
+    sync = transfer(h, mesh, r["expert_parallel_size"], rank, planner, buffer_bytes)
     sizes = load["micro"]["actor"]["sequences_per_batch"]
     # Equal-length batches only differ by size and whether gradients are already live.
     batches = {"first": sizes[0]}
     if len(sizes) > 1:
         batches["accumulating"] = max(sizes[1:])
-    peaks = {}
-    for phase, batch in batches.items():
-        peaks[phase] = microbatch(
+
+    def run_batch(role, batch, accumulating=False):
+        config = root["ref" if role == "ref" else "actor"]["fsdp_config"]["turbo_config"]
+        return microbatch(
             h,
             mesh,
             text,
-            plan,
+            config["distributed"]["fsdp_plan"],
             batch,
             load["length"],
-            phase == "accumulating",
-            attention=load["attention"],
+            accumulating,
+            attention=load["ref_attention"] if role == "ref" else load["attention"],
+            log_prob_chunk=load["log_prob_chunk_tokens"],
             chunk_tokens=load["chunk_tokens"],
-            replay=load["replay"],
+            replay=load["replay"] and role != "ref",
+            forward_only=role != "actor",
         )
+
+    peaks = {phase: run_batch("actor", batch, phase == "accumulating") for phase, batch in batches.items()}
+    log_probs = {
+        role: run_batch(role, micro["max_sequences"])["forward"]
+        for role, micro in load["micro"].items()
+        if role in ("old", "ref")
+    }
     report = Report(
         rank=rank,
         scope=scope,
@@ -75,11 +88,19 @@ def estimate(
             topk=h["num_experts_per_token"],
             hidden=h["hidden_size"],
         ),
-        prefetch=dict(forward=plan["num_to_forward_prefetch"], backward=plan["num_to_backward_prefetch"]),
+        prefetch=dict(forward=plan.get("num_to_forward_prefetch", 0), backward=plan.get("num_to_backward_prefetch", 0)),
         state_bytes=state,
         cache=cache,
         sync=sync,
-        transfer_source="verl._reshard_plan" if planner else "uniform layout",
+        transfer_source=(
+            "verl._reshard_plan" if planner else "uniform layout" if mesh.ep != r["expert_parallel_size"] else "local"
+        ),
+        sources=dict(
+            **sources,
+            shards="DTensor.Shard" if use_framework else "snapshot",
+            optimizer="verl.build_optimizer" if use_framework else "snapshot",
+            cache=cache["planner_source"],
+        ),
         rollout_parallel={
             k: r[k]
             for k in (
@@ -97,10 +118,10 @@ def estimate(
         profile_extra_bytes=profile,
         assumptions=[
             "Full-length text, balanced routing and equal rank loads",
-            "BF16 parameters, gradients and two resident AdamW moments, no master copy",
-            "Forward-only Ref offloads shards; old/ref show embedding gather witnesses",
+            "BF16 parameters and gradients, AdamW state for active text parameters, no master copy",
+            "Forward-only Ref offloads shards. Old policy and Ref use the unfused log-probability path",
             "Shared hybrid cache, IPC sync, stage extras include residuals and unlisted workspaces",
-            "R3 transfer is a sizing hint, not a second resident copy",
+            "When R3 is enabled, its device buffer persists after KV setup. Generation includes one full-step snapshot",
         ],
     )
     missing, failures = [], []
@@ -129,44 +150,36 @@ def estimate(
     def add(name, operation, **sizes):
         events[name] = (operation, resident | sizes)
 
-    add("init", "actor shards")
+    # In the colocated worker Ref initializes and offloads before Actor.
+    # Both run EP before eFSDP. These are distinct points in time.
+    if state["ep_parameter"] > resident["actor"]:
+        events["init"] = ("experts before eFSDP", dict(ep_experts=state["ep_parameter"]))
+    else:
+        add("init", "actor shards")
+    if state["ep_parameter"] > hbm:
+        failures.append("INIT_EP_HBM")
     add("profile", "non-KV probe", rollout=weights, **({} if profile is None else {"profile": profile}))
+    if cache["r3_buffer_bytes"]:
+        resident["r3_buffer"] = cache["r3_buffer_bytes"]
     if not r["enforce_eager"]:
         add("capture", "graph capture", **mapped)
     bucket = r["checkpoint_engine"]["update_weights_bucket_megabytes"]
     positive(bucket_mib=bucket)
-    candidates = {"embedding": {"export": 2 * text[0].logical}}
-    for name, transfer_plan in sync.items():
-        buffers = max(transfer_plan["rounds"], key=lambda x: sum(x.values()), default={})
-        candidates[name] = dict(export=transfer_plan["additional_bytes"], **buffers)
-    largest = max(candidates, key=lambda key: sum(candidates[key].values()))
+    largest, temporary = sync_peak(2 * text[0].logical, sync)
     for prefix in ("first_", "steady_"):
-        add(prefix + "sync", largest, rollout=weights, bucket=bucket * 2**20, **candidates[largest])
+        add(prefix + "sync", largest, rollout=weights, bucket=bucket * 2**20, **temporary)
         add(prefix + "wake", "restore KV", **mapped)
         add(
             prefix + "generate",
             "prefill/decode",
             **mapped,
+            **({"r3_snapshot": cache["r3_snapshot_bytes"]} if cache["r3_snapshot_bytes"] else {}),
             **({} if workspace is None else {"forward_workspace": workspace}),
         )
         add(prefix + "sleep", "sleep entry", **mapped)
         add(prefix + "park", "after release")
-        for role in ("old", "ref"):
-            if role in load["micro"]:
-                tokens = load["micro"][role]["max_tokens"]
-                replay = (
-                    10 * tokens * h["num_hidden_layers"] * h["num_experts_per_token"]
-                    if role == "old" and load["replay"]
-                    else 0
-                )
-                add(
-                    prefix + role,
-                    "embedding copy",
-                    root_out=2 * text[-1].padded,
-                    ag_out=2 * text[0].padded,
-                    ag_flat=2 * text[0].padded,
-                    r3=replay,
-                )
+        for role, row in log_probs.items():
+            add(prefix + role, row["module"] + "/" + row["operation"], **row["breakdown"])
         add(prefix + "adv", "advantages")
         # Later mini-batches in the first rollout already retain AdamW states.
         if load["updates"] > 1:

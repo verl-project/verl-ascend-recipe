@@ -21,6 +21,9 @@ class Report(dict):
             )
         c = self["cache"]
         print(
+            f"Planning: {load['batch_source']}, {self['sources']['turbo']}, {self['transfer_source']}, KV {c['planner_source']}"
+        )
+        print(
             f"Cache blocks: minimum {c['minimum_blocks']}, planned {c['blocks']} ({c['basis']}), budget cap {c['budget_cap_blocks']}"
         )
         print("Stage                Base   Remaining   Scenario   Peak operation")

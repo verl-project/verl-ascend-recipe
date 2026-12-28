@@ -20,7 +20,7 @@ bash memory_estimator/examples/kimi_k3/estimate.sh full \
 
 我们假设推理引擎启动时，卡上还有 54 GiB 空闲显存。引擎探测可用显存时，除权重和缓存以外的开销按 3 GiB 计算。各阶段尚未单独计算的开销列在 [assumptions.json](examples/kimi_k3/assumptions.json) 中。**这些数值用于演示估算方法，尚未在 896 张卡上实测。**
 
-打开 `full.json`，先看 `scenario_event`。它的值为 `steady_generate`，表示峰值出现在第二轮生成回答时。此时 0 号卡的显存用量 `scenario_peak` 约为 **57.75 GiB**，距离 60 GiB 的预算还剩 **2.25 GiB**，即 `scenario_margin`。
+打开 `full.json`，先看 `scenario_event`。它的值为 `steady_generate`，表示峰值出现在第二轮生成回答时。此时 0 号卡的显存用量 `scenario_peak` 约为 **57.89 GiB**，距离 60 GiB 的预算还剩 **2.11 GiB**，即 `scenario_margin`。
 
 要了解这个结果是怎样算出来的，我们先把整批问题分到各张卡上。
 
@@ -43,75 +43,85 @@ bash memory_estimator/examples/kimi_k3/estimate.sh full \
 
 如果把 Actor 的上限从 1,536 提到 2,500 个 token，能否将 4 条轨迹分成 3 个微批？总长度为 6,144 个 token，除以 2,500 后向上取整，得到的确实是 3。但任意两条轨迹都需要 3,072 个 token，超过了单个微批的预算。因此仍需分成 4 批。只有将上限提高到 3,072 个 token，才可以每批处理 2 条。
 
-命令行和 Hydra `DictConfig` 入口直接调用训练引擎使用的 [rearrange_micro_batches()](https://github.com/verl-project/verl/blob/3c6d9b43b67c74ec343d77874cd8fa6e841523da/verl/utils/seqlen_balancing.py#L348-L504)。估算器在 CPU 上按轨迹长度构造掩码。当前算例中各个 rank 的样本数与长度相同，单卡即可还原分组，无须发起跨卡通信。`sequences_per_batch` 按执行顺序列出各批的轨迹数。第一个微批还没有累积梯度，因此要与后续微批分开估算。
+命令行和 Hydra `DictConfig` 入口调用 [verl 的 prepare_micro_batches()](https://github.com/verl-project/verl/blob/3c6d9b43b67c74ec343d77874cd8fa6e841523da/verl/workers/engine/utils.py#L92-L130)。估算器在 CPU 上用掩码表示轨迹长度，由 verl 按静态或动态微批配置分组。本例中各个 rank 的样本数与长度相同，单卡即可还原分组，无须跨卡通信。`sequences_per_batch` 按执行顺序列出每批的轨迹数。
+
+**卡数相同，初始化时的显存需求也相同吗？** 每个路由专家的 3 个 BF16 矩阵占 $3 \times 3{,}584 \times 3{,}072 \times 2$ 字节，即 63 MiB。K3 有 92 层包含路由专家。按照 [K3 补丁](https://github.com/verl-project/verl-ascend-recipe/blob/80eb4f0c31ebb79c87d2cccf9fa71f723a5d8673/Kimi-K3/patch/fsdpturbo.patch#L605-L626)，FSDP Turbo 先为所有层分配 EP 切分后的专家权重，再执行 eFSDP。假如将 EP 从 896 降到 56，同时把 eFSDP 从 1 提到 16，切分前每张卡就要容纳每层的 16 个专家。
+
+$$
+92 \times 16 \times 63\ \mathrm{MiB} = 90.5625\ \mathrm{GiB}.
+$$
+
+虽然最终每卡仍只保留约 5.66 GiB 路由专家权重，但初始化时已经超过 64 GiB。`state_bytes.ep_parameter` 和 `state_bytes.routed_parameter` 分别给出这两个时刻的专家权重。`stages.init` 取 EP 分配与 Actor 最终常驻参数两者中较大的一项。若仅前者就超过物理容量，报告会列出 `INIT_EP_HBM`。
 
 ## 三、为什么第二轮生成比第一轮多用 11.57 GiB？
 
-第一次生成回答时，训练引擎已经在每张卡上保存了 Actor 的参数分片。对 0 号卡来说，这部分权重占用 5.79 GiB。在本例中，AdamW 到第一次更新参数时才创建一阶矩和二阶矩。它们和参数一样按 BF16 保存，合计占用 11.57 GiB，没有额外的主权重副本。
+第一次生成回答时，训练引擎已经在 0 号卡上保存了约 5.79 GiB 的 Actor 参数。AdamW 在第一次更新时为有梯度的参数创建一阶矩和二阶矩。这个纯文本算例中，视觉模块保留权重，不参与梯度更新。两个矩都以 BF16 保存，合计约 11.57 GiB，没有额外的主权重副本。
 
-参数更新完成后，梯度可以释放，一阶矩和二阶矩却要留到下一次更新。因此，第二轮生成开始时，训练端仍有约 $5.79 + 11.57 = 17.36$ GiB 的数据留在卡上。
+更新结束后，梯度可以释放，优化器状态仍要留到下一次更新。推理端还会保留一块路由回放（R3）缓冲区，本例中为 69.75 MiB。即使推理引擎已经释放权重和 KV 缓存，第二轮休眠后卡上仍有约 $5.7854 + 11.5680 + 0.0681 = 17.4215$ GiB 的已知开销。
 
 | 观察时刻 | 同时占用显存的主要数据 | 已知用量（GiB） | 另计开销（GiB） | 整卡用量（GiB） |
 | --- | --- | ---: | ---: | ---: |
-| 第一轮生成回答 | Actor 参数、推理权重和缓存池 | 41.18 | 5 | 46.18 |
-| 第一次更新参数 | Actor 参数、梯度和两份优化器状态 | 23.14 | 6 | 29.14 |
-| 同步更新后的权重 | 训练端常驻数据、推理权重和传输缓冲区 | 47.77 | 4 | 51.77 |
-| 恢复缓存池 | 训练端常驻数据、推理权重和缓存池 | 52.75 | 3 | 55.75 |
-| 第二轮生成回答 | 同上 | 52.75 | 5 | **57.75** |
-| 推理引擎开始休眠 | 缓存池尚未释放，三部分数据都在卡上 | 52.75 | 4 | 56.75 |
-| 休眠完成 | 训练端常驻数据 | 17.36 | 3 | 20.36 |
-| 第二轮反向传播 | 训练端常驻数据、梯度、激活和临时缓冲区等 | 47.00 | 6 | 53.00 |
+| 第一轮生成回答 | Actor 参数、推理权重、缓存池、R3 缓冲区和快照 | 41.32 | 5 | 46.32 |
+| 第一次更新参数 | Actor 参数、梯度、两份优化器状态和 R3 缓冲区 | 23.21 | 6 | 29.21 |
+| 同步更新后的权重 | 常驻数据、推理权重、导出张量、接收副本和通信缓冲区 | 50.99 | 4 | 54.99 |
+| 恢复缓存池 | 常驻数据、推理权重和缓存池 | 52.82 | 3 | 55.82 |
+| 第二轮生成回答 | 上一行各项和当前步的 R3 快照 | 52.89 | 5 | **57.89** |
+| 推理引擎开始休眠 | 缓存池尚未释放 | 52.82 | 4 | 56.82 |
+| 休眠完成 | Actor 参数、优化器状态和 R3 缓冲区 | 17.42 | 3 | 20.42 |
+| 第二轮反向传播 | 常驻数据、梯度、激活和临时缓冲区等 | 33.34 | 6 | 39.34 |
 
-*表 2　0 号卡在两轮迭代中几个时刻的显存用量。每行对应 `stages` 中的一项。已知用量为 `base`，另计开销为 `offset`，两者之和为 `scenario`。第一轮各项以 `first_` 开头，首次更新后以 `steady_` 开头。*
+*表 2　两轮迭代中 0 号卡的显存用量。`base` 是已知用量，`offset` 是另计开销，两者之和为 `scenario`。第一轮各项以 `first_` 开头，第二轮以 `steady_` 开头。*
 
-以第二轮生成为例，`stages.steady_generate.breakdown_bytes` 给出了各项数据的字节数。换算成 GiB，再加上示例为生成阶段预留的前向计算和其他开销，可以得到
+查看 `stages.steady_generate.breakdown_bytes`，将每项换算成 GiB，便可复算表中的峰值。
 
 $$
-\underbrace{5.7854 + 11.5709}_{\text{训练端常驻}}
-+ \underbrace{27.9770 + 7.4158}_{\text{推理权重和缓存池}}
+\underbrace{5.7854 + 11.5680}_{\text{训练端常驻}}
++ \underbrace{28.9412 + 6.4567}_{\text{推理权重和缓存池}}
++ \underbrace{0.0681 + 0.0681}_{\text{R3 缓冲区和快照}}
 + \underbrace{5}_{\text{其他开销}}
-\approx 57.75\ \mathrm{GiB}.
+\approx 57.89\ \mathrm{GiB}.
 $$
 
-如果只观察第一轮生成，就会漏掉两份优化器状态。反过来，如果把权重同步期间的传输缓冲区也加到生成阶段，又会高估显存。按照本例的执行顺序，训练引擎先导出权重，等推理引擎写入新权重、释放传输缓冲区后，再恢复缓存池。[权重同步的源码对照](#附录三-权重同步时的临时显存)解释了为什么本例导出词嵌入时比交换专家权重时需要更多临时显存。
-
-训练过程中也有类似的情况。处理第一个微批时，卡上还没有上一微批留下的梯度。处理后续微批时，这部分梯度要和当前微批的计算结果同时保留。要查找训练峰值出现在哪一层，可以分别查看 `micro_peaks.first` 和 `micro_peaks.accumulating`。其中的分项还要与该时刻的常驻数据合在一起计算，整卡结果见 `stages`。
+**梯度累积为什么没有让显存随微批数成倍增加？** 第一个微批归约后，分片梯度保存在 `.grad`。在本例逐微批同步的路径上，[原生 FSDP2](https://github.com/pytorch/pytorch/blob/v2.10.0/torch/distributed/fsdp/_fully_shard/_fsdp_collectives.py#L616-L642) 将后续归约结果原地加到已有梯度中。估算器分别记录上一微批的梯度和当前组归约所需的临时空间。可以在 `micro_peaks.first` 和 `micro_peaks.accumulating` 中查到峰值发生在哪个模块。若一轮采样后执行多次更新，第一次更新创建的 AdamW 状态也会计入同一轮后续的前向和反向传播。
 
 ## 四、减少推理缓存，整轮峰值能降低多少？
 
-本例中，第二轮生成比反向传播多用约 4.75 GiB。如果减少推理缓存，能否把这部分显存省下来？先看终端输出中的三个块数。
+先看终端输出中的三个块数。
 
 ```text
-Cache blocks: minimum 225, planned 750 (profile_budget), budget cap 977
+Cache blocks: minimum 225, planned 653 (profile_budget), budget cap 866
 ```
 
 Kimi K3 的 93 个文本层中，24 层使用多头潜在注意力（MLA），69 层使用 Kimi Delta Attention（KDA）。在本例的缓存布局中，两类层共用底层存储，计算显存时每个物理块只计一次。每层 MLA 为一个 token 保存 512 个压缩分量和 64 个位置编码分量，每个分量占 2 字节。一个块可以保存 384 个 token，24 层合计占用 $24 \times 384 \times (512 + 64) \times 2 = 10{,}616{,}832$ 字节，即 10.125 MiB。
 
 **要同时生成 32 条回答，至少需要多少块？** 一条 1,536 个 token 的轨迹需要 4 个块来保存 MLA 缓存。69 层 KDA 每 24 层分为一组，共 3 组，每组的状态还要占用一个块。因此，一条轨迹共需 7 个块。32 条轨迹需要 224 个块，另留一个空块。还要检查能否单独处理一条达到 `max_model_len` 上限的请求。本例的上限是 17,920 个 token，单条请求需要 50 个块，少于前面的 224 个块，因此最低需求为 **225 块**。
 
-**引擎会分配多少块？** 本例将 `gpu_memory_utilization` 设为 0.60，推理引擎可用的预算为 $64 \times 0.60 = 38.4$ GiB。扣除约 27.977 GiB 的推理权重和探测时的 3 GiB 开销，余下空间可以容纳 **750 块**，共约 7.42 GiB。
+**引擎会分配多少块？** 即使整批输入只有文本，推理引擎仍会加载视觉权重。K3 的视觉编码器有 12 个注意力头，无法均分到 TP16，[vLLM 会自动使用数据并行](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/model_executor/models/vision.py#L144-L161)。每张卡因此保留约 0.929 GiB 的视觉权重。此外，[Ascend 的 MLA 解码路径](https://github.com/vllm-project/vllm-ascend/blob/cb629ea1925a280d57b41b48416a85097f6cdb6b/vllm_ascend/attention/mla_v1.py#L1291-L1314) 还会保存两组连续布局的投影矩阵，24 层共占 36 MiB。算上这些权重，本例每卡的推理权重约为 28.9412 GiB。引擎预算为 $64 \times 0.60 = 38.4$ GiB，扣除权重和 3 GiB 的探测开销后，可容纳 **653 块**，共约 6.46 GiB。
 
-**整张卡最多能留给缓存多少空间？** 在所有需要缓存的阶段中，第二轮生成时留给缓存的空间最少。用 60 GiB 减去 17.36 GiB 的训练常驻数据、27.98 GiB 的推理权重和 5 GiB 的其他开销，按未取整的字节数计算，最多可以放下 **977 块**。这个上限还要和推理引擎自己的预算一起看。
+**整张卡最多能留给缓存多少空间？** 本例中，第二轮生成时可用于缓存的空间最少。用 60 GiB 减去 17.42 GiB 的常驻数据、28.94 GiB 的推理权重、约 0.068 GiB 的 R3 快照和 5 GiB 的其他开销，按未取整的字节数计算，最多可以放下 **866 块**。实际还要受到引擎预算的限制。
 
-现在只把 `gpu_memory_utilization` 从 0.60 调到 0.52，其余条件保持不变。
+现在只把 `gpu_memory_utilization` 从 0.60 调到 0.54，其余条件保持不变。
 
 ```bash
 bash memory_estimator/examples/kimi_k3/estimate.sh full \
-  actor_rollout_ref.rollout.gpu_memory_utilization=0.52 \
+  actor_rollout_ref.rollout.gpu_memory_utilization=0.54 \
   +estimator.startup_free_gib=54 \
   +estimator.profile_extra_gib=3 \
   +estimator.extras=memory_estimator/examples/kimi_k3/assumptions.json \
   +estimator.output=reduced.json
 ```
 
-| 推理显存利用率 | 引擎规划的块数 | 第二轮生成（GiB） | 第二轮反向传播（GiB） | 整轮峰值（GiB） |
-| ---: | ---: | ---: | ---: | ---: |
-| 0.60 | 750 | **57.75** | 53.00 | 57.75 |
-| 0.52 | 232 | 52.63 | **53.00** | 53.00 |
+| 利用率 | 规划块数 | 可同时容纳的完整轨迹 | 第二轮生成（GiB） | 第二轮同步（GiB） | 整轮峰值（GiB） |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.60 | 653 | 32 | **57.89** | 54.99 | 57.89 |
+| 0.54 | 264 | 32 | 54.04 | **54.99** | 54.99 |
+| 0.52 | 135 | 19 | — | — | 并发目标未满足 |
 
-*表 3　调整缓存容量前后的单卡显存用量。两次估算都按每组 32 条并发请求计算。*
+*表 3　估算时固定每组 32 条并发请求，按 1,536 个 token 的完整轨迹计算容量。*
 
-生成阶段少用了约 5.12 GiB，整轮峰值只下降了约 4.75 GiB。原因是推理引擎在反向传播前已经释放了缓存。此时，**决定整轮峰值的阶段已经从生成转到反向传播**。继续缩小缓存池不会降低本例的训练峰值，反而可能使缓存不足以支持 32 条并发请求。
+将利用率降至 0.54 后，生成阶段少用了约 3.85 GiB，整轮峰值只下降了约 2.90 GiB。此时峰值出现在[权重同步](#附录三-权重同步时的临时显存)期间。那时缓存池还没有恢复，继续减小缓存无法再降低同步开销。
+
+若把上面命令中的 0.54 换成 0.52，扣除空块后只剩 134 块，最多容纳 $\lfloor 134 / 7 \rfloor = 19$ 条完整轨迹。估算器会返回 `CONCURRENCY_TARGET` 和 `AUTO_BUDGET`，`scenario_peak` 为 `null`。这个检查只回答缓存能否同时容纳 32 条完整轨迹，实际调度还可能发生排队和抢占。
 
 ## 五、如何复用已有的训练配置
 
@@ -132,12 +142,17 @@ bash memory_estimator/examples/kimi_k3/estimate.sh four +estimator.output=four.j
 | 推理实例数 | TP 为 16，DP 为 1，EP 为 16，流水线并行度（PP）为 1 | `load.replicas` 为 4，每个实例分到 16 条请求 |
 | 微批划分 | 输入与回答分别长 1,024 和 2,048 个 token，三个阶段的单卡上限均为 3,072 个 token | `load.micro` 中每个阶段都只有一个微批，每卡处理一条轨迹 |
 
-**四机示例用于核对配置。** 如果使用随附的 93 层、896 个专家的模型，单是 Actor 的参数分片就需要约 80.91 GiB，已经超过每卡 64 GiB 的容量。要估算裁剪后的模型，可以将环境变量 `MODEL_PATH` 指向含有相应 `config.json` 的本地目录。也可以先把文本层数改为 12，保留 16 个专家，每个 token 选择 8 个专家，观察各项开销的变化。
+**四机示例用于核对配置。** 随附的完整模型有 93 层、896 个专家。用 64 张卡时，EP 完成后的路由专家权重约为 316.97 GiB，即使完成 eFSDP 切分，Actor 参数仍约为 80.91 GiB，两者都超过每卡 64 GiB。
+
+如果手头有裁剪后的模型，可以将 `MODEL_PATH` 指向实际目录。若只是想比较模型结构，也可以像下面这样，把训练和推理都设为 12 层、16 个专家、每个 token 选择 8 个专家。
 
 ```bash
 bash memory_estimator/examples/kimi_k3/estimate.sh four \
-  '+actor_rollout_ref.model.override_config.model_config.text_config={num_hidden_layers:12,num_experts:16,num_experts_per_token:8}'
+  '+actor_rollout_ref.model.override_config.model_config.text_config={num_hidden_layers:12,num_experts:16,num_experts_per_token:8}' \
+  '+actor_rollout_ref.rollout.engine_kwargs.vllm.hf_overrides.text_config={num_hidden_layers:12,num_experts:16,num_experts_per_token:8}'
 ```
+
+这时每卡 Actor 参数约 0.47 GiB，推理权重约 3.83 GiB。覆盖参数只能用于推演结构，实际训练时需准备形状匹配的权重。只设置第一行覆盖参数会让两侧的模型结构不一致，估算器会指出冲突。
 
 ### 从训练脚本调用
 
@@ -167,13 +182,15 @@ report.print_summary()
 report.export_json("from_job.json")
 ```
 
-已解析的字典可以在未安装 verl 的机器上使用。此时只处理等长轨迹，每个微批最多容纳的轨迹数为 token 预算除以轨迹长度后向下取整。先据此算出微批数，再按固定版本 verl 的顺序均衡分配。传入 Hydra 的 `DictConfig` 时，估算器会复制一份配置，调用 verl 的角色判断、`validate_config()` 和推理配置转换接口。两种方式都优先从 `actor_rollout_ref.model.hf_config_path` 读取模型配置，未指定时使用 `actor_rollout_ref.model.path`，再应用 `override_config.model_config` 中的修改。若模型提供自定义 `AutoConfig` 且启用了 `trust_remote_code`，verl 可能执行目录中的配置代码，请使用已审核的本地模型目录。
+已解析的字典可以在未安装训练和推理框架的机器上使用。传入 Hydra `DictConfig` 时，估算器会复制配置，调用 verl 的角色判断、`validate_config()` 和推理配置转换接口。训练侧优先读取 `model.hf_config_path`，未指定时使用 `model.path`，再应用 `model.override_config`。推理侧按 [verl 启动 vLLM 时的参数](https://github.com/verl-project/verl/blob/3c6d9b43b67c74ec343d77874cd8fa6e841523da/verl/workers/rollout/vllm_rollout/vllm_async_server.py#L345-L369) 读取模型和覆盖项。若模型提供自定义 `AutoConfig` 且启用了 `trust_remote_code`，verl 可能执行目录中的配置代码，请使用已审核的本地模型目录。
+
+生成长度取自 `rollout.prompt_length` 和 `rollout.response_length`，缺省时沿用数据配置。`max_model_len` 决定引擎需要支持的最长序列。若未设置，verl 从模型配置的 `max_position_embeddings` 读取。随附的精简配置省略了该字段，因此脚本显式设置了 `max_model_len`。
 
 ## 六、哪些数据还需要在设备上测量？
 
 运行四机示例时，报告中有些位置显示 `unknown`。以生成回答为例，我们知道给定并发数至少需要多少块缓存，却还不知道引擎启动时有多少空闲显存、实际分配了多少块，以及生成过程中临时使用了多少空间。
 
-这时仍然可以利用报告判断配置是否合理。`Remaining` 等于单卡容量减去安全预留，再减去已知用量。它表示还能留给尚未计算的项目多少空间。以表 2 的第二轮生成为例，这一列为 $60 - 52.75 = 7.25$ GiB。计入示例中的 5 GiB 以后，预算才剩下 2.25 GiB。若已知用量就超过了预算，如四机示例的 Actor 参数，则需要先调整配置。
+这时仍然可以利用报告判断配置是否合理。`Remaining` 等于单卡容量减去安全预留，再减去已知用量。它表示还能留给尚未计算的项目多少空间。以表 2 的第二轮生成为例，这一列为 $60 - 52.89 = 7.11$ GiB。计入示例中的 5 GiB 以后，预算才剩下 2.11 GiB。若已知用量就超过了预算，如四机示例的 Actor 参数，则需要先调整配置。
 
 | 需要提供的数据 | 如何取值 |
 | --- | --- |
@@ -182,13 +199,15 @@ report.export_json("from_job.json")
 | `profile_extra_gib` | 探测时除权重外的非 KV 开销。它参与缓存规划和探测阶段的估算，不自动计入生成阶段 |
 | `blocks` | 已生效的缓存块总数，含空块。估算器优先使用此值，其次依次读取 vLLM 的 `num_gpu_blocks_override` 和 `kv_cache_memory_bytes`，最后才按探测结果推算。缺少规划依据时只用最低块数计算已知用量 |
 | `forward_workspace_gib` | 生成时前向计算的临时空间。若已单列此项，应从两轮生成的 `extras` 中扣除相同部分 |
-| `rollout_vision_gib` | 单卡上的推理视觉权重。默认在 `mm_encoder_tp_mode=data` 时计入完整副本，其余情况只计文本主干。训练端始终计入配置中保留的视觉权重分片 |
+| `rollout_vision_gib` | 按实测覆盖每卡视觉权重。示例中默认保留完整视觉塔与投影层。显式禁用图像模态时计零，视觉头可以按 TP 整除且采用权重切分时需提供实测值 |
 | `extras` | 各阶段还需计入的显存，如引擎休眠后留在卡上的数据、通信库和分配器的额外占用。命令行可传 JSON 路径，Python 接口传字典。只填写实际执行的阶段，确认没有额外开销时填 0 |
 | `rank` | 指定要分析的卡。默认在负载均匀、专家切分和收发量对称的假设下取 0 号卡。普通参数沿首维切分时，首卡分到的有效元素最多或与其他卡相同 |
 
-旧策略和 Ref 只做前向传播。这里取聚合词嵌入权重的时刻来计算已知用量，Ref 的分片按配方在不用时卸载。两次前向传播中没有单列的激活和算子工作空间，需要在各自的 `extras` 中补入。Ref 前向还要计入当时载入的参考模型参数分片。
+[vLLM-Ascend 的显存探测](https://github.com/vllm-project/vllm-ascend/blob/cb629ea1925a280d57b41b48416a85097f6cdb6b/vllm_ascend/worker/worker.py#L599-L636) 会运行一次前向计算。若已有 `non_kv_cache_memory`，应先减去同次探测的 `weights_memory`，再换算成 GiB 填入 `profile_extra_gib`。若知道最终生效的块数，可以直接填写 `blocks`。同一项开销只计一次。
 
-启用路由回放时，`cache.r3_transit_bytes` 给出传输数据量，训练阶段只统计当时留在设备上的回放数据。
+旧策略和 Ref 按各自最大的微批估算前向峰值，比较参数聚合、注意力、专家计算和输出词表投影等时刻。Ref 采用配方中按需载入参数的 CPU offload 策略。设备上的预取、通信与临时工作区若有额外开销，可在对应阶段的 `extras` 中补充。
+
+路由回放启用后，`cache.r3_buffer_bytes` 是设备捕获缓冲区，`cache.r3_snapshot_bytes` 是按最大调度步估计的一次复制及槽位映射。`r3_transit_bytes` 用于查看数据量，不要在 `extras` 中重复填写。训练阶段另按回放输入和对齐后的行数计入索引与权重。
 
 查阅 JSON 时，可以先看 `missing` 和 `failed_conditions`。前者列出尚缺的数据，后者指出启动空闲量、最长序列或并发目标等检查中哪一项未通过。两者都为空时，报告才给出整轮峰值及余量。`over_budget_stages` 另行列出超出预算的阶段。输入齐全时，负的 `scenario_margin` 表示预算不足，绝对值就是还差的显存量。
 
@@ -209,9 +228,21 @@ Python 3.10 及以上版本可以直接处理已解析的字典。运行示例�
 
 ```bash
 python3 -m unittest discover -s memory_estimator/tests -q
-# 在 K3 环境中一并对照训练入口和估算器的输出
+# 安装配方版本的 verl 和 FSDP Turbo 后，增加框架对照测试
 TEST_K3_VERL=1 python3 -m unittest discover -s memory_estimator/tests -q
 ```
+
+用同一组参数复算时，可以从以下字段确认实际调用了哪些接口。框架内部接口随版本变化，建议先核对上表中的版本和补丁。
+
+| 报告字段 | Hydra 入口使用的实现 |
+| --- | --- |
+| `load.batch_source` | verl 的 `prepare_micro_batches`，同时处理静态和动态微批 |
+| `sources.turbo`、`sources.shards` | Turbo 的配置类、模块筛选和 eFSDP 切分回调，以及 PyTorch DTensor 的分片尺寸函数 |
+| `sources.optimizer` | 用 `verl.build_optimizer` 在 CPU 上为一个小型 BF16 参数创建 AdamW 状态，读取每个元素的矩占用。启用 AMSGrad 时多一份矩 |
+| `transfer_source` | 跨 EP 时读取 [verl 的重分片计划](https://github.com/verl-project/verl-ascend-recipe/blob/80eb4f0c31ebb79c87d2cccf9fa71f723a5d8673/Kimi-K3/patch/verl.patch#L2701-L2751)，EP 相同时直接导出或在 eFSDP 组内还原 |
+| `cache.planner_source` | 安装 vLLM 后用 [KDA 状态尺寸](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/model_executor/layers/mamba/mamba_utils.py#L298-L321)、缓存规格、[缓存分组](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/v1/core/kv_cache_utils.py#L2252-L2278) 和 [块数规划](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/v1/core/kv_cache_utils.py#L1648-L1664)。安装配方版 vLLM-Ascend 后另取 MLA 内核对齐要求和 R3 打包宽度 |
+
+字典入口使用当前配方支持范围内的离线公式。Hydra 环境缺少 Turbo 或 vLLM 时，对应项也会标出 `snapshot`。框架对照测试需要本地安装对应依赖，未安装 vLLM 时会跳过缓存规划器的对照测试。估算器无需启动真实 worker，因此运行时的共享布局和额外开销仍要结合设备数据确认。
 
 ## 附录二 代码结构
 
@@ -237,18 +268,15 @@ TEST_K3_VERL=1 python3 -m unittest discover -s memory_estimator/tests -q
 
 [权重同步模块](rl/weight_sync.py) 分别计算两组专家矩阵的大小，以及每轮交换要发送和接收的数据量。以 `gate_up_proj` 为例，推理端每张卡需要接收两个专家的权重，合计 84 MiB，对应报告中的 `sync.gate_up_proj.target_bytes`。查看 `rounds`，可以看到第一次交换时发送和接收的数据各为 64 MiB，第二次各为 20 MiB。
 
-如果第二次交换可以复用第一次的收发缓冲区，就只需要为两次交换中数据量较大的那次分配空间。算上还原后的矩阵，这一步需要的额外显存为 $84 + 64 + 64 = 212$ MiB。
+第一轮需要目标矩阵和一对收发缓冲区，共 $84 + 64 + 64 = 212$ MiB。[第二轮创建发送缓冲区](https://github.com/verl-project/verl-ascend-recipe/blob/80eb4f0c31ebb79c87d2cccf9fa71f723a5d8673/Kimi-K3/patch/verl.patch#L2774-L2787) 时，上一轮的收发张量还没有解除引用。新申请的 20 MiB 会使这一步暂时达到 232 MiB。交换完成后，接收端加载权重还会复制矩阵。估算器比较这些时刻的开销，取其中最大值。
 
-再看词嵌入层。词表中有 163,840 个词元，每个词元对应一个 7,168 维的向量。用 BF16 保存这张表需要 $163{,}840 \times 7{,}168 \times 2$ 字节，即 2,240 MiB。虽然推理时按 TP=16 切分后每张卡只保留 140 MiB，训练引擎导出时却要先收集完整的矩阵。
+再看词嵌入层。词表中有 163,840 个词元，每个词元对应一个 7,168 维的向量。用 BF16 保存这张表需要 $163{,}840 \times 7{,}168 \times 2$ 字节，即 2,240 MiB。推理时每张卡只保留 140 MiB，但训练引擎导出时要先收集完整的矩阵。
 
-[GRPO 估算器](rl/grpo.py) 比较各组权重导出时的临时开销，取其中最大的一组，再加上训练端保留的参数分片（5.7854 GiB）、推理权重（27.9770 GiB）和用于传输小张量的缓冲区（256 MiB）。因此，第一次同步时，0 号卡上的已知用量为
+这张表超过 256 MiB 的 bucket 容量，[发送端通过 IPC 直接传递张量并等待确认](https://github.com/verl-project/verl/blob/3c6d9b43b67c74ec343d77874cd8fa6e841523da/verl/workers/rollout/vllm_rollout/bucketed_weight_transfer.py#L223-L237)。IPC 映射与导出张量共享物理存储。为了让逐层加载器保留输入，[接收端还会执行一次 clone](https://github.com/verl-project/verl-ascend-recipe/blob/80eb4f0c31ebb79c87d2cccf9fa71f723a5d8673/Kimi-K3/patch/verl.patch#L4366-L4371)，在 TP 切分前产生第二份完整矩阵。因此，第一次同步时 0 号卡上的已知用量为
 
 $$
-5.7854 + 27.9770 + \frac{2{,}240 + 256}{1{,}024} \approx 36.20\ \mathrm{GiB}.
+5.7854 + 0.0681 + 28.9412 + \frac{2 \times 2{,}240 + 256}{1{,}024}
+\approx 39.42\ \mathrm{GiB}.
 $$
 
-这个值对应 `stages.first_sync.base`。再加上示例假设的 4 GiB 其他开销，得到 `stages.first_sync.scenario` 中的 40.20 GiB。
-
-要在训练环境中核对这一估算，可以从 `ActorRolloutRefWorker.update_weights` 开始，沿着参数导出、装入通信缓冲区和写入推理引擎的顺序，记录同一张卡上的内存分配和释放。尤其要检查下一轮交换开始时，上一轮的缓冲区是否已经可以复用。
-
-K3 示例使用 [verl 3c6d9b43](REQUIRED_VERL.txt) 和 [K3 配方中的补丁](https://github.com/verl-project/verl-ascend-recipe/tree/80eb4f0c31ebb79c87d2cccf9fa71f723a5d8673/Kimi-K3/patch)。使用 Hydra 配置时，如果训练和推理的专家并行度（EP）不同，估算器会尝试调用补丁中 `kimi_packed_weights.py` 的 `_reshard_plan()`。传入已解析的字典，或因缺少可选训练依赖而无法导入该函数时，估算器按均匀切分计算。报告中的 `transfer_source` 分别记为 `verl._reshard_plan` 和 `uniform layout`。
+前三项分别为 Actor 参数、R3 捕获缓冲区和推理权重。再计入 4 GiB 其他开销，得到 `first_sync.scenario` 的 43.42 GiB。第二次同步时，卡上还保留了 11.57 GiB 的优化器状态，所以 `steady_sync.scenario` 约为 54.99 GiB。这就解释了为什么表 3 中降低利用率后，同步阶段会决定整轮峰值。
