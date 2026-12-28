@@ -1,29 +1,3 @@
-diff --git a/src/megatron/bridge/models/conversion/param_mapping.py b/src/megatron/bridge/models/conversion/param_mapping.py
-index c0b37a63a04e876a7e6108cc9db4391d0997b78a..50591bc550a33e3e3a05a3314bf6244b5a511836 100644
---- a/src/megatron/bridge/models/conversion/param_mapping.py
-+++ b/src/megatron/bridge/models/conversion/param_mapping.py
-@@ -1567,7 +1567,20 @@ class AutoMapping(MegatronParamMapping[torch.Tensor]):
-                 self._detected_type = self.broadcast_obj_from_pp_rank(self._detected_type, "detected_type")
-             else:
-                 # Receive from owning rank
--                self._detected_type = self.broadcast_obj_from_pp_rank(None, "detected_type")
-+                try:
-+                    self._detected_type = self.broadcast_obj_from_pp_rank(None, "detected_type")
-+                except ValueError as exc:
-+                    if str(exc) != "Object must exist on at least one PP rank":
-+                        raise
-+                    # No PP rank owns this param (e.g. tid2eid buffer absent from
-+                    # checkpoint on pruned/full models, or MoE modules on dense
-+                    # layers from moe_layer_freq): skip export gracefully, which
-+                    # is the behavior documented below.
-+                    logger.warning(
-+                        "skip export: no PP rank owns megatron_param=%s hf_param=%s",
-+                        self.megatron_param, self.hf_param,
-+                    )
-+                    return {}
-                 if self._detected_type is None:
-                     # PP group likely has 1 member - skipping.
-                     return {}
 diff --git a/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py b/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py
 index 811d0b60501bfd71ffb5e4b2ea9a34f97c02ebfe..c9cefa195c464c283265525d486ff08c8a6947cc 100644
 --- a/src/megatron/bridge/models/qwen3_asr/hf_qwen3_asr/__init__.py

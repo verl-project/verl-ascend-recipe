@@ -1,5 +1,5 @@
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py
-index ff9166f..a34baad 100644
+index ff9166fc215e0c699e60223fd59d1d37fa929fd4..a34baad039d078d880acb4a27e4e31c72aa54e3a 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/attention.py
 @@ -18,6 +18,8 @@
@@ -38,7 +38,7 @@ index ff9166f..a34baad 100644
          assert attention_bias is None, "Attention bias should not be passed into DSv4HybridAttention."
          assert rotary_pos_cos is None and rotary_pos_sin is None, "DSv4HybridAttention does not support Flash Decoding"
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
-index 9124060..5211484 100644
+index 91240603bd81e218272ad815f06439896f64385d..5211484b1b72bf6469c58dfc18f9727ee588d97a 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa.py
 @@ -1319,7 +1319,7 @@ class CompressedSparseAttention(MegatronModule):
@@ -62,7 +62,7 @@ index 9124060..5211484 100644
          # --- Step 4: Compressed indices ---
          indexer_loss = None
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_kvallgather_context_parallel.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_kvallgather_context_parallel.py
-index 94fbba5..2779c94 100644
+index 94fbba585a652cf3c5c9c121e18cf1b82e9eda97..2779c94ebff0f0f509c43e69cf3678dd73550599 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_kvallgather_context_parallel.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_kvallgather_context_parallel.py
 @@ -59,6 +59,23 @@ def forward_csa_kvallgather(attention, query, key, x, qr, packed_seq_params=None
@@ -108,7 +108,7 @@ index 94fbba5..2779c94 100644
      if torch.is_grad_enabled():
          # Short documents/padding-only ranks can skip entire modules. Keep
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_fused.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_fused.py
-index 5c85f91..b55a156 100644
+index 5c85f9169979828c4a2cb11903509feadcce59dd..b55a156dfd2ae9557a0358ac17507deb0bc97785 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_fused.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/csa_smla_fused.py
 @@ -228,7 +228,7 @@ def _smla_metadata_cached(
@@ -206,7 +206,7 @@ index 5c85f91..b55a156 100644
              return _SmlaHcaFunction.apply(query, kv_full, attn_sink, topk_indices, softmax_scale, ori_len)
          if _is_csa_layer(sq, n_kv, topk_width, ori_len):
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/hyper_connection.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/hyper_connection.py
-index ac2e922..0761edf 100644
+index ac2e922d9e61df224e48c3aa04097d21e9f9f9a8..0761edfadf4f6c70fb21e51ef4175df3ad6d2ace 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/hyper_connection.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/hyper_connection.py
 @@ -174,9 +174,17 @@ def learned_output_contract(
@@ -240,7 +240,7 @@ index ac2e922..0761edf 100644
  
          # Reference chain: projection + norm, mapping, then Sinkhorn.
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/mhc_fused.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/mhc_fused.py
-index 71ad871..c54188e 100644
+index 71ad8717742e4643417ddc3f83c3f5ce8da55392..c54188e17e6668230de6fa96db5d9cd4586b72fb 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/mhc_fused.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/mhc_fused.py
 @@ -105,6 +105,29 @@ def compute_fused_mhc_mappings(
@@ -286,16 +286,22 @@ index 71ad871..c54188e 100644
          fused = next(value for value in fused if isinstance(value, torch.Tensor))
      if tuple(fused.shape) == (batch, sequence, streams * hidden):
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
-index ae4447a..9cf7bfe 100644
+index ae4447aec35da0323cc28a7ff335186e9fb07928..b58a91870ef918ea5564f3860a3968ffe76039d5 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash/modelling_deepseek_v4_flash/router.py
-@@ -128,10 +128,27 @@ class Dsv4HashRouter(TopKRouter):
+@@ -128,10 +128,33 @@ class Dsv4HashRouter(TopKRouter):
          if not hasattr(self, "tid2eid"):
              self.register_buffer("tid2eid", torch.zeros(config.vocab_size, self.topk, dtype=torch.long))
  
 +        vision = getattr(config, "vision_config", None)
 +        if getattr(vision, "vision_n_layers", 0) > 0:
 +            self.register_buffer("bias_vl", torch.zeros(config.num_moe_experts, dtype=torch.float32))
++
++    def set_layer_number(self, layer_number):
++        super().set_layer_number(layer_number)
++        n = getattr(self.config, "moe_n_hash_layers", None)
++        if n and layer_number is not None and layer_number > n:
++            self.register_buffer("tid2eid", self.tid2eid, persistent=False)
 +
 +    def _apply(self, fn, recurse=True):
 +        # Preserve FP32 checkpoint values. Meta buffers have no values to restore.
@@ -318,7 +324,7 @@ index ae4447a..9cf7bfe 100644
          if input_ids is None:
              return super().routing(logits, padding_mask)
          # Entered with [seq, bs, E]; flatten as the original routing does
-@@ -143,9 +160,37 @@ class Dsv4HashRouter(TopKRouter):
+@@ -143,9 +166,37 @@ class Dsv4HashRouter(TopKRouter):
          # sentinel image-block ids (vocab_size + type) are out of the table
          # range, so mask them to 0 like the official VL router does.
          ids = input_ids.t().reshape(-1)[:T]
@@ -359,7 +365,7 @@ index ae4447a..9cf7bfe 100644
          per_slot_probs, _ = _topk_probs_with_indices(
              logits,
              self.topk,
-@@ -208,6 +253,8 @@ class Dsv4HashRouter(TopKRouter):
+@@ -208,6 +259,8 @@ class Dsv4HashRouter(TopKRouter):
          routing_probs = torch.zeros(T, E, dtype=torch.float32, device=logits.device)
          routing_probs.scatter_(1, final_idx, final_w)
          routing_probs = routing_probs.type_as(logits)
@@ -369,7 +375,7 @@ index ae4447a..9cf7bfe 100644
  
  
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py
-index bb55037..413a8b0 100644
+index bb55037021ab8e5c90e6c12f222289833cfc3d3e..413a8b0e285fe2ec180ca6f1b46df02ffc4b7cc0 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/deepseek_v4_flash_vision_bridge.py
 @@ -240,6 +240,7 @@ def _patch_text_mappings(registry: MegatronMappingRegistry) -> MegatronMappingRe
@@ -381,7 +387,7 @@ index bb55037..413a8b0 100644
              GatedMLPMapping(
                  megatron_param=f"{layer_pfx}.mlp.experts.local_experts.*.linear_fc1.weight",
 diff --git a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
-index 1da460d..4a54ce0 100644
+index 1da460de254420f823ecf06bc05c5690d4f8bf3e..4a54ce0a5f54017069498707963edb6cefc5a950 100644
 --- a/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
 +++ b/mindspeed_bridge/models/deepseek_v4_flash_vision/modelling_deepseek_v4_flash_vision/deepseek_v4_flash_vision_model.py
 @@ -226,6 +226,7 @@ class DeepSeekV4FlashVisionModel(MegatronModule):
@@ -452,7 +458,7 @@ index 1da460d..4a54ce0 100644
              # decoder_input bypasses the embedding, but raw input_ids must
              # still flow through — the MTP stack expands next-token embeddings
 diff --git a/requirements.txt b/requirements.txt
-index 5aa581c..0caf75c 100644
+index 5aa581c79605a413545f99d72dfb92102c3a8a8a..0caf75cf51f0b0827c814c4b7f71791ac7bb0eea 100644
 --- a/requirements.txt
 +++ b/requirements.txt
 @@ -1,6 +1,6 @@

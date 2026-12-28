@@ -27,29 +27,29 @@
         "MindSpeed-Ops": "d8a496617404245c02d2f91fb65fafffda9072dd",
         "TransformerEngineNPU": "87b4ded237b18cddb87aecb57c366016766411a4"
       },
-      "expected_candidate_tree": "1cbae55860067364c67bd3a9ebf07e45166fb436",
+      "expected_candidate_tree": "7213a3309d448c2328564f3fcad7cfbf739540d7",
       "candidate_patch_series": [
         "MindSpeed-Bridge.patch"
       ],
-      "candidate_patch_series_sha256": "ba27e2dece9a3e01392e6ef4347e4ff022c9e57bbda2c19a965eecf34a9ad2c2"
+      "candidate_patch_series_sha256": "2afd76ccc845b3d529f833b29919333c9c29f730290b3e092048c3417ef54a46"
     },
     "Megatron-Bridge": {
       "repository": "https://github.com/NVIDIA-NeMo/Megatron-Bridge.git",
       "commit": "fcbb6031103d0ca845c1a54d4fee55ecfcca17b6",
-      "expected_candidate_tree": "e8c4a1464a3eb7151d6cfc5c94b92193de3a567e",
+      "expected_candidate_tree": "79d2240578b752b4cc9f9beb03d428b99a59fce4",
       "candidate_patch_series": [
         "Megatron-Bridge.patch"
       ],
-      "candidate_patch_series_sha256": "ceac01226760fef2090d6aa872a9ad0bc8cbfd5b2cbaebb292ee38df5d90e869"
+      "candidate_patch_series_sha256": "c7a703fab546376a736598f6f5735e2eb7a927fc97940baf402a8e4dc68063b1"
     },
     "Megatron-LM": {
       "repository": "https://github.com/NVIDIA/Megatron-LM.git",
       "commit": "ba7b5ebce12af60627a80985792a1449ce45f46c",
-      "expected_candidate_tree": "2b1ea5369880807d9cf9eac219497fafad349628",
+      "expected_candidate_tree": "e27fbd94c2c6e757b1a23bfa677a9c91a85b3caf",
       "candidate_patch_series": [
         "Megatron-LM.patch"
       ],
-      "candidate_patch_series_sha256": "e0c6826107f5f7f9442dd0205dd356cf2142e6cbdbf996774273bfbd27d3657e"
+      "candidate_patch_series_sha256": "78bd09a1c1ae2eeddf2ca97d25b16dae0cf12056fd317e70d5d3c1d7f6b6ae2e"
     },
     "MindSpeed": {
       "repository": "https://gitcode.com/Ascend/MindSpeed.git",
@@ -97,15 +97,10 @@
     "cann_standard_a5": "9.2.1",
     "transformers": "5.14.1"
   },
-  "artifact_patches": {
-    "Processor": {
-      "base_release": "https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1",
-      "base_asset": "c05-post4-input-preparation.zip",
-      "base_asset_sha256": "43588979d1694cde07954a448abe25632d0684db1a6bc6d5afc57c6748a3b1fc",
-      "patch": "Processor.patch",
-      "patch_sha256": "8e5322ca0f1c918b4ba52c746530cdfc49546521618fe02840a7c648d704ab94",
-      "processor_source_sha256": "6db6d5980a04d1d29b8e00b18299714ac2d132ead408b3e25381ce4c9af7c613",
-      "required_interface": "prepare_media_inputs"
-    }
+  "processor": {
+    "base_release": "https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1",
+    "base_asset": "c05-post4-input-preparation.zip",
+    "base_asset_sha256": "43588979d1694cde07954a448abe25632d0684db1a6bc6d5afc57c6748a3b1fc",
+    "processor_source_sha256": "d272c8a5668db50461d38f94e74e9cd0a41efdb58843aa56a94943ffcea5ce24"
   }
 }

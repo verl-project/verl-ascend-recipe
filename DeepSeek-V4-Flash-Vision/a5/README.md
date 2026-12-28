@@ -8,7 +8,7 @@
 
 ## 1. 准备源码和运行环境
 
-V7.2 将 veRL 固定至 0.11.0.dev（d1ad280f），补丁 +136/-33。直接使用此版本原生 Ascend 专家重载路径。Ray worker 的 PYTHONPATH 需包含实际 HF_MODULES_CACHE 目录。单机与四机 NPU 验收均待完成。下文历史数据不代表 V7.2。见[验证结果](#验证)和[补丁维护](#补丁维护)。
+V7.3 固定 veRL d1ad280f，使用原版 Processor，Megatron-Bridge fcbb6031 仅保留 Qwen3-ASR 修复，Megatron-LM ba7b5ebc 仅保留 NVRX 修复。Ray worker 的 PYTHONPATH 需包含实际 HF_MODULES_CACHE 目录。历史验收数据不代表 V7.3。
 
 ### 训练和推理版本
 
@@ -38,7 +38,7 @@ V7.2 将 veRL 固定至 0.11.0.dev（d1ad280f），补丁 +136/-33。直接使�
 
 ### 从干净源码回放
 
-[REQUIRED_VERL.txt](REQUIRED_VERL.txt) 只指定 veRL 基础版本。请用 [回放脚本](replay_source_patches.py) 将源码检出到新目录，自动应用 6 份源码补丁。无需手动重复应用。另有 1 份 Processor 补丁，在第 2 节单独处理。
+[REQUIRED_VERL.txt](REQUIRED_VERL.txt) 只指定 veRL 基础版本。请用 [回放脚本](replay_source_patches.py) 将源码检出到新目录，自动应用 6 份源码补丁。无需手动重复应用。
 
 ```bash
 # 离线检查清单、文件集合与摘要
@@ -72,17 +72,17 @@ PY
 
 按[公开输入准备包](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1)内的说明构建 Processor 和 BF16 权重。需要预检时，从解压后的准备包运行 `python check_checkpoint.py /path/to/bf16-model`。启动器也会检查模型配置和 48 个分片是否齐全。 Processor 必须使用准备包生成的完整目录，包含 `processor_config.json` 的 `auto_map` 和配套源码；加载统一使用 `AutoProcessor.from_pretrained()`。
 
-Processor 需先应用本 recipe 的 [Processor.patch](../patch/Processor.patch)，再构建新产物；旧产物没有显式图片边界接口。此补丁针对上述准备包，不由十仓源码回放自动安装。对新解压的独立准备目录执行：
+使用校验过的原始输入包直接构建 Processor。
 
 ```bash
 export RECIPE_ROOT=/path/to/verl-ascend-recipe/DeepSeek-V4-Flash-Vision
 export INPUT_PREPARATION=/path/to/extracted-input-preparation
-# 先按 source-lock-post7.json 的 artifact_patches.Processor 校验准备包 SHA-256。
-(cd "$INPUT_PREPARATION" && git apply --check "$RECIPE_ROOT/patch/Processor.patch" && git apply "$RECIPE_ROOT/patch/Processor.patch")
+# 先按 source-lock-post7.json 的 processor 校验准备包 SHA-256。
+
 python "$INPUT_PREPARATION/build_processor.py" --cache /path/to/public-input-cache --output /path/to/new-processor
 ```
 
-边界与图片展开使用同一套原始 Token ID，在去 padding 和 THD 打包前生成；不要用解码后的文本位置替代。新接口与本 veRL 补丁须成套使用。
+边界与图片展开使用同一套原始 Token ID，在去 padding 和 THD 打包前生成；不要用解码后的文本位置替代。
 
 使用已有的 veRL 格式 Geo3K 数据，或下载[固定版本的原始数据](https://huggingface.co/datasets/hiyouga/geometry3k/tree/fd21e533e1e50d0662a2bf7b223e60511bd5f8b7)。将两个 Parquet 文件放入 `geo3k-raw/data/`，再运行固定 veRL 版本自带的预处理脚本。将下列路径换成实际目录。
 
@@ -125,7 +125,7 @@ for path, data in files:
             stream.write(data)
 processor = AutoProcessor.from_pretrained(model, trust_remote_code=True, local_files_only=True)
 assert processor.image_processor is not None
-assert callable(getattr(processor, "prepare_media_inputs", None)), "Rebuild Processor with Processor.patch"
+assert all(callable(getattr(processor, k, None)) for k in ("expand_media_blocks", "collapse_media_blocks"))
 print(type(processor).__name__)
 PY
 ```
@@ -285,8 +285,8 @@ sha256sum "$PWD/replacement.patch"
 
 ### 更新 Processor
 
-先对下载的原始压缩包执行 `sha256sum`，与 `artifact_patches.Processor.base_asset_sha256` 比对。对干净解压目录一次性应用 [Processor.patch](../patch/Processor.patch)，再构建 Processor，详见 [输入准备](#2-准备模型和数据)。不要对已有产物重复应用。
+构建前核对 processor.base_asset_sha256，构建后核对 processor.processor_source_sha256，并验证相邻多图的展开和折叠。
 
-更新接口时基于同一干净输入包重建单份补丁，更新 `patch_sha256` 和修补后 `processor_source/processing_deepseek_v4.py` 的 `processor_source_sha256`。如更换输入包，同时更新来源和压缩包摘要。回放脚本只检查这份补丁的文件摘要，输入包、生成源码、`prepare_media_inputs` 接口和媒体 Token 往返需另外验证。
+
 
 </details>
