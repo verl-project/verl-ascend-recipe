@@ -8,7 +8,7 @@
 
 ## 1. 准备源码和运行环境
 
-当前版本已通过裁剪模型单机 10 步验证，完整权重四机待验。见[验证结果](#验证)和[补丁维护](#补丁维护)。
+V7 将 veRL 升级至 0.11.0.dev（8cbf2fe2），补丁 +136/-33。单机与四机 NPU 验收均待完成。下文历史数据不代表 V7。见[验证结果](#验证)和[补丁维护](#补丁维护)。
 
 ### 训练和推理版本
 
@@ -23,7 +23,7 @@
 
 | 组件 | 基础提交 | 按顺序应用的源码补丁 |
 | --- | --- | --- |
-| verl | [`cc4a859f`](https://github.com/verl-project/verl/commit/cc4a859f58bbab984339e570b9d7b8573e25f651) | [verl-dsv4-vision-a5.patch](../patch/verl-dsv4-vision-a5.patch) |
+| verl | [`8cbf2fe2`](https://github.com/verl-project/verl/commit/8cbf2fe24c5eaf359170a88ca4c6ef715411b9d3) | [verl-dsv4-vision-a5.patch](../patch/verl-dsv4-vision-a5.patch) |
 | MindSpeed-Bridge | [`626fd922`](https://gitcode.com/Ascend/MindSpeed-Bridge/commit/626fd9220ad09e51babcd2f3b1306af394f3fed1) | [MindSpeed-Bridge.patch](../patch/MindSpeed-Bridge.patch) |
 | Megatron-Bridge | [`fcbb6031`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/commit/fcbb6031103d0ca845c1a54d4fee55ecfcca17b6) | [Megatron-Bridge.patch](../patch/Megatron-Bridge.patch) |
 | Megatron-LM | [`ba7b5ebc`](https://github.com/NVIDIA/Megatron-LM/commit/ba7b5ebce12af60627a80985792a1449ce45f46c) | [Megatron-LM.patch](../patch/Megatron-LM.patch) |
@@ -168,7 +168,7 @@ python launch_dsv4_vision_a5_grpo.py --launch
 
 ## 验证
 
-### 2026-12-26 单机 CountBenchQA
+### 历史单机 CountBenchQA（2026-12-26，veRL cc4a859f）
 
 veRL 补丁 +165/-30，vLLM-Ascend 补丁 +170/-36。两轮使用 8 张 A5、TP1/PP1/EP8、BF16、batch 8，均完成 10 步，训练退出码为 0。精度指标取 10 步平均，性能取第 2–10 步平均。
 

@@ -1,64 +1,31 @@
 diff --git a/verl/experimental/agent_loop/agent_loop.py b/verl/experimental/agent_loop/agent_loop.py
+index a871b728..572718a7 100644
 --- a/verl/experimental/agent_loop/agent_loop.py
 +++ b/verl/experimental/agent_loop/agent_loop.py
-@@ -1005,16 +1005,43 @@
-         # processor triggers a double-expansion error. Collapsing at the token-id
-         # level (using the processor-resolved placeholder ids) is model-agnostic
-         # and leaves the well-behaved (special-token) placeholders untouched.
--        image_token_id = get_processor_token_id(self.processor, "image")
--        video_token_id = get_processor_token_id(self.processor, "video")
--        collapse_ids = {t for t in (image_token_id, video_token_id) if t is not None}
--        collapsed_ids, prev_id = [], None
--        for token_id in input_ids.squeeze(0).tolist():
--            if token_id in collapse_ids and token_id == prev_id:
--                continue
--            collapsed_ids.append(token_id)
--            prev_id = token_id
--        current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
-+        flat_ids = input_ids.squeeze(0).tolist() if input_ids.dim() > 1 else input_ids.tolist()
-+        collapse_media_blocks = getattr(self.processor, "collapse_media_blocks", None)
-+        if callable(collapse_media_blocks):
-+            collapsed_ids = collapse_media_blocks(flat_ids)
-+            # 该模型的占位符折叠已经自带"每个 media 变一个 token"的语义；
-+            # 绝不能再跑通用"去掉相邻重复占位符"逻辑，否则 [129264, 129264]
-+            # 这种相邻两张图会被错误合并成一张。
-+            current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
-+
-+            # 立刻校验：占位符在 decode→encode 往返后必须仍然存在。
-+            # 若 129264 是 special token（被 skip_special_tokens 剥掉），
-+            # 或者不在词表，会在这里第一时间暴露而不是等 processor 里报错。
-+            image_token_id = get_processor_token_id(self.processor, "image")
-+            if images and image_token_id is not None:
-+                n_ph = sum(
-+                    1 for t in self.tokenizer.encode(current_text, add_special_tokens=False)
-+                    if t == image_token_id
-+                )
-+                if n_ph != len(images):
-+                    raise RuntimeError(
-+                        f"collapse_media_blocks produced text without a surviving image "
-+                        f"placeholder: image_token_id={image_token_id} "
-+                        f"(is_special={image_token_id in getattr(self.tokenizer, 'all_special_ids', [])}), "
-+                        f"found {n_ph} placeholders for {len(images)} images. "
-+                        f"Fix: IMAGE_TOKEN_ID must be a NON-special in-vocab id. "
-+                    )
-+        else:
-+            image_token_id = get_processor_token_id(self.processor, "image")
-+            video_token_id = get_processor_token_id(self.processor, "video")
-+            collapse_ids = {t for t in (image_token_id, video_token_id) if t is not None}
-+            collapsed_ids, prev_id = [], None
-+            for token_id in input_ids.squeeze(0).tolist():
-+                if token_id in collapse_ids and token_id == prev_id:
-+                    continue
-+                collapsed_ids.append(token_id)
-+                prev_id = token_id
-+            current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
- 
-         multi_modal_inputs = build_multimodal_processor_inputs(
-             self.processor,
+@@ -998,7 +998,17 @@ class AgentLoopWorker:
+         videos = multi_modal_data.get("videos")
+         audios = multi_modal_data.get("audios")
+         qwen3_video = bool(videos) and any(cls.__name__ == "Qwen3VLProcessor" for cls in type(self.processor).__mro__)
+-        if qwen3_video:
++        collapse = getattr(self.processor, "collapse_media_blocks", None)
++        if callable(collapse):
++            # Each media block becomes one token. Adjacent images must remain distinct.
++            ids = collapse(input_ids.reshape(-1).tolist())
++            text = self.tokenizer.decode(ids, skip_special_tokens=True)
++            image_id = get_processor_token_id(self.processor, "image")
++            if images and image_id is not None:
++                if self.tokenizer.encode(text, add_special_tokens=False).count(image_id) != len(images):
++                    raise RuntimeError("Image placeholder count changed after decoding media blocks")
++            sequence_input = {"text": [text]}
++        elif qwen3_video:
+             # Qwen3-VL expands each video into timestamped temporal blocks, which
+             # cannot be fed back as separate videos. Only rebuild media features:
+             # use one placeholder per media item and keep the trajectory IDs.
 diff --git a/verl/experimental/agent_loop/single_turn_agent_loop.py b/verl/experimental/agent_loop/single_turn_agent_loop.py
+index 288fd224..4382cdbe 100644
 --- a/verl/experimental/agent_loop/single_turn_agent_loop.py
 +++ b/verl/experimental/agent_loop/single_turn_agent_loop.py
-@@ -97,7 +97,7 @@
+@@ -97,7 +97,7 @@ class SingleTurnAgentLoop(AgentLoopBase):
              response_mask=response_mask[: self.response_length],
              response_logprobs=response_logprobs[: self.response_length] if response_logprobs else None,
              routed_experts=(
@@ -67,27 +34,120 @@ diff --git a/verl/experimental/agent_loop/single_turn_agent_loop.py b/verl/exper
                  if output.routed_experts is not None
                  else None
              ),
-diff --git a/verl/models/mcore/model_forward.py b/verl/models/mcore/model_forward.py
---- a/verl/models/mcore/model_forward.py
-+++ b/verl/models/mcore/model_forward.py
-@@ -112,6 +112,59 @@
-         pieces.append(full)
+diff --git a/verl/trainer/ppo/v1/agent_loop_tq.py b/verl/trainer/ppo/v1/agent_loop_tq.py
+index 47200c11..8719a7c0 100644
+--- a/verl/trainer/ppo/v1/agent_loop_tq.py
++++ b/verl/trainer/ppo/v1/agent_loop_tq.py
+@@ -233,6 +233,10 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
+         # NOTE: agent loop may has multiple outputs, put each output into TransferQueue.
+         keys, fields, tags = [], [], []
+         for i, output in enumerate(outputs):
++            expand = getattr(self.processor, "expand_media_blocks", None)
++            images = (output.multi_modal_data or {}).get("images")
++            if callable(expand) and images:
++                output.prompt_ids = expand(list(output.prompt_ids), images=images)
+             prompts = torch.tensor(output.prompt_ids, dtype=torch.int64)
+             responses = torch.tensor(output.response_ids, dtype=torch.int64)
+             input_ids = torch.cat([prompts, responses], dim=0)
+diff --git a/verl/utils/tokenizer/continuous_token_wiring.py b/verl/utils/tokenizer/continuous_token_wiring.py
+index 2db4fb4e..932c7ac2 100644
+--- a/verl/utils/tokenizer/continuous_token_wiring.py
++++ b/verl/utils/tokenizer/continuous_token_wiring.py
+@@ -36,7 +36,7 @@ from .continuous_token import (
+     QwenVLContinuousTokenBuilder,
+     VLContinuousTokenBuilder,
+ )
+-from .deepseek import DeepSeekV4ContinuousTokenBuilder
++from .deepseek import DeepSeekV4ContinuousTokenBuilder, DeepSeekV4VLContinuousTokenBuilder
+ from .deepseek_v41 import DeepSeekV41ContinuousTokenBuilder, DeepSeekV41VLContinuousTokenBuilder
  
+ logger = logging.getLogger(__name__)
+@@ -74,6 +74,7 @@ class ContinuousTokenModelFamily(str, Enum):
+     GLM4V = "glm4v"
+     DEEPSEEK_VL2 = "deepseekvl2"
+     DEEPSEEKV4 = "deepseekv4"
++    DEEPSEEKV4_VL = "deepseekv4vl"
+     DEEPSEEKV41 = "deepseekv41"
+     DEEPSEEKV41_VL = "deepseekv41vl"
+ 
+@@ -104,6 +105,7 @@ _CONTINUOUS_TOKEN_BUILDER_REGISTRY: dict[ContinuousTokenModelFamily, type[Any]]
+     ContinuousTokenModelFamily.GLM4V: GLM46VContinuousTokenBuilder,
+     ContinuousTokenModelFamily.DEEPSEEK_VL2: DeepSeekVL2ContinuousTokenBuilder,
+     ContinuousTokenModelFamily.DEEPSEEKV4: DeepSeekV4ContinuousTokenBuilder,
++    ContinuousTokenModelFamily.DEEPSEEKV4_VL: DeepSeekV4VLContinuousTokenBuilder,
+     ContinuousTokenModelFamily.DEEPSEEKV41: DeepSeekV41ContinuousTokenBuilder,
+     ContinuousTokenModelFamily.DEEPSEEKV41_VL: DeepSeekV41VLContinuousTokenBuilder,
+ }
+@@ -156,6 +158,7 @@ _TEXT_TO_VL_FAMILY: dict[ContinuousTokenModelFamily, ContinuousTokenModelFamily]
+     ContinuousTokenModelFamily.DEFAULT: ContinuousTokenModelFamily.VL_DEFAULT,
+     ContinuousTokenModelFamily.GEMMA4: ContinuousTokenModelFamily.GEMMA4_VL,
+     ContinuousTokenModelFamily.QWEN35: ContinuousTokenModelFamily.QWEN3_VL,
++    ContinuousTokenModelFamily.DEEPSEEKV4: ContinuousTokenModelFamily.DEEPSEEKV4_VL,
+     ContinuousTokenModelFamily.DEEPSEEKV41: ContinuousTokenModelFamily.DEEPSEEKV41_VL,
+ }
+ 
+diff --git a/verl/utils/tokenizer/deepseek.py b/verl/utils/tokenizer/deepseek.py
+index 740b2318..245444ab 100644
+--- a/verl/utils/tokenizer/deepseek.py
++++ b/verl/utils/tokenizer/deepseek.py
+@@ -34,7 +34,7 @@ from __future__ import annotations
+ import json
+ from typing import Any, Optional
+ 
+-from .continuous_token import ContinuousTokenBuilder, MergeResult, require_token_id
++from .continuous_token import ContinuousTokenBuilder, MergeResult, require_token_id, VLContinuousTokenMixin
+ from .tokenizer import normalize_token_ids
+ 
+ BOS_TOKEN = "<｜begin▁of▁sentence｜>"
+@@ -437,3 +437,14 @@ class DeepSeekV4ContinuousTokenBuilder(ContinuousTokenBuilder):
+             kind="context",
+             inserted_token_ids=inserted_token_ids,
+         )
++
++
++class DeepSeekV4VLContinuousTokenBuilder(VLContinuousTokenMixin, DeepSeekV4ContinuousTokenBuilder):
++    """DeepSeek-V4 vision-language continuous token builder.
++
++    Renders through the multimodal processor (official encoding_dsv4 +
++    image_processor logic) and reuses DeepSeek-V4 turn-boundary merging.
++    Selected automatically when model_type='deepseek_v4' carries a processor.
++    """
++
++    pass
+diff --git a/verl/utils/tokenizer/tokenizer.py b/verl/utils/tokenizer/tokenizer.py
+index cd978f69..0a775b1b 100644
+--- a/verl/utils/tokenizer/tokenizer.py
++++ b/verl/utils/tokenizer/tokenizer.py
+@@ -299,7 +299,7 @@ def hf_processor(name_or_path, **kwargs):
+                 from transformers.models.glm46v import Glm46VModel
+ 
+                 model_class = Glm46VModel
+-            case "MllamaProcessor":
++            case "DeepseekV4VLProcessor" | "DeepseekV4Processor" | "MllamaProcessor":
+                 pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
+             case "MiniMaxVLProcessor" | "MiniMaxM3VLProcessor" if config.model_type == "minimax_m3_vl":
+                 pass  # Text positions are 1D; vision RoPE is applied inside the vision tower.
+diff --git a/verl/workers/engine/megatron/models/model_forward.py b/verl/workers/engine/megatron/models/model_forward.py
+index 44874b42..0576e815 100644
+--- a/verl/workers/engine/megatron/models/model_forward.py
++++ b/verl/workers/engine/megatron/models/model_forward.py
+@@ -16,6 +16,7 @@
+ from typing import Optional
+ 
+ import torch
++from megatron.core import parallel_state as mpu
+ from torch.nested._internal.nested_tensor import NestedTensor
+ 
+ from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model
+@@ -111,6 +112,59 @@ def _build_mtp_loss_mask_nested(response_mask, input_ids_lengths, response_atten
      return torch.nested.nested_tensor(pieces, layout=torch.jagged)
-+
-+
+ 
+ 
 +_DSV4_IMAGE_SENTINEL_BASE = 129257
 +
 +
 +def _build_dsv4_images_from_mm(multi_modal_inputs, ids):
-+    """Rebuild DeepSeek-V4 ``images`` records for DeepSeekV4FlashVisionModel.forward.
-+
-+    verl's megatron path drops the DSV4 vision keys (patches/vit_grid/llm_grid/
-+    perm/types) from multi_modal_inputs, so the model never encodes images and
-+    the image-block embeddings stay zero. Reconstruct per-image records here:
-+    block starts are located from contiguous sentinel-id runs (>=129257) in the
-+    (possibly thd-packed) token ids; image order follows batch-row order.
-+    """
++    """Pair sentinel starts with image ends in the packed THD stream."""
 +    patches = multi_modal_inputs["patches"]
 +    vit_grid = multi_modal_inputs["vit_grid"]
 +    llm_grid = multi_modal_inputs["llm_grid"]
@@ -102,14 +162,21 @@ diff --git a/verl/models/mcore/model_forward.py b/verl/models/mcore/model_forwar
 +    pi = ai = 0
 +    img_idx = 0
 +    for b in range(ids.shape[0]):
-+        sent_pos = (ids[b] >= _DSV4_IMAGE_SENTINEL_BASE).nonzero().flatten().tolist()
-+        runs = []
-+        for p in sent_pos:
-+            if runs and p == runs[-1][1]:
-+                runs[-1][1] = p + 1
-+            else:
-+                runs.append([p, p + 1])
-+        for s, e in runs:
++        # Alignment pads belong to the next image, including after an adjacent END.
++        roles = ids[b] - _DSV4_IMAGE_SENTINEL_BASE
++        visual = (roles >= 0) & (roles <= 4)
++        starts = visual.clone()
++        starts[1:] &= ~visual[:-1] | (roles[:-1] == 4)
++        boundaries = torch.stack((starts, roles == 4), dim=1).nonzero().tolist()
++        start = None
++        for pos, is_end in boundaries:
++            if not is_end:
++                start = pos
++                continue
++            if start is None:
++                continue
++            s, e = start, pos + 1
++            start = None
 +            if img_idx >= len(vit_grid) or e - s < 8:
 +                continue  # stray sentinel-like ids sampled into the response
 +            h, w = (int(x) for x in vit_grid[img_idx])
@@ -127,180 +194,90 @@ diff --git a/verl/models/mcore/model_forward.py b/verl/models/mcore/model_forwar
 +            ai += n_perm
 +            img_idx += 1
 +    return images
- 
- 
++
++
  def gptmodel_forward_model_engine(
-@@ -211,6 +264,8 @@
-         if router_padding_mask is not None:
-             model_kwargs["padding_mask"] = router_padding_mask
+     model,
+     input_ids,
+@@ -133,9 +187,10 @@ def gptmodel_forward_model_engine(
  
-+        if isinstance(multi_modal_inputs, dict) and multi_modal_inputs.get("patches") is not None:
-+            model_kwargs["images"] = _build_dsv4_images_from_mm(multi_modal_inputs, input_ids_rmpad)
-         output_orig = model(
-             input_ids=input_ids_rmpad,
-             attention_mask=attention_mask,
-@@ -308,7 +363,8 @@
-             )
-         else:
-             attention_mask = attention_mask_bshd
+     if data_format != "thd":
+         raise ValueError(f"Only data_format='thd' is supported, got {data_format!r}")
+-    post_process = unwrap_model(model).post_process
 -
-+        if isinstance(multi_modal_inputs, dict) and multi_modal_inputs.get("patches") is not None:
-+            model_kwargs["images"] = _build_dsv4_images_from_mm(multi_modal_inputs, input_ids_bshd)
-         output_orig = model(
-             input_ids=input_ids_bshd,
-             attention_mask=attention_mask,
-diff --git a/verl/models/mcore/util.py b/verl/models/mcore/util.py
---- a/verl/models/mcore/util.py
-+++ b/verl/models/mcore/util.py
-@@ -857,6 +857,16 @@
-     verl's ``(bsz, 4, j)`` text/t/h/w positions repacked to Bridge's ``(3, 1, T)`` t/h/w in the same
-     row layout; other VLMs get dense BSHD inputs that the model repacks itself.
-     """
-+    from verl.utils.megatron_utils import unwrap_model
-+
+-    quant_align_size = get_thd_quant_align_size(unwrap_model(model).config)
 +    inner = unwrap_model(model)
-+    if (type(inner).__name__ == "DeepSeekV4FlashVisionModel"
-+            and type(inner).__module__.startswith("mindspeed_bridge.")
-+            and mpu.get_context_parallel_world_size() == 1):
-+        # DSv4 uses logical positions from packed document boundaries and
-+        # builds image starts from the IDs passed in the exact same layout.
-+        return input_ids_rmpad, None, None
-+
-     if accepts_packed_thd_vlm_inputs(model) and is_mrope_position_ids(position_ids):
-         mrope_nested = torch.nested.nested_tensor_from_jagged(
-             position_ids.values()[1:].transpose(0, 1).contiguous(), offsets=input_ids.offsets()
-diff --git a/verl/trainer/ppo/v1/agent_loop_tq.py b/verl/trainer/ppo/v1/agent_loop_tq.py
---- a/verl/trainer/ppo/v1/agent_loop_tq.py
-+++ b/verl/trainer/ppo/v1/agent_loop_tq.py
-@@ -186,6 +186,17 @@
-         # - index: index of agent loop output
-         keys, fields, tags = [], [], []
-         for i, output in enumerate(outputs):
-+            # DSv4 Vision — expand collapsed media placeholders into full
-+            # sentinel blocks before writing to TransferQueue. The serve expands internally
-+            # at request time; the training-side forward locates image blocks as contiguous
-+            # sentinel runs in input_ids, so without this the actor forward drops images.
-+            prompt_ids = list(output.prompt_ids)
-+            _expand_media = getattr(self.processor, "expand_media_blocks", None)
-+            _mm_images = (output.multi_modal_data or {}).get("images")
-+            if callable(_expand_media):
-+                if _mm_images:
-+                    prompt_ids = _expand_media(prompt_ids, images=_mm_images)
-+                    output.prompt_ids = prompt_ids
-             prompts = torch.tensor(output.prompt_ids, dtype=torch.int64)
-             responses = torch.tensor(output.response_ids, dtype=torch.int64)
-             input_ids = torch.cat([prompts, responses], dim=0)
-diff --git a/verl/utils/megatron/tensor_parallel.py b/verl/utils/megatron/tensor_parallel.py
---- a/verl/utils/megatron/tensor_parallel.py
-+++ b/verl/utils/megatron/tensor_parallel.py
-@@ -16,6 +16,7 @@
- Utilities for using tensor_parallel in megatron
- """
++    post_process = inner.post_process
++    config = inner.config
++    quant_align_size = get_thd_quant_align_size(config)
  
-+import os
- from typing import TYPE_CHECKING
- 
- import torch
-@@ -207,6 +208,14 @@
-     """TODO(zhangchi.usc1992): We may change the implementation later"""
-     from megatron.core import tensor_parallel
- 
-+    if os.environ.get("DSV4_FP32_LOGPROBS", "0") == "1":
-+        # serve 侧 log_softmax 在 fp32 计算；对齐训练侧 logsumexp 精度，消除系统性偏置。
-+        # BF16 inputs are promoted to FP32; already-FP32 inputs are not copied.
-+        logits = logits.float()
-+    if os.environ.get("DSV4_ALIGN_LOGSOFTMAX") == "1" and mpu.get_tensor_model_parallel_world_size() == 1:
-+        from verl.utils.torch_functional import logprobs_from_logits_naive
-+
-+        return logprobs_from_logits_naive(logits.float(), labels)
-     return -tensor_parallel.vocab_parallel_cross_entropy(vocab_parallel_logits=logits, target=labels)
- 
- 
-diff --git a/verl/utils/tokenizer/continuous_token_wiring.py b/verl/utils/tokenizer/continuous_token_wiring.py
---- a/verl/utils/tokenizer/continuous_token_wiring.py
-+++ b/verl/utils/tokenizer/continuous_token_wiring.py
-@@ -36,7 +36,7 @@
-     QwenVLContinuousTokenBuilder,
-     VLContinuousTokenBuilder,
- )
--from .deepseek import DeepSeekV4ContinuousTokenBuilder
-+from .deepseek import DeepSeekV4ContinuousTokenBuilder, DeepSeekV4VLContinuousTokenBuilder
- 
- logger = logging.getLogger(__name__)
- 
-@@ -73,6 +73,7 @@
-     GLM4V = "glm4v"
-     DEEPSEEK_VL2 = "deepseekvl2"
-     DEEPSEEKV4 = "deepseekv4"
-+    DEEPSEEKV4_VL = "deepseekv4vl"
- 
- 
- _CONTINUOUS_TOKEN_BUILDER_REGISTRY: dict[ContinuousTokenModelFamily, type[Any]] = {
-@@ -101,6 +102,7 @@
-     ContinuousTokenModelFamily.GLM4V: GLM46VContinuousTokenBuilder,
-     ContinuousTokenModelFamily.DEEPSEEK_VL2: DeepSeekVL2ContinuousTokenBuilder,
-     ContinuousTokenModelFamily.DEEPSEEKV4: DeepSeekV4ContinuousTokenBuilder,
-+    ContinuousTokenModelFamily.DEEPSEEKV4_VL: DeepSeekV4VLContinuousTokenBuilder,
- }
- 
- CONTINUOUS_TOKEN_BUILDER_FAMILIES = tuple(family.value for family in _CONTINUOUS_TOKEN_BUILDER_REGISTRY)
-@@ -150,6 +152,7 @@
-     ContinuousTokenModelFamily.DEFAULT: ContinuousTokenModelFamily.VL_DEFAULT,
-     ContinuousTokenModelFamily.GEMMA4: ContinuousTokenModelFamily.GEMMA4_VL,
-     ContinuousTokenModelFamily.QWEN35: ContinuousTokenModelFamily.QWEN3_VL,
-+    ContinuousTokenModelFamily.DEEPSEEKV4: ContinuousTokenModelFamily.DEEPSEEKV4_VL,
- }
- 
- 
-diff --git a/verl/utils/tokenizer/deepseek.py b/verl/utils/tokenizer/deepseek.py
---- a/verl/utils/tokenizer/deepseek.py
-+++ b/verl/utils/tokenizer/deepseek.py
-@@ -34,7 +34,7 @@
- import json
- from typing import Any, Optional
- 
--from .continuous_token import ContinuousTokenBuilder, MergeResult, require_token_id
-+from .continuous_token import ContinuousTokenBuilder, MergeResult, require_token_id, VLContinuousTokenMixin
- from .tokenizer import normalize_token_ids
- 
- BOS_TOKEN = "<｜begin▁of▁sentence｜>"
-@@ -437,3 +437,14 @@
-             kind="context",
-             inserted_token_ids=inserted_token_ids,
+     model_kwargs = {}
+     if "pixel_values" in multi_modal_inputs:
+@@ -150,6 +205,10 @@ def gptmodel_forward_model_engine(
+     batch_size = input_ids.shape[0]
+     attention_mask = None
+     thd_kwargs = dict(
++        # Match router replay and the fused path for short CSA microbatches.
++        min_local_rows=(
++            config.csa_window_size if getattr(config, "experimental_attention_variant", None) == "dsv4_hybrid" else None
++        ),
+         quant_align_size=quant_align_size,
+         local_cp_size=local_cp_size,
+         pad_to_length_bucket=pad_to_length_bucket,
+@@ -160,7 +219,14 @@ def gptmodel_forward_model_engine(
+     input_ids_rmpad, packed_seq_params, position_ids_rmpad = preprocess_thd_engine(
+         input_ids, pre_process=True, **thd_kwargs
+     )
+-    if vision_model:
++    if (
++        vision_model
++        and type(inner).__name__ == "DeepSeekV4FlashVisionModel"
++        and type(inner).__module__.startswith("mindspeed_bridge.")
++        and mpu.get_context_parallel_world_size() == 1
++    ):
++        position_ids_rmpad = None
++    elif vision_model:
+         input_ids_rmpad, attention_mask, position_ids_rmpad = preprocess_vlm_thd_engine(
+             model, input_ids, input_ids_rmpad, packed_seq_params, position_ids, pad_token_id, **thd_kwargs
          )
-+
-+
-+class DeepSeekV4VLContinuousTokenBuilder(VLContinuousTokenMixin, DeepSeekV4ContinuousTokenBuilder):
-+    """DeepSeek-V4 vision-language continuous token builder.
-+
-+    Renders through the multimodal processor (official encoding_dsv4 +
-+    image_processor logic) and reuses DeepSeek-V4 turn-boundary merging.
-+    Selected automatically when model_type='deepseek_v4' carries a processor.
-+    """
-+
-+    pass
-diff --git a/verl/utils/tokenizer/tokenizer.py b/verl/utils/tokenizer/tokenizer.py
---- a/verl/utils/tokenizer/tokenizer.py
-+++ b/verl/utils/tokenizer/tokenizer.py
-@@ -228,10 +228,14 @@
-                 model_class = Glm46VModel
-             case "MllamaProcessor":
-                 pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
-+            case "DeepseekV4VLProcessor":
-+                pass  # The DSv4 processor supplies its media token layout.
-             case "Gemma4Processor":
-                 # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
-                 # per-image-token check (which Qwen's processor lacks).
-                 processor.validate_inputs = lambda *args, **kwargs: None
-+            case "DeepseekV4Processor":
-+                pass
-             case _:
-                 raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
+@@ -187,10 +253,7 @@ def gptmodel_forward_model_engine(
+                 v,
+                 pre_process=True,
+                 need_roll=True,
+-                quant_align_size=quant_align_size,
+-                local_cp_size=local_cp_size,
+-                pad_to_length_bucket=pad_to_length_bucket,
+-                cp_layout=cp_layout,
++                **thd_kwargs,
+             )[0]
  
+         model_kwargs["labels"] = args["label"].contiguous()
+@@ -204,6 +267,8 @@ def gptmodel_forward_model_engine(
+     if router_padding_mask is not None:
+         model_kwargs["padding_mask"] = router_padding_mask
+ 
++    if multi_modal_inputs.get("patches") is not None:
++        model_kwargs["images"] = _build_dsv4_images_from_mm(multi_modal_inputs, input_ids_rmpad)
+     output_orig = model(
+         input_ids=input_ids_rmpad,
+         attention_mask=attention_mask,
+@@ -218,10 +283,7 @@ def gptmodel_forward_model_engine(
+                 v,
+                 pre_process=True,
+                 need_roll=(k == "label"),
+-                quant_align_size=quant_align_size,
+-                local_cp_size=local_cp_size,
+-                pad_to_length_bucket=pad_to_length_bucket,
+-                cp_layout=cp_layout,
++                **thd_kwargs,
+             )[0]
+             for k, v in logits_processor_args.items()
+         }
 diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/engine/megatron/transformer_impl.py
+index 64e83c49..28a2bb59 100644
 --- a/verl/workers/engine/megatron/transformer_impl.py
 +++ b/verl/workers/engine/megatron/transformer_impl.py
-@@ -162,6 +162,16 @@
+@@ -167,6 +167,16 @@ def _attach_dcp_recorded_routes(losses_reduced: list[dict], layers_topk_idx: tor
          )
  
  
@@ -317,16 +294,16 @@ diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/eng
  class MegatronEngine(BaseEngine):
      # mcore keeps model-parallel-local params resident and moves large host
      # buffers every step; pinning the whole delta snapshot set on top of that
-@@ -336,6 +346,8 @@
+@@ -348,6 +358,8 @@ class MegatronEngine(BaseEngine):
                  }
              )
          self.provider = None
-+        if os.environ.get("DSV4_VISION_BRIDGE", "0") == "1":
++        if os.environ.get("DSV4_VISION_BRIDGE") == "1":
 +            _enable_dsv4_vision_bridge()
-         from verl.models.mcore.bridge import AutoBridge
+         from verl.workers.engine.megatron.models.bridge import AutoBridge
  
          # Use Megatron-Bridge to convert HF config to Megatron config
-@@ -1484,7 +1496,10 @@
+@@ -1499,7 +1511,10 @@ class MegatronEngineWithLMHead(MegatronEngine):
                  multi_modal_inputs,
                  logits_processor=logits_processor,
                  logits_processor_args=logits_processor_args,
@@ -338,10 +315,38 @@ diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/eng
                  pad_token_id=self.model_config.tokenizer.pad_token_id,
                  data_format=data_format,
                  mtp_enable_train=self.model_config.mtp.enable and self.model_config.mtp.enable_train,
-diff --git a/verl/workers/rollout/vllm_rollout/vllm_async_server.py b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
---- a/verl/workers/rollout/vllm_rollout/vllm_async_server.py
-+++ b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
-@@ -1407,23 +1407,12 @@
+diff --git a/verl/workers/engine/megatron/utils/tensor_parallel.py b/verl/workers/engine/megatron/utils/tensor_parallel.py
+index dc7a3f81..d79cfefe 100644
+--- a/verl/workers/engine/megatron/utils/tensor_parallel.py
++++ b/verl/workers/engine/megatron/utils/tensor_parallel.py
+@@ -16,6 +16,7 @@
+ Utilities for using tensor_parallel in megatron
+ """
+ 
++import os
+ from typing import TYPE_CHECKING
+ 
+ import torch
+@@ -207,6 +208,14 @@ def vocab_parallel_log_probs_from_logits(logits, labels):
+     """TODO(zhangchi.usc1992): We may change the implementation later"""
+     from megatron.core import tensor_parallel
+ 
++    if os.environ.get("DSV4_FP32_LOGPROBS", "0") == "1":
++        # serve 侧 log_softmax 在 fp32 计算；对齐训练侧 logsumexp 精度，消除系统性偏置。
++        # BF16 inputs are promoted to FP32; already-FP32 inputs are not copied.
++        logits = logits.float()
++    if os.environ.get("DSV4_ALIGN_LOGSOFTMAX") == "1" and mpu.get_tensor_model_parallel_world_size() == 1:
++        from verl.utils.tensor.torch_functional import logprobs_from_logits_naive
++
++        return logprobs_from_logits_naive(logits.float(), labels)
+     return -tensor_parallel.vocab_parallel_cross_entropy(vocab_parallel_logits=logits, target=labels)
+ 
+ 
+diff --git a/verl/workers/rollout/vllm/vllm_async_server.py b/verl/workers/rollout/vllm/vllm_async_server.py
+index 673d5e99..63a68f10 100644
+--- a/verl/workers/rollout/vllm/vllm_async_server.py
++++ b/verl/workers/rollout/vllm/vllm_async_server.py
+@@ -1499,23 +1499,12 @@ class vLLMHttpServer(BaseRolloutHttpServer):
              return {"aborted": False, "request_id": request_id}
  
          try:
