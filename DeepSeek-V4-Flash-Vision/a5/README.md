@@ -8,7 +8,7 @@
 
 ## 1. 准备源码和运行环境
 
-V7.1 将 veRL 升级至 0.11.0.dev（8cbf2fe2），补丁 +290/-33。复用 veRL d1ad280f 的 Ascend 专家暂存实现，避免 BF16 Vision 跨桶缓存。Ray worker 的 PYTHONPATH 需包含实际 HF_MODULES_CACHE 目录。单机与四机 NPU 验收均待完成。下文历史数据不代表 V7。见[验证结果](#验证)和[补丁维护](#补丁维护)。
+V7.2 将 veRL 固定至 0.11.0.dev（d1ad280f），补丁 +136/-33。直接使用此版本原生 Ascend 专家重载路径。Ray worker 的 PYTHONPATH 需包含实际 HF_MODULES_CACHE 目录。单机与四机 NPU 验收均待完成。下文历史数据不代表 V7.2。见[验证结果](#验证)和[补丁维护](#补丁维护)。
 
 ### 训练和推理版本
 
@@ -23,7 +23,7 @@ V7.1 将 veRL 升级至 0.11.0.dev（8cbf2fe2），补丁 +290/-33。复用 veRL
 
 | 组件 | 基础提交 | 按顺序应用的源码补丁 |
 | --- | --- | --- |
-| verl | [`8cbf2fe2`](https://github.com/verl-project/verl/commit/8cbf2fe24c5eaf359170a88ca4c6ef715411b9d3) | [verl-dsv4-vision-a5.patch](../patch/verl-dsv4-vision-a5.patch) |
+| verl | [`d1ad280f`](https://github.com/verl-project/verl/commit/d1ad280f6d477b11bfc9c804e1dff70186b5f3f0) | [verl-dsv4-vision-a5.patch](../patch/verl-dsv4-vision-a5.patch) |
 | MindSpeed-Bridge | [`626fd922`](https://gitcode.com/Ascend/MindSpeed-Bridge/commit/626fd9220ad09e51babcd2f3b1306af394f3fed1) | [MindSpeed-Bridge.patch](../patch/MindSpeed-Bridge.patch) |
 | Megatron-Bridge | [`fcbb6031`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/commit/fcbb6031103d0ca845c1a54d4fee55ecfcca17b6) | [Megatron-Bridge.patch](../patch/Megatron-Bridge.patch) |
 | Megatron-LM | [`ba7b5ebc`](https://github.com/NVIDIA/Megatron-LM/commit/ba7b5ebce12af60627a80985792a1449ce45f46c) | [Megatron-LM.patch](../patch/Megatron-LM.patch) |
