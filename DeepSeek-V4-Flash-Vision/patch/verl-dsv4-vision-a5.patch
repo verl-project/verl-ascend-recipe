@@ -342,6 +342,177 @@ index dc7a3f81..d79cfefe 100644
      return -tensor_parallel.vocab_parallel_cross_entropy(vocab_parallel_logits=logits, target=labels)
  
  
+diff --git a/verl/workers/rollout/vllm/patch/reload_patch.py b/verl/workers/rollout/vllm/patch/reload_patch.py
+new file mode 100644
+index 00000000..458fe334
+--- /dev/null
++++ b/verl/workers/rollout/vllm/patch/reload_patch.py
+@@ -0,0 +1,133 @@
++# Copyright 2025 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""BF16 Ascend expert staging from veRL d1ad280f before #9439."""
++
++from collections.abc import Iterable
++from contextlib import ExitStack, contextmanager
++from unittest.mock import patch
++
++import torch
++
++@contextmanager
++def _stage_expert_layer(layer, metadata):
++    """Expose checkpoint-shaped views of the live expert weights for vLLM's bucket loads.
++
++    Keep the views installed through the final bucket so Ascend's post-processor
++    receives the checkpoint layout it expects when it rebuilds the inference layout.
++    """
++    from vllm.model_executor.model_loader.reload.sanitize import restore_layer_refs
++
++    live_weights = {}
++
++    def restore():
++        for name, live in live_weights.items():
++            setattr(layer, name, live)
++
++    process = layer.quant_method.process_weights_after_loading
++    folded = False
++
++    def process_and_fold(module):
++        """Run Ascend's layout conversion, then return the result to the live parameters.
++
++        The conversion can allocate new storage. Copy its output back when needed
++        so captured inference graphs read the updated weights at their original addresses.
++        """
++        nonlocal folded
++        process(module)
++        if module is not layer:
++            return
++        for name, live in live_weights.items():
++            processed = getattr(layer, name)
++            if live.shape != processed.shape or live.dtype != processed.dtype:
++                raise RuntimeError(f"{type(layer).__name__}.{name} changed layout during weight reload")
++            if live.data_ptr() != processed.data_ptr():
++                live.data.copy_(processed)
++            elif live.stride() != processed.stride():
++                # A transpose can share the address while interpreting the bytes
++                # differently. Clone before copying to avoid overlapping writes.
++                live.data.copy_(processed.clone())
++        restore()
++        folded = True
++
++    try:
++        for name, layout in metadata.items():
++            live = layer._parameters[name]
++            data = live.detach()
++            # Ascend transposes both expert projections even when their last two dimensions are equal.
++            square_ascend_expert = (
++                data.ndim == 3 and data.shape[1] == data.shape[2] and process.__module__.startswith("vllm_ascend.")
++            )
++            if data.shape == layout.shape and data.dtype == layout.dtype and not square_ascend_expert:
++                continue
++            if data.ndim != 3 or data.transpose(1, 2).shape != layout.shape or data.dtype != layout.dtype:
++                raise RuntimeError(f"Unexpected Ascend expert layout for {type(layer).__name__}.{name}")
++            # Bucket loads overwrite these bytes in checkpoint order. For a
++            # contiguous live tensor, use a contiguous view rather than a
++            # transposed alias (which can cause an overlapping square transpose).
++            # A non-contiguous transposed live tensor cannot be viewed into the
++            # checkpoint shape; transpose it back and ensure contiguous staging.
++            staging_data = data.view(layout.shape) if data.is_contiguous() else data.transpose(1, 2).contiguous()
++            staged = torch.nn.Parameter(staging_data, requires_grad=False)
++            staged.__class__ = type(layout)
++            staged.__dict__.update(layout.__dict__)
++            restore_layer_refs(staged, layer)
++            if hasattr(live, "weight_loader"):
++                staged.weight_loader = live.weight_loader
++            live_weights[name] = live
++            setattr(layer, name, staged)
++
++        if live_weights:
++            # Fold each layer immediately so replacement tensors can be freed before
++            # processing the next layer. Keep graph-captured parameters.
++            with patch.object(layer.quant_method, "process_weights_after_loading", process_and_fold):
++                yield
++                if not folded:
++                    raise RuntimeError(f"{type(layer).__name__} skipped expert post-processing during weight reload")
++        else:
++            yield
++    finally:
++        restore()
++
++
++@contextmanager
++def ascend_moe_reload(models: Iterable[torch.nn.Module]):
++    """Stage transposed Ascend experts across bucket loads and one post-processing pass."""
++    try:
++        from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
++        from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
++    except ImportError:
++        # Older releases predate checkpoint-layout metadata and used the ordinary loader.
++        yield
++        return
++
++    with ExitStack() as stack:
++        seen = set()
++        for model in models:
++            for layer in model.modules():
++                if layer in seen or not isinstance(getattr(layer, "quant_method", None), UnquantizedFusedMoEMethod):
++                    continue
++                seen.add(layer)
++                info = LAYERWISE_INFO.get(layer)
++                if info is None:
++                    continue
++                params, _ = info.restore_metadata
++                # Only dense expert parameters with a recorded checkpoint layout need staging.
++                layouts = {
++                    name: params[name]
++                    for name in ("w13_weight", "w2_weight")
++                    if name in params and layer._parameters.get(name) is not None
++                }
++                if layouts:
++                    stack.enter_context(_stage_expert_layer(layer, layouts))
++        yield
+diff --git a/verl/workers/rollout/vllm/utils/vllm_utils.py b/verl/workers/rollout/vllm/utils/vllm_utils.py
+index 1f35e504..8913e257 100644
+--- a/verl/workers/rollout/vllm/utils/vllm_utils.py
++++ b/verl/workers/rollout/vllm/utils/vllm_utils.py
+@@ -315,6 +315,27 @@ class vLLMColocateWorkerExtension:
+         device = self._ensure_device()
+         models = tuple(self._iter_all_models_with_config())
+         with set_current_vllm_config(self.model_runner.vllm_config):
++            # Keep the V4 Vision BF16 IPC path bounded when EP shards arrive out of layer order.
++            if (
++                is_npu_available
++                and os.getenv("DSV4_VISION_BRIDGE") == "1"
++                and len(models) == 1
++                and not is_quantized_model(self.model_runner.vllm_config)
++            ):
++                from vllm.model_executor.model_loader.reload.direct import direct_reload_enabled
++
++                if not direct_reload_enabled():
++                    from vllm.model_executor.model_loader.utils import process_weights_after_loading
++
++                    from verl.workers.rollout.vllm.patch.reload_patch import ascend_moe_reload
++
++                    model, model_config = models[0]
++                    patch_vllm_moe_model_weight_loader(model)
++                    with ascend_moe_reload((model,)):
++                        yield False  # Each IPC bucket is consumed synchronously.
++                        process_weights_after_loading(model, model_config, device)
++                    return
++
+             reload_context = self._native_weight_reload(models, device)
+             if is_npu_available:
+                 reload_context = ascend_weight_reload(self.model_runner, models, reload_context)
 diff --git a/verl/workers/rollout/vllm/vllm_async_server.py b/verl/workers/rollout/vllm/vllm_async_server.py
 index 673d5e99..63a68f10 100644
 --- a/verl/workers/rollout/vllm/vllm_async_server.py
