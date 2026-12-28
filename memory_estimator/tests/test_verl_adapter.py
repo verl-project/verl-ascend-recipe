@@ -10,8 +10,8 @@ from memory_estimator.adapters.verl.observe import ObserverConfig, WorkerObserve
 from memory_estimator.adapters.verl.source import scan_source
 from memory_estimator.adapters.verl.storage import replay_storage
 from memory_estimator.adapters.verl.tuning import fit_residuals, search_native
-from memory_estimator.config import read_config_mapping
-from memory_estimator.layout import group_layouts
+from memory_estimator.core.config import read_config_mapping
+from memory_estimator.core.tensor import group_layouts
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 

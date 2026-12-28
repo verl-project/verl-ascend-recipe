@@ -3,10 +3,10 @@ from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 
-from memory_estimator import MemoryEstimator
-from memory_estimator.layout import inventory
-from memory_estimator.rl import RLMemoryEstimator, load_rl_config
+from memory_estimator.models.layers import inventory
+from memory_estimator.rl.config import load_rl_config
 from memory_estimator.rl.estimator import (
+    RLMemoryEstimator,
     complement,
     forward_intervals,
     merge,
@@ -14,6 +14,7 @@ from memory_estimator.rl.estimator import (
 )
 from memory_estimator.rl.workflow import schedule
 from memory_estimator.rollout.estimator import estimate_rollout_rank
+from memory_estimator.training.estimator import MemoryEstimator
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 

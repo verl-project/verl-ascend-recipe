@@ -6,7 +6,8 @@ from pathlib import Path
 from ..core.config import GIB, read_config_mapping
 from ..utils.calibration import apply_rl_calibration, fit_rl_calibration, validate_rl_calibration
 from ..utils.profiler.verl_trace import load_trace_measurements
-from . import RLMemoryEstimator, load_rl_config
+from .config import load_rl_config
+from .estimator import RLMemoryEstimator
 from .strategy import search_splits
 
 

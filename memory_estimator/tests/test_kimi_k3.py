@@ -9,7 +9,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from memory_estimator import estimate_from_config
-from memory_estimator.config import GIB
+from memory_estimator.core.config import GIB
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE = ROOT / "memory_estimator" / "examples" / "kimi_k3"

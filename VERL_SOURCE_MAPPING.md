@@ -58,7 +58,29 @@ python3 -m memory_estimator.adapters.verl \
 
 例如，要了解参数预取是否增加了显存峰值，可以从 FSDP Turbo 的 `FSDPParamGroup.unshard`、`wait_for_unshard` 和 `post_backward` 看起。专家分片和路由分别可以查看 `expert_fully_shard_modules` 和 `chunkmoe_experts_forward_fn`。启用上下文并行时，还可以查看 `kv_all_gather_forward_reduce_scatter_backward` 以及 GLM、DeepSeek V4 各自的注意力实现。
 
-即使找到了函数定义，`memory.stages` 中相应阶段的 `confidence` 仍为 `UNVERIFIED`。以预取为例，只有把同一张卡上的通信记录和显存分配记录放在一起，才能判断下一层的参数到达时，上一层的存储是否已经释放。如何将这些记录与估算结果对照，见[集成说明](INTEGRATION_DESIGN.md)。
+即使找到了函数定义，`memory.stages` 中相应阶段的 `confidence` 仍为 `UNVERIFIED`。以预取为例，只有把同一张卡上的通信记录和显存分配记录放在一起，才能判断下一层的参数到达时，上一层的存储是否已经释放。
+
+## 四、怎样判断两个缓冲区是否同时占用显存？
+
+假设上一层的计算已经结束，下一层的参数也已开始预取。上一层最后一个张量视图消失后，通信流可能仍在使用它的底层存储。要判断两层的显存是否重叠，需要知道这块存储何时可以再次分配。
+
+在实际执行计算的 Worker 中，用 [WorkerObserver](memory_estimator/adapters/verl/observe.py) 的 `call` 或 `acall` 包裹待测操作。采样默认关闭。启用 `ObserverConfig(enabled=True)` 后，`read_counters` 在操作前后读取计数，`sink` 接收记录。将同一次运行的记录保存为 JSON 数组，在第三节的命令中按需加入以下参数。
+
+| 参数 | 如何核对 |
+| --- | --- |
+| `--observations observations.json` | 按训练步、阶段和设备查找 Worker 的记录。只有在采样窗口内独占峰值计数器、重置计数并完成设备同步后，才可设置 `allocator_window_exclusive=true` 并用 `after.peak_allocated_bytes` 做校准。 |
+| `--events events.json` | 用 `dependencies` 记录跨流依赖。同一设备、同一条流上的操作按输入顺序执行。不同流上的操作可能重叠。 |
+| `--storage-events storage.json` | 按时间顺序记录分配、视图绑定和解绑、请求释放、可复用五类事件。多个视图共享的底层存储只统计一次。 |
+
+例如，第一块缓冲区占 100 MiB。收到 `free_requested` 后、变为 `reusable` 前，若又分配了 30 MiB，峰值就达到 130 MiB。反过来，若第一块已经可以复用，峰值仍为 100 MiB。可以在报告的 `storage_lifetimes` 中核对这两个时刻。仅枚举 Worker 持有的张量，还可能漏掉算子内部的临时分配。
+
+## 五、怎样用实测数据比较候选配置？
+
+在第三节的部署文件中填写 [performance_rates](memory_estimator/adapters/verl/performance.py)，可以估算采样、参数更新和权重同步的耗时。用 `us_per_tick` 给出一个时间刻度对应的微秒数，训练速度用 `actor_tokens_per_second_per_rank`，预填充和解码速度分别用 `prefill_tokens_per_second_per_replica` 和 `decode_tokens_per_second_per_replica`。单卡权重传输速率 `weight_transfer_bytes_per_second_per_rank` 要覆盖导出、传输和加载。已知某个阶段的实际用时，可以换算成时间刻度后用 `stage_durations` 覆盖。
+
+若要比较几组训练参数，在同一条命令中加上 `--search search.json`。用 `grid` 列出[允许调整的字段](memory_estimator/adapters/verl/tuning.py)及候选值，`max_candidates` 限制尝试的组合数。没有时间刻度与实测用时的换算关系时，只按容量和显存比较。
+
+同一阶段的估算值如果总比实测值低，可以在部署文件中用 `calibration_profile` 标记硬件、软件版本和并行配置。在搜索文件的 `residual_samples` 中记录 `profile`、`stage`、`predicted_allocated_bytes` 和 `measured_allocated_bytes`。程序取同组同阶段实测值减去估算值的中位数作为修正量，并用修正前后较高的峰值判断容量。评估误差时应另取一批未参与校准的数据。
 
 ### 版本说明
 

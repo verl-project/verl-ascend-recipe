@@ -51,7 +51,8 @@ $$
 ```python
 from dataclasses import replace
 
-from memory_estimator.rl import RLMemoryEstimator, load_rl_config
+from memory_estimator.rl.config import load_rl_config
+from memory_estimator.rl.estimator import RLMemoryEstimator
 
 cfg = load_rl_config("examples/rl_grpo_colocated.json")
 for mode in ("budget", "demand"):
@@ -170,9 +171,9 @@ python3 -m memory_estimator examples/moe.json --compare \
 同样是 16 张卡，普通参数和路由专家可以采用不同的切分方式。下面先计算当前配置的峰值，再分别改变普通参数的分片数、专家参数的分片数和上下文并行度。
 
 ```python
-from memory_estimator import MemoryEstimator, load_config
-from memory_estimator.config import GIB
-from memory_estimator.search import search_strategies
+from memory_estimator.core.config import GIB, load_config
+from memory_estimator.training.estimator import MemoryEstimator
+from memory_estimator.utils.search import search_strategies
 
 cfg = load_config("examples/moe.json")
 report = MemoryEstimator(cfg).estimate()
@@ -225,13 +226,15 @@ python3 -m memory_estimator.adapters.verl \
   --output verl_execution_report.json
 ```
 
-要在本地源码中查找每个阶段的调用位置，可以再传入 `--source` 和 `--turbo-source`。[源码对照](VERL_SOURCE_MAPPING.md)以权重同步为例，说明如何从报告找到具体的函数，再确认一个缓冲区什么时候可以释放。已有 Worker 观测记录、事件依赖或存储分配记录时，可按[集成说明](INTEGRATION_DESIGN.md)读入。以往测试覆盖的场景见[验证报告](VALIDATION_REPORT.md)。
+加上 `--source` 和 `--turbo-source`，可以在本地源码中查找各阶段对应的函数。[源码对照](VERL_SOURCE_MAPPING.md)以权重同步为例，说明怎样结合 Worker 的采样记录和存储的分配、释放时间，判断两个缓冲区是否同时占用显存。
+
+以 [Qwen3-30B-A3B 的两次 GRPO 运行](examples/validation/qwen3_30b_a3b_ascend_grpo.json)为例，两次都使用 16 张 Ascend 910，回答长度上限分别为 256 和 384。第一次运行的第 1 步中，0 号卡上 Actor 更新时记录的 `allocated_bytes` 约为 21.36 GiB。同一张卡在整次运行中采到的物理显存峰值为 33,689 MiB。这两个数覆盖的时间段和统计范围都不同，不能直接用它们的差值衡量估算误差。
 
 ### 在一张卡上测量一次参数更新
 
 在已经初始化设备的训练进程中，[measure_peak()](memory_estimator/utils/profiler/npu_memory_profiler.py) 会先同步设备并重置峰值计数器，执行传入的训练步骤，再同步一次，返回训练结果和峰值。采样期间要避免其他任务重置同一组计数器。
 
-对照独立训练报告时，先确认模型、微批、训练步和 rank 相同。将 `measure_peak(backend, workload, device=...)` 返回的第二项传给 `memory_estimator.adapters.compare_measurement(report, **snapshot)`，就可以比较估算值和实测值。若从文件读取，使用 [load_snapshot()](memory_estimator/utils/profiler/snapshot_parser.py) 载入包含 `allocated_bytes` 的 JSON，还可以提供 `reserved_bytes` 和 `device_bytes`。这三项分别对应已分配的空间、分配器保留的空间和整卡用量。
+对照独立训练报告时，先确认模型、微批、训练步和 rank 相同。将 `measure_peak(backend, workload, device=...)` 返回的第二项传给 `memory_estimator.utils.calibration.compare_measurement(report, **snapshot)`，就可以比较估算值和实测值。若从文件读取，使用 [load_snapshot()](memory_estimator/utils/profiler/snapshot_parser.py) 载入包含 `allocated_bytes` 的 JSON，还可以提供 `reserved_bytes` 和 `device_bytes`。这三项分别对应已分配的空间、分配器保留的空间和整卡用量。
 
 ### 记录一次权重同步
 
@@ -292,7 +295,7 @@ python3 -m memory_estimator.rl examples/rl_mopd_agent_async.json \
 
 同样，在比较两种训练配置时，可以先用估算器找出造成差异的几项开销，再到设备上检查这些数据是否确实同时存在。下面几类假设对结果的影响较大。
 
-**模型结构与分片方式。** 通用训练示例按解码器、SwiGLU 和逐层注意力的形状统计参数，共享的词嵌入权重只算一次。`memory_estimator.adapters.from_hf_config()` 可以从常见的 Hugging Face 配置提取这些参数。模型特有的短卷积、归一化、共享专家和视觉模块需要另行核对。通用模型将张量分成向上取整的连续块，实际训练时还要对照本地分片的形状、补齐方式和专家路由分布。`expert_imbalance` 只描述最忙的接收方比平均负载高出多少。
+**模型结构与分片方式。** 通用训练示例按解码器、SwiGLU 和逐层注意力的形状统计参数，共享的词嵌入权重只算一次。`memory_estimator.adapters.hf_model_parser.from_hf_config()` 可以从常见的 Hugging Face 配置提取这些参数。模型特有的短卷积、归一化、共享专家和视觉模块需要另行核对。通用模型将张量分成向上取整的连续块，实际训练时还要对照本地分片的形状、补齐方式和专家路由分布。`expert_imbalance` 只描述最忙的接收方比平均负载高出多少。
 
 **计算与通信重叠的时间。** 通用训练调度器按相对顺序安排预取、计算和梯度归约，预取深度为 0 时仍会考虑提前一组收集参数的情况。`custom` 还会根据同一层内各组参数是否共用钩子，决定何时复用通信缓冲区。通用模型将通信输出、展开的权重和梯度等分别计入。如果实际实现复用了同一块存储，估算结果可能偏高。反过来，异步通信尚未结束、缓冲区推迟释放，也可能使实测峰值更高。
 
@@ -306,17 +309,14 @@ python3 -m memory_estimator.rl examples/rl_mopd_agent_async.json \
 
 代码按 [RFC #260](https://github.com/verl-project/verl-ascend-recipe/issues/260) 组织。通用示例在 [examples/](examples/)，K3 的模型配置和启动脚本在 [memory_estimator/examples/kimi_k3/](memory_estimator/examples/kimi_k3/)。从一组训练参数到分阶段报告的计算过程，见 [K3 代码结构](memory_estimator/README.md#附录二-代码结构)。
 
-原先通过 `memory_estimator.config`、`layout`、`events`、`operators`、`scheduler`、`adapters` 和 `search` 导入的公开接口仍可使用。原有的 `python3 -m memory_estimator.verl_adapter` 命令会调用 `memory_estimator.adapters.verl`。如果代码直接导入了内部模块，可按下表更新路径。表中的路径均省略了 `memory_estimator.` 前缀。
-
-| 原模块 | 现在的位置 |
+| 要查看的内容 | 对应目录 |
 | --- | --- |
-| `config`、`parallel` | `core.config`、`core.parallel` |
-| `parser.module_graph`、`parser.dtensor_parser`、`parser.hf_model_parser` | `models.layers`、`core.tensor`、`adapters.hf_model_parser` |
-| `simulator.event`、`simulator.tensor_lifecycle`、`simulator.memory_pool`、`simulator.stream` | `core.event`、`core.timeline`、`core.memory`、`core.stream` |
-| `memory`、`optimization`、`simulator.scheduler` | `training.memory`、`training.optimization`、`training.scheduler` |
-| `rl.rollout`、`rl.requests` | `rollout.estimator`、`rollout.requests` |
-| `profiler.calibration`、其余 `profiler` 模块、`search` | `utils.calibration`、`utils.profiler`、`utils.search` |
-| `verl_adapter` | `adapters.verl` |
+| 从训练配置中读取模型、并行方式和微批参数 | [adapters](memory_estimator/adapters/) |
+| 参数形状、分片和底层存储的生命周期 | [models](memory_estimator/models/)、[core](memory_estimator/core/) |
+| 训练状态、激活和通信缓冲区 | [training](memory_estimator/training/) |
+| 推理权重、请求和 KV 缓存 | [rollout](memory_estimator/rollout/) |
+| GRPO 阶段顺序及权重同步 | [rl](memory_estimator/rl/) |
+| 分阶段报告、采样、校准和配置搜索 | [utils](memory_estimator/utils/) |
 
 ## 附录二 如何核对 FSDP Turbo 的计算过程
 
@@ -331,7 +331,7 @@ python3 -m memory_estimator.rl examples/rl_mopd_agent_async.json \
 | 上下文切分后需要交换哪些数据 | `distributed/context_parallel/` | `core.parallel.cp`、`training.memory.attention` |
 | 哪些激活需要保存，何时分块、卸载或量化 | `memory/` 下的重算、分块和交换模块，以及 `quantization/` | `training.optimization` |
 
-修改配置或计算方法后，可以在仓库根目录运行 CPU 测试。表 2 的示例还可与仓库中的[训练报告](examples/moe_report.json)和[时间线](examples/moe_timeline.csv)对照。
+要复现表 2，在仓库根目录运行[第三节](#三单独估算训练显存)的 MoE 命令。先在 `moe_report.json` 中找到峰值对应的 rank 和时刻，再用 `moe_timeline.csv` 核对当时哪些张量仍在卡上。修改计算方法后，可运行以下 CPU 测试。
 
 ```bash
 python3 -m unittest discover -s memory_estimator/tests -v

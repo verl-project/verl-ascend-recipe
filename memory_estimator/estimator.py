@@ -8,9 +8,8 @@ from .adapters.vllm_ascend import validate_rollout
 from .core.config import GIB
 from .core.validation import require
 from .rl.grpo import estimate
-from .training.estimator import MemoryEstimator
 
-__all__ = ["estimate_from_config", "MemoryEstimator"]
+__all__ = ["estimate_from_config"]
 
 
 def gib(value):

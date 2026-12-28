@@ -3,9 +3,8 @@ from dataclasses import replace
 from math import prod
 from pathlib import Path
 
-from memory_estimator import MemoryEstimator
-from memory_estimator.adapters import compare_measurement, from_hf_config
-from memory_estimator.config import (
+from memory_estimator.adapters.hf_model_parser import from_hf_config
+from memory_estimator.core.config import (
     Config,
     Hardware,
     Memory,
@@ -14,15 +13,20 @@ from memory_estimator.config import (
     Training,
     load_config,
 )
-from memory_estimator.events import Timeline
-from memory_estimator.layout import Mesh, Param, inventory, layout, shard_size
-from memory_estimator.operators import layer_memory, quant_bytes
-from memory_estimator.scheduler import (
+from memory_estimator.core.parallel.fsdp import Mesh, shard_size
+from memory_estimator.core.tensor import layout
+from memory_estimator.core.timeline import Timeline
+from memory_estimator.models.layers import Param, inventory
+from memory_estimator.training.estimator import MemoryEstimator
+from memory_estimator.training.memory.activation import layer_memory
+from memory_estimator.training.optimization.quantization import quant_bytes
+from memory_estimator.training.scheduler import (
     CustomFSDPScheduler,
     GroupRun,
     NativeFSDPScheduler,
 )
-from memory_estimator.search import search_strategies
+from memory_estimator.utils.calibration import compare_measurement
+from memory_estimator.utils.search import search_strategies
 
 
 class Tests(unittest.TestCase):

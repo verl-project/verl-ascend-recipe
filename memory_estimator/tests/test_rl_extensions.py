@@ -5,10 +5,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from memory_estimator.rl import RLMemoryEstimator, load_rl_config
-from memory_estimator.rl.config import Teacher
+from memory_estimator.rl.config import Teacher, load_rl_config
 from memory_estimator.rl.data import microbatches
-from memory_estimator.rl.estimator import role_config
+from memory_estimator.rl.estimator import RLMemoryEstimator, role_config
 from memory_estimator.rl.runtime import VerlHybridRuntime, sync_disaggregated
 from memory_estimator.rl.strategy import search_splits
 from memory_estimator.rollout.requests import Request, simulate_requests
