@@ -1,4 +1,3 @@
-from .config import Config, load_config
-from .estimator import MemoryEstimator
+from .estimator import estimate_from_config
 
-__all__ = ["Config", "MemoryEstimator", "load_config"]
+__all__ = ["estimate_from_config"]
