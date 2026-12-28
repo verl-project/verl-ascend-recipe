@@ -223,3 +223,7 @@ scheduler 时序与 operator 缓冲区假设。优先比较 allocated，再拟�
 
 `examples/moe_report.json` / `examples/moe_timeline.csv` 为本工程实际运行产物。
 示例配置是演示用 12 层通用 MoE，16 卡，非真实模型配置，也非 NPU 实测。
+
+## 长序列注意力显存对比
+
+运行 `python -m memory_estimator.attention_profiles --html report.html`，离线比较 15 个模型在 256K、512K 和 1M 序列下的训练状态与推理缓存。该工具按张量形状估算各项开销，完整工作流的逐卡峰值仍使用上面的 RL 估算器。详见[模型配置和估算口径](examples/attention_profiles.md)。
