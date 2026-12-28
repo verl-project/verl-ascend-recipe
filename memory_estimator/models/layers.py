@@ -1,104 +1,54 @@
-"""Parameter inventory and logical FSDP groups for supported decoders."""
+"""Parameter shapes for comparing Qwen3 checkpoints, independent of any wrap plan."""
 
-from dataclasses import dataclass
-
-from ..core.config import Config
-from ..core.parallel.cp import spec_for
+from ..core.validation import positive, require
 
 
-@dataclass(frozen=True)
-class Param:
-    name: str
-    shape: tuple[int, ...]
-    group: str
-    kind: str = "dense"
-    tp_axis: int | None = None
-    quantizable: bool = False
+def qwen3_shapes(hf) -> dict[str, tuple[int, ...]]:
+    """Count each weight once, using the packed expert layout of Transformers."""
+    kind = hf["model_type"]
+    require(kind in ("qwen3", "qwen3_moe"), "expected a Qwen3 text config")
+    layers, hidden, vocab = hf["num_hidden_layers"], hf["hidden_size"], hf["vocab_size"]
+    inner, heads = hf["intermediate_size"], hf["num_attention_heads"]
+    kv = hf.get("num_key_value_heads")
+    kv = heads if kv is None else kv
+    positive(layers=layers, hidden=hidden, vocab=vocab, inner=inner, heads=heads, kv_heads=kv)
+    require(heads % kv == 0, "KV heads must divide query heads")
+    dim = hf.get("head_dim")
+    if dim is None:
+        require(hidden % heads == 0, "head_dim required for uneven hidden size")
+        dim = hidden // heads
+    positive(head_dim=dim)
 
+    dense = hf.get("mlp_only_layers") or []
+    if kind == "qwen3_moe":
+        experts = hf.get("num_experts", hf.get("num_local_experts"))
+        width = hf["moe_intermediate_size"]
+        step, top_k = hf.get("decoder_sparse_step", 1), hf["num_experts_per_tok"]
+        positive(experts=experts, width=width, step=step, top_k=top_k)
+        require(top_k <= experts, "top-k exceeds experts")
+        require(all(type(i) is int and 0 <= i < layers for i in dense), "invalid mlp_only_layers")
 
-def inventory(c: Config):
-    m, p = c.model, c.parallel
-    H, intermediate, V = m.hidden, m.intermediate, m.vocab
-    result = []
-
-    def put(name, shape, group, kind="dense", axis=None, q=False):
-        result.append(Param(name, tuple(shape), group, kind, axis, q))
-
-    put("embed.weight", (V, H), "root")
-    if m.output_head == "scalar":
-        put("value_head.weight", (1, H), "root")
-    elif not m.tied_embeddings:
-        put("lm_head.weight", (V, H), "root", q=True)
-    put("final_norm.weight", (H,), "root")
-    for layer_index in range(m.layers):
-        prefix = f"layers.{layer_index}"
-        a = prefix if p.group_granularity == "layer" else prefix + ".attention"
-        f = prefix if p.group_granularity == "layer" else prefix + ".mlp"
-        put(prefix + ".norm1", (H,), a)
-        for name, shape, axis, quantizable in parameter_specs(c, layer_index):
-            put(prefix + "." + name, shape, a, axis=axis, q=quantizable)
-        put(prefix + ".norm2", (H,), f)
-        if m.experts and (layer_index + 1) % m.moe_every == 0:
-            put(prefix + ".router", (m.experts, H), f)
-            expert_group = f if p.expert_uses_dense_fsdp else prefix + ".experts"
-            put(
-                prefix + ".expert.gate_up",
-                (m.experts, 2 * m.expert_intermediate, H),
-                expert_group,
-                "expert",
-                q=True,
-            )
-            put(prefix + ".expert.down", (m.experts, H, m.expert_intermediate), expert_group, "expert", q=True)
+    shapes = {"model.embed_tokens.weight": (vocab, hidden), "model.norm.weight": (hidden,)}
+    if not hf.get("tie_word_embeddings", False):
+        shapes["lm_head.weight"] = (vocab, hidden)
+    q, k = heads * dim, kv * dim
+    projections = {"q": (q, hidden), "k": (k, hidden), "v": (k, hidden), "o": (hidden, q)}
+    for index in range(layers):
+        layer = f"model.layers.{index}"
+        shapes[f"{layer}.input_layernorm.weight"] = (hidden,)
+        shapes[f"{layer}.post_attention_layernorm.weight"] = (hidden,)
+        for name, shape in projections.items():
+            shapes[f"{layer}.self_attn.{name}_proj.weight"] = shape
+            if hf.get("attention_bias", False):
+                shapes[f"{layer}.self_attn.{name}_proj.bias"] = (shape[0],)
+        shapes[f"{layer}.self_attn.q_norm.weight"] = (dim,)
+        shapes[f"{layer}.self_attn.k_norm.weight"] = (dim,)
+        if kind == "qwen3_moe" and index not in dense and (index + 1) % step == 0:
+            shapes[f"{layer}.mlp.gate.weight"] = (experts, hidden)
+            shapes[f"{layer}.mlp.experts.gate_up_proj"] = (experts, 2 * width, hidden)
+            shapes[f"{layer}.mlp.experts.down_proj"] = (experts, hidden, width)
         else:
-            put(prefix + ".gate_up", (2 * intermediate, H), f, axis=0, q=True)
-            put(prefix + ".down", (H, intermediate), f, axis=1, q=True)
-    return result
-
-
-def parameter_specs(c, layer):
-    """Return (name,shape,tp_axis,quantizable) for analytical attention projections."""
-    m, p = c.model, c.parallel
-    s = spec_for(c, layer)
-    H = m.hidden
-    nh, nk, d = s.dimensions(m)
-    if s.kind in ("mla", "dsa"):
-        q = nh * (s.qk_nope_dim + s.qk_rope_dim)
-        a = (
-            [
-                ("q_a", (s.q_lora_rank, H), None, True),
-                ("q_b", (q, s.q_lora_rank), 0, True),
-                ("q_norm", (s.q_lora_rank,), None, False),
-            ]
-            if s.q_lora_rank
-            else [("q", (q, H), 0, True)]
-        )
-        a += [
-            ("kv_a", (s.kv_lora_rank + s.qk_rope_dim, H), None, True),
-            ("kv_norm", (s.kv_lora_rank,), None, False),
-            ("kv_b", (nh * (s.qk_nope_dim + s.v_head_dim), s.kv_lora_rank), 0, True),
-            ("o", (H, nh * s.v_head_dim), 1, True),
-        ]
-        if s.kind == "dsa":
-            a.extend(
-                [("index_q", (s.index_heads * s.index_dim, H), None, True), ("index_k", (s.index_dim, H), None, True)]
-            )
-        return a
-    if s.kind in ("gdn", "kda"):
-        return [
-            ("q", (nh * s.state_key_dim, H), 0, True),
-            ("k", (nh * s.state_key_dim, H), 0, True),
-            ("v", (nh * s.state_value_dim, H), 0, True),
-            ("gate", (nh * (s.state_key_dim if s.kind == "kda" else 1), H), 0, True),
-            ("beta", (nh, H), 0, True),
-            ("o", (H, nh * s.state_value_dim), 1, True),
-        ]
-    axis = None if nk == 1 and p.tp > 1 else 0
-    projections = [
-        ("q", (nh * d, H), 0, True),
-        ("k", (nk * d, H), axis, True),
-        ("v", (nk * d, H), axis, True),
-        ("o", (H, nh * d), 1, True),
-    ]
-    if m.qk_norm:
-        projections.extend((("q_norm", (d,), None, False), ("k_norm", (d,), None, False)))
-    return projections
+            shapes[f"{layer}.mlp.gate_proj.weight"] = (inner, hidden)
+            shapes[f"{layer}.mlp.up_proj.weight"] = (inner, hidden)
+            shapes[f"{layer}.mlp.down_proj.weight"] = (hidden, inner)
+    return shapes

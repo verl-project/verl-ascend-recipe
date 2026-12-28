@@ -2,7 +2,7 @@
 
 from math import prod
 
-from ..core.parallel.fsdp import shard_size
+from ..core.tensor import shard_shape
 from ..core.validation import positive, require
 from .base import Group
 
@@ -82,7 +82,7 @@ def text_shapes(h):
 def groups(hf, mesh, rank):
     def wrap(name, shapes, routed=0):
         def local(r):
-            return sum(shard_size(s[0], mesh.fsdp, r) * prod(s[1:]) for s in shapes)
+            return sum(prod(shard_shape(s, mesh.fsdp, r)) for s in shapes)
 
         return Group(
             name,

@@ -1,20 +1,17 @@
-"""Hydra entry point, optional so the existing JSON tools stay dependency-free."""
+"""Estimate memory from the same Hydra overrides as the verl trainer."""
 
 import json
-import sys
 from pathlib import Path
 
 from .estimator import estimate_from_config
 
 
 def main():
-    if not any(arg.startswith(("+estimator.", "++estimator.")) for arg in sys.argv[1:]):
-        from .training.__main__ import main as training_main
-
-        return training_main()
-
-    import hydra
-    from omegaconf import OmegaConf
+    try:
+        import hydra
+        from omegaconf import OmegaConf
+    except ModuleNotFoundError as exc:
+        raise SystemExit("The CLI requires the K3 verl environment. See memory_estimator/README.md.") from exc
 
     @hydra.main(config_path="pkg://verl.trainer.config", config_name="ppo_trainer", version_base=None)
     def run(cfg):

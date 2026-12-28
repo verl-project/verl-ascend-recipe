@@ -44,17 +44,21 @@ def estimate(
         vision = state["full_vision_parameter"] if engine.get("mm_encoder_tp_mode") == "data" else 0
     cache = plan_cache(h, r, load, hbm, profile, blocks, vision)
     sync = transfer(h, mesh, r["expert_parallel_size"], rank, planner)
-    actor = load["micro"]["actor"]
+    sizes = load["micro"]["actor"]["sequences_per_batch"]
+    # Equal-length batches only differ by size and whether gradients are already live.
+    batches = {"first": sizes[0]}
+    if len(sizes) > 1:
+        batches["accumulating"] = max(sizes[1:])
     peaks = {}
-    for later in range(min(2, actor["count"])):
-        peaks["accumulating" if later else "first"] = microbatch(
+    for phase, batch in batches.items():
+        peaks[phase] = microbatch(
             h,
             mesh,
             text,
             plan,
-            actor["max_sequences"],
+            batch,
             load["length"],
-            bool(later),
+            phase == "accumulating",
             attention=load["attention"],
             chunk_tokens=load["chunk_tokens"],
             replay=load["replay"],

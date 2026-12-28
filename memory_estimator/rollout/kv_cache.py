@@ -4,6 +4,7 @@ from math import ceil
 
 from ..core.memory import aligned_bytes
 from ..core.validation import positive, require
+from .requests import page_count
 from .vllm_ascend import weights
 
 
@@ -30,7 +31,7 @@ def plan_cache(h, r, load, hbm, profile, blocks, vision):
     stride = mla * block * per_token
 
     def slots(length):
-        return ceil(length / block) + groups
+        return page_count(length, block) + groups
 
     ids = slots(load["length"])
     longest = slots(load["model_len"])

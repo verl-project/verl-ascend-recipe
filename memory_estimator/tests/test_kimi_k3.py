@@ -1,4 +1,4 @@
-"""CPU regressions for the K3 recipe. No accelerator or framework imports."""
+"""CPU regressions for K3, with optional comparisons against the patched verl checkout."""
 
 import json
 import os
@@ -9,7 +9,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from memory_estimator import estimate_from_config
-from memory_estimator.core.config import GIB
+from memory_estimator.core.memory import GIB
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE = ROOT / "memory_estimator" / "examples" / "kimi_k3"
@@ -201,6 +201,57 @@ class KimiTest(unittest.TestCase):
         root["actor"].update(use_dynamic_bsz=False, ppo_micro_batch_size_per_gpu=2)
         root["rollout"].update(log_prob_use_dynamic_bsz=False, log_prob_micro_batch_size_per_gpu=1)
         self.assertEqual(run(cfg)["load"]["micro"]["actor"]["count"], 2)
+
+    def test_dynamic_budget_cannot_split_trajectories(self):
+        cfg = job()
+        root = cfg["actor_rollout_ref"]
+        for budget, sizes in [(1536, [1] * 4), (2500, [1] * 4), (3071, [1] * 4), (3072, [2, 2]), (6144, [4])]:
+            root["actor"]["ppo_max_token_len_per_gpu"] = budget
+            for role in ("rollout", "ref"):
+                root[role]["log_prob_max_token_len_per_gpu"] = budget
+            micro = run(cfg)["load"]["micro"]
+            for role in ("actor", "old", "ref"):
+                with self.subTest(role=role, budget=budget):
+                    self.assertEqual(micro[role]["sequences_per_batch"], sizes)
+                    self.assertEqual(micro[role]["count"], len(sizes))
+                    self.assertEqual(micro[role]["max_tokens"], max(sizes) * 1536)
+                    self.assertLessEqual(micro[role]["max_tokens"], budget)
+        for role, key in (
+            ("actor", "ppo_max_token_len_per_gpu"),
+            ("rollout", "log_prob_max_token_len_per_gpu"),
+            ("ref", "log_prob_max_token_len_per_gpu"),
+        ):
+            cfg = job()
+            cfg["actor_rollout_ref"][role][key] = 1535
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, key):
+                run(cfg)
+
+    def test_uneven_microbatches_preserve_execution_order(self):
+        cfg = job()
+        root = cfg["actor_rollout_ref"]
+        root["rollout"]["n"] = 5
+        root["actor"]["ppo_max_token_len_per_gpu"] = 3072
+        report = run(cfg)
+        self.assertEqual(report["load"]["micro"]["actor"]["sequences_per_batch"], [1, 2, 2])
+        self.assertEqual(report["micro_peaks"]["first"], run(job())["micro_peaks"]["first"])
+        root["actor"]["ppo_max_token_len_per_gpu"] = 1536
+        self.assertGreater(
+            report["micro_peaks"]["accumulating"]["forward"]["bytes"],
+            run(cfg)["micro_peaks"]["accumulating"]["forward"]["bytes"],
+        )
+
+    @unittest.skipUnless(os.getenv("TEST_K3_VERL") == "1", "requires the recipe's verl")
+    def test_partitions_match_verl(self):
+        from memory_estimator.adapters.verl_config import equal_length_batches, verl_microbatches
+
+        for count in range(1, 9):
+            for capacity in range(1, count + 1):
+                for budget in (8 * capacity, 8 * capacity + 7):
+                    with self.subTest(count=count, budget=budget):
+                        profiles = verl_microbatches([8] * count, budget)
+                        self.assertEqual(equal_length_batches(count, 8, budget), list(map(len, profiles)))
+        self.assertEqual(verl_microbatches([1536] * 4, 2500), ((1536,),) * 4)
+        self.assertEqual(verl_microbatches([8, 7, 6, 5], 15), ((8, 5), (7, 6)))
 
     def test_skip_stages(self):
         cfg = job()

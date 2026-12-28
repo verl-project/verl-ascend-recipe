@@ -3,18 +3,20 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "fsdpturbo-memory-estimator"
+name = "verl-rl-memory-estimator"
 version = "0.3.0"
-description = "Analytical verl RL workflow and FSDPTurbo memory estimator"
+description = "Per-device memory estimates for colocated GRPO in verl"
 requires-python = ">=3.10"
 dependencies = []
 
 [project.scripts]
-fsdpturbo-memory = "memory_estimator.__main__:main"
-verl-memory = "memory_estimator.rl.__main__:main"
+verl-memory = "memory_estimator.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["memory_estimator*"]
+
+[tool.setuptools.package-data]
+memory_estimator = ["README.md", "REQUIRED_VERL.txt", "examples/kimi_k3/*.json", "examples/kimi_k3/*.sh"]
 
 [tool.ruff]
 line-length = 120

@@ -1,1 +1,5 @@
-3c6d9b43b67c74ec343d77874cd8fa6e841523da
+# Apply Kimi-K3/patch/verl.patch after checkout. See README.md for the recipe revision.
+MODE=pinned_commit
+UPSTREAM=https://github.com/verl-project/verl.git
+COMMIT=3c6d9b43b67c74ec343d77874cd8fa6e841523da
+PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@3c6d9b43b67c74ec343d77874cd8fa6e841523da

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from ..core.validation import positive, require
 from ..models.registry import get_model
+from ..rl.data import batch_profiles
 
 
 def resolve(cfg):
@@ -81,7 +82,38 @@ def resolve(cfg):
     return job, hf, ref, source, adapter
 
 
-def workload(job, hf, mesh, ref):
+def verl_microbatches(lengths, budget):
+    """Run verl's local partitioner on CPU, without weights, workers or DP collectives."""
+    import torch
+    from tensordict import TensorDict
+    from verl.utils.seqlen_balancing import rearrange_micro_batches
+
+    # Only the mask contributes to the workload. Never construct a token dataset.
+    lengths = tuple(lengths)
+    width = max(lengths)
+    require(width <= budget, "trajectory exceeds the microbatch token budget")
+    positions = torch.arange(width, device="cpu")
+    mask = positions < torch.tensor(lengths, device="cpu")[:, None]
+    batch = TensorDict(
+        {"input_ids": torch.zeros((), dtype=torch.uint8, device="cpu").expand_as(mask), "attention_mask": mask},
+        batch_size=[len(lengths)],
+    )
+    _, partitions = rearrange_micro_batches(batch, max_token_len=budget, same_micro_num_in_dp=False)
+    return batch_profiles(lengths, partitions, max_tokens=budget)
+
+
+def equal_length_batches(count, length, budget):
+    """Dependency-free equivalent for resolved K3 snapshots with equal-length samples."""
+    capacity = budget // length
+    require(capacity > 0, "trajectory exceeds the microbatch token budget")
+    parts = (count + capacity - 1) // capacity
+    small, extra = divmod(count, parts)
+    sizes = [small + 1] * extra + [small] * (parts - extra)
+    # Match verl's default balanced execution order, including the first microbatch.
+    return sizes[::2][::-1] + sizes[1::2]
+
+
+def workload(job, hf, mesh, ref, *, use_verl):
     root = job["actor_rollout_ref"]
     a, r, data = root["actor"], root["rollout"], job["data"]
     batch, mini, n = data["train_batch_size"], a["ppo_mini_batch_size"], r["n"]
@@ -115,16 +147,19 @@ def workload(job, hf, mesh, ref):
         positive(**{key: value})
         if dynamic:
             require(value >= length, f"{role}.{key} below full trajectory length")
-            # Equal-length case of verl.rearrange_micro_batches.
-            parts = (count * length + value - 1) // value
+            if use_verl:
+                sizes = [len(group) for group in verl_microbatches([length] * count, value)]
+            else:
+                sizes = equal_length_batches(count, length, value)
         else:
             require(count % value == 0, f"{role} static microbatch does not divide local trajectories")
-            parts = count // value
-        largest = (count + parts - 1) // parts
+            sizes = [value] * (count // value)
+        largest = max(sizes)
         return dict(
             source=f"actor_rollout_ref.{role}.{key}",
             value=value,
-            count=parts,
+            count=len(sizes),
+            sequences_per_batch=sizes,
             max_sequences=largest,
             max_tokens=largest * length,
         )

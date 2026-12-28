@@ -5,7 +5,7 @@ from math import isfinite
 from .adapters.fsdp_turbo import reshard_planner, topology
 from .adapters.verl_config import resolve, workload
 from .adapters.vllm_ascend import validate_rollout
-from .core.config import GIB
+from .core.memory import GIB
 from .core.validation import require
 from .rl.grpo import estimate
 
@@ -40,9 +40,10 @@ def estimate_from_config(
         job, hf, ref, source, model = resolve(cfg)
         mesh = topology(job, hf, ref)
         validate_rollout(job, hf, mesh.world)
-        load = workload(job, hf, mesh, ref)
+        use_verl = not isinstance(cfg, dict)
+        load = workload(job, hf, mesh, ref, use_verl=use_verl)
         target = job["actor_rollout_ref"]["rollout"]["expert_parallel_size"]
-        planner = reshard_planner() if not isinstance(cfg, dict) and mesh.ep != target else None
+        planner = reshard_planner() if use_verl and mesh.ep != target else None
         return estimate(
             job,
             hf,

@@ -3,6 +3,7 @@
 from math import ceil
 
 from ..core.memory import aligned_bytes
+from .memory.attention import eager_score_elements
 from .memory.optimizer import state_bytes
 
 
@@ -45,6 +46,7 @@ def microbatch(h, mesh, text, plan, batch, length, later, *, attention, chunk_to
     full = set(lin["full_attn_layers"])
     c = min(tokens, chunk_tokens or tokens)
     boundary = 2 * tokens * hidden
+    scores = eager_score_elements([length] * batch, h["num_attention_heads"]) if attention == "eager" else 0
     root = text[-1]
     order = text[:-1]
     prior = sum(gradient_blocks(g, world, 2) for g in order) if later else 0
@@ -100,8 +102,7 @@ def microbatch(h, mesh, text, plan, batch, length, later, *, attention, chunk_to
                     q = h["qk_nope_head_dim"] + h["qk_rope_head_dim"]
                     width = h["v_head_dim"] if attention == "eager" else q
                     if attention == "eager":
-                        entries = batch * h["num_attention_heads"] * length**2
-                        work.update(scores=2 * entries, softmax_fp32=4 * entries)
+                        work.update(scores=2 * scores, softmax_fp32=4 * scores)
                     record("mla", **work, qkv=2 * tokens * h["num_attention_heads"] * (2 * q + width))
                 else:
                     record("kda", **work, qkv=6 * tokens * lin["num_heads"] * lin["head_dim"])

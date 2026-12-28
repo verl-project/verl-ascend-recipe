@@ -1,53 +1,15 @@
-"""Resolve logical DTensor-style placements without a Torch runtime."""
+"""Local tensor shapes for contiguous, ceil-sized shards."""
 
-from dataclasses import dataclass
-from math import ceil, prod
-
-from ..models.layers import Param, inventory
-from .config import Config
-from .parallel.efsdp import expert_shard
-from .parallel.ep import local_experts
-from .parallel.fsdp import Mesh, dense_shard, shard_size
-from .parallel.tp import shard_tensor
+from .parallel.fsdp import shard_size
+from .validation import positive, require
 
 
-@dataclass(frozen=True)
-class Layout:
-    param: Param
-    pre_fsdp_shape: tuple[int, ...]
-    local_shape: tuple[int, ...]
-    padded_elements: int
-    degree: int
-    replica_degree: int
-
-    @property
-    def full(self):
-        return prod(self.pre_fsdp_shape)
-
-    @property
-    def local(self):
-        return prod(self.local_shape)
-
-
-def layout(c: Config, param: Param, rank: int) -> Layout:
-    """Resolve TP or EP placements, followed by FSDP or EFSDP sharding."""
-    mesh = Mesh.from_config(c)
-    coordinates = mesh.coords(rank)
-    shape = list(param.shape)
-    if param.kind == "expert" and not c.parallel.expert_uses_dense_fsdp:
-        shape[0] = local_experts(shape[0], mesh.ep, coordinates["ep"])
-        degree, position, axis, replica = expert_shard(mesh, coordinates, shape, c.memory.low_precision_ag)
-    else:
-        shard_tensor(shape, param.tp_axis, mesh.tp, coordinates["tp"])
-        degree, position, axis, replica = dense_shard(mesh, coordinates)
-    local = shape.copy()
-    local[axis] = shard_size(shape[axis], degree, position)
-    padded = ceil(shape[axis] / degree) * degree * prod(size for dim, size in enumerate(shape) if dim != axis)
-    return Layout(param, tuple(shape), tuple(local), padded, degree, replica)
-
-
-def group_layouts(c, rank):
-    groups = {}
-    for param in inventory(c):
-        groups.setdefault(param.group, []).append(layout(c, param, rank))
-    return groups
+def shard_shape(shape, degree, rank, axis=0) -> tuple[int, ...]:
+    """Shard a single parameter before summing a wrap group, keeping empty ranks."""
+    positive(degree=degree)
+    require(type(rank) is int and 0 <= rank < degree, "rank outside shard group")
+    require(type(axis) is int and 0 <= axis < len(shape), "invalid shard axis")
+    require(all(type(n) is int and n >= 0 for n in shape), "invalid tensor shape")
+    local = list(shape)
+    local[axis] = shard_size(local[axis], degree, rank)
+    return tuple(local)

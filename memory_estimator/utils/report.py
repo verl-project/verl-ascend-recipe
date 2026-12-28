@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from ..core.config import GIB
+from ..core.memory import GIB
 from ..core.timeline import Timeline
 
 

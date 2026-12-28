@@ -1,1 +1,1 @@
-"""Inference weights, cache allocation and request simulation."""
+"""Inference weights, cache allocation and request shapes."""
