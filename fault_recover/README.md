@@ -52,7 +52,9 @@ fault_manager:
   max_reschedule_times: 1
   # max retry times for rollout phase (rebuild worker group)
   max_rebuild_times: 1
-  # timeout of waiting cluster to be ready
+  # Seconds to wait for resources when rescheduling after Ray is reinitialized
+  timeout_reschedule: 300
+  # Seconds to wait for resources when rebuilding the rollout worker group
   timeout_rebuild: 300
   # check chips usage interval during rollout, set -1 to disable timeout check
   timeout_task_check_interval: 10
