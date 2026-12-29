@@ -1,0 +1,15 @@
+hydra:
+  searchpath:
+    - verl/trainer/config
+
+defaults:
+  - dapo_transfer_queue_base
+  - _self_
+
+actor_rollout_ref:
+  rollout:
+    name: vllm
+
+trainer:
+  total_training_steps: 2
+  logger: [console]
