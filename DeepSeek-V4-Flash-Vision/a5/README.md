@@ -8,48 +8,75 @@
 
 ## 1. 准备源码和运行环境
 
-V7.3 固定 veRL d1ad280f，使用原版 Processor，Megatron-Bridge fcbb6031 仅保留 Qwen3-ASR 修复，Megatron-LM ba7b5ebc 仅保留 NVRX 修复。Ray worker 的 PYTHONPATH 需包含实际 HF_MODULES_CACHE 目录。历史验收数据不代表 V7.3。
+候选版本固定 veRL e7dff250，使用原版 Processor，Megatron-Bridge fcbb6031 仅保留 Qwen3-ASR 修复，Megatron-LM ba7b5ebc 仅保留 NVRX 修复。Ray worker 的 PYTHONPATH 需包含实际 HF_MODULES_CACHE 目录。历史验收数据不代表 V7.3。
 
 ### 训练和推理版本
 
 | 运行项 | 配置 |
 | --- | --- |
 | 系统 | Linux AArch64，Python 3.12，CANN 9.2.1，PyTorch 2.10.0，torch-npu 2.10.0.post7 |
-| Transformers | 5.14.1，实验固定版本，超出上游声明范围。安装后复查依赖解析结果 |
+| Transformers | 5.19.0，与 vLLM-Ascend 一致。Bridge 使用下述配方覆盖，待 A5 验收 |
 | 训练与参考模型 | veRL + Megatron-LM，use_mbridge=True，TP1 / PP4 / CP1 / EP8 / ETP1 |
 | 推理 | vLLM + vLLM-Ascend，Worker V2，TP1 / DP32 / EP32。R3 的 AuxOutput Connector 需要开启前缀缓存 |
 
-下表按[源码锁](source-lock-post7.json)列出全部 10 个仓库。提交短码用于阅读，回放使用完整 commit。MindSpeed-Bridge 的基线为 `26.3.0_v0.5.0`，其余 6 个训练依赖位于该仓库的 `3rdparty/` 下。锁中的 `patch_prs` 记录来源，回放只应用列出的补丁，无需另行 cherry-pick。
+下表按[源码锁](source-lock-post7.json)列出全部 10 个仓库。提交短码用于阅读，回放使用完整 commit。MindSpeed-Bridge 的基线为 `26.3.0_v0.5.0`，其余 6 个训练依赖位于该仓库的 `3rdparty/` 下。锁中的 `patch_prs` 记录来源，回放脚本在子模块基线上依次应用 upstream_commits 指定的上游提交（含测试），再应用剩余本地补丁，核对最终 Git 树。无需手工 cherry-pick。
 
-| 组件 | 基础提交 | 按顺序应用的源码补丁 |
+| 组件 | 基础提交 | 上游提交或本地补丁 |
 | --- | --- | --- |
-| verl | [`d1ad280f`](https://github.com/verl-project/verl/commit/d1ad280f6d477b11bfc9c804e1dff70186b5f3f0) | [verl-dsv4-vision-a5.patch](../patch/verl-dsv4-vision-a5.patch) |
-| MindSpeed-Bridge | [`626fd922`](https://gitcode.com/Ascend/MindSpeed-Bridge/commit/626fd9220ad09e51babcd2f3b1306af394f3fed1) | [MindSpeed-Bridge.patch](../patch/MindSpeed-Bridge.patch) |
-| Megatron-Bridge | [`fcbb6031`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/commit/fcbb6031103d0ca845c1a54d4fee55ecfcca17b6) | [Megatron-Bridge.patch](../patch/Megatron-Bridge.patch) |
-| Megatron-LM | [`ba7b5ebc`](https://github.com/NVIDIA/Megatron-LM/commit/ba7b5ebce12af60627a80985792a1449ce45f46c) | [Megatron-LM.patch](../patch/Megatron-LM.patch) |
+| verl | [`e7dff250`](https://github.com/verl-project/verl/commit/e7dff25022de99cd5bf71dbb843373a5bf826539) | [#9620](https://github.com/verl-project/verl/pull/9620) + [#9285](https://github.com/verl-project/verl/pull/9285) + [#7483 单文件](https://github.com/verl-project/verl/pull/7483) + [verl-dsv4-vision-a5.patch](../patch/verl-dsv4-vision-a5.patch) |
+| MindSpeed-Bridge | [`626fd922`](https://gitcode.com/Ascend/MindSpeed-Bridge/commit/626fd9220ad09e51babcd2f3b1306af394f3fed1) | [!315](https://gitcode.com/Ascend/MindSpeed-Bridge/merge_requests/315) + [!299 两个文件](https://gitcode.com/Ascend/MindSpeed-Bridge/merge_requests/299) + [MindSpeed-Bridge.patch](../patch/MindSpeed-Bridge.patch) |
+| Megatron-Bridge | [`fcbb6031`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/commit/fcbb6031103d0ca845c1a54d4fee55ecfcca17b6) | [上游 PR #4876](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/4876) |
+| Megatron-LM | [`ba7b5ebc`](https://github.com/NVIDIA/Megatron-LM/commit/ba7b5ebce12af60627a80985792a1449ce45f46c) | [上游 PR #7247](https://github.com/NVIDIA/Megatron-LM/pull/7247) |
 | MindSpeed | [`83654268`](https://gitcode.com/Ascend/MindSpeed/commit/83654268ad10020d332a40718eee1a49f9c5178c) | 无 |
-| TransformerEngineNPU | [`87b4ded2`](https://gitcode.com/Ascend/TransformerEngineNPU/commit/87b4ded237b18cddb87aecb57c366016766411a4) | [TransformerEngineNPU.patch](../patch/TransformerEngineNPU.patch) |
+| TransformerEngineNPU | [`87b4ded2`](https://gitcode.com/Ascend/TransformerEngineNPU/commit/87b4ded237b18cddb87aecb57c366016766411a4) | 直接检出 [!457](https://gitcode.com/Ascend/TransformerEngineNPU/merge_requests/457) 的 [b8523065](https://gitcode.com/Ascend/TransformerEngineNPU/commit/b85230658f8add3cb5c7507908c50af1077f2163) |
 | MindSpeed-Ops | [`d8a49661`](https://gitcode.com/Ascend/MindSpeed-Ops/commit/d8a496617404245c02d2f91fb65fafffda9072dd) | 无 |
 | MegatronAdaptor | [`76688321`](https://gitcode.com/Ascend/MegatronAdaptor/commit/76688321d3cd26759ce714f4c7eb612d787ae232) | 无 |
 | vllm | [`c410543d`](https://github.com/vllm-project/vllm/commit/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15) | 无 |
-| vllm-ascend | [`bca75e4f`](https://github.com/vllm-project/vllm-ascend/commit/bca75e4f6bca22932eedcde181ce3c98184f1f1d) | [vllm-ascend.patch](../patch/vllm-ascend.patch) |
+| vllm-ascend | [`bca75e4f`](https://github.com/vllm-project/vllm-ascend/commit/bca75e4f6bca22932eedcde181ce3c98184f1f1d) | [#26717 四个文件](https://github.com/vllm-project/vllm-ascend/pull/26717) + [#26205 视觉编码器](https://github.com/vllm-project/vllm-ascend/pull/26205) + [vllm-ascend.patch](../patch/vllm-ascend.patch) |
 
-本轮从 vLLM `ced6857a`、vLLM-Ascend `83c11467` 升级到上表的 0.34 开发提交。实验环境对应的本地包标识分别为 `0.34.0rc1.dev388+gc410543d` 和 `0.34.0.dev0+gbca75e4f`。这些标识用于排查旧包混用，构建以源码提交为准。veRL 补丁使用 vLLM 原生单请求取消接口，Ascend 补丁复用原生 Indexer 写入并适配视觉 C128、BF16 加载和 Worker V2 缓存。
+启动器在 driver 和 Ray worker 的 `VERL_USE_EXTERNAL_MODULES` 中追加 `mindspeed_bridge.runtime.autoload`，保留已有模块，并将 `MINDSPEED_BRIDGE_AUTOREG_MODE` 设为 `strict`。AutoBridge 创建实例时加载同架构选择插件，依据 HF 配置中的 `vision_n_layers` 选择视觉 Bridge。此路径面向当前 BF16 全量权重训练，量化导出和 LoRA 需单独验证。
+
+本轮从 vLLM `ced6857a`、vLLM-Ascend `83c11467` 升级到上表的 0.34 开发提交。实验环境对应的本地包标识分别为 `0.34.0rc1.dev388+gc410543d` 和 `0.34.0.dev0+gbca75e4f`。这些标识用于排查旧包混用，构建以源码提交为准。veRL 基线选用 [#9168](https://github.com/verl-project/verl/pull/9168) 的提交，复用视觉模板和占位符折叠校验。相对原基线 d1ad280f 共变更 85 个文件，包含其他上游修改。另固定使用 #9620 的 7f1dbcf8，单请求取消传入 generate 使用的外部 ID，避免与其他请求的内部 ID 冲突，Ascend 补丁复用原生 Indexer 写入并适配视觉 C128 和 Worker V2 缓存。
+
+### 视觉分支联调限制
+
+vLLM-Ascend #26205 固定到 c3f9af7b，只取 vision.py。该文件在 PR 基线与配方基线的内容完全相同。复用融合 RoPE、RMSNorm、SwiGLU，配方在视觉模型构造时显式启用 use_fused，并保留与 A5 训练侧一致的 V1/TND 注意力。上游的 V3/BSND 路径未在本配方验收。
+
+vLLM-Ascend #26717 固定到 e364d877，取 vl_model.py、attention/utils.py、model.py 和 worker/v2/attn_utils.py。后两者因相邻接口不同，按单侧至少三行完全相同的上下文唯一定位每处上游修改，再核对最终 Git 树。后续版本引入了当前 vLLM 0.34 缺少的 ModelState 接口。当前 Worker V2 只传递非空的图片区间，裁剪时按有效请求数过滤。
+
+从 #7483 的 8 个提交中仅取 single_turn_agent_loop.py 的净差异，保留服务端返回的完整专家路由。图片展开前的提示词长度可能偏短，提前切片会丢失回应位置的路由。其余 V4.1 逻辑未引入。
+
+本候选将 #9285 与 MindSpeed-Bridge !315 配套使用。Bridge 实际检出 c919cb9，原基线只用于追溯。启动器在训练进程和 Ray worker 导入前设置 DSV4_VISION_RL=1。图片解析由 Bridge 的 prepare_packed_images 接管，训练配置仍按 CP1 验收。
+
+在 !315 的代码上叠加 !299 的三个提交净差异，固定到 7740605，仅选择视觉模型与 Provider。Provider 将 vp_stage 直接传入模型，以区分非首阶段的视觉特殊参数存储键。!299 的原始单测使用单层模拟包，无法解析 !315 新增的上级 image_records 导入，因此不随配方回移。
+
+含图样本的生成文本中若额外出现保留的图像起始 ID 129257，!315 会拒绝该批次。未确认推理侧会屏蔽此 ID，且未验证完整 A5 训练。请保留上一版用于回退，不要将本候选标为生产验收通过。
 
 ### 从干净源码回放
 
-[REQUIRED_VERL.txt](REQUIRED_VERL.txt) 只指定 veRL 基础版本。请用 [回放脚本](replay_source_patches.py) 将源码检出到新目录，自动应用 6 份源码补丁。无需手动重复应用。
+[REQUIRED_VERL.txt](REQUIRED_VERL.txt) 只指定 veRL 基础版本。请用 [回放脚本](replay_source_patches.py) 将源码检出到新目录，自动应用 3 个上游单提交和 #9285 的 7 个提交合并差异，从 #7483 仅应用 single_turn_agent_loop.py，从 #26717 取四个文件的净差异，从 #26205 仅取 vision.py，直接检出 2 个 MR，在 !315 上回移 !299 的模型和 Provider，应用 3 份源码补丁。无需手动重复应用。
 
 ```bash
 # 离线检查清单、文件集合与摘要
 python3 replay_source_patches.py
-# 联网拉取源码、顺序应用 6 份源码补丁并验证 10 个 Git tree
+# 联网拉取源码、顺序应用 3 个上游单提交和 #9285 的 7 个提交合并差异，从 #7483 仅应用 single_turn_agent_loop.py，从 #26717 取四个文件的净差异，从 #26205 仅取 vision.py，直接检出 2 个 MR，在 !315 上回移 !299 的模型和 Provider，应用 3 份源码补丁并验证 10 个 Git tree
 python3 replay_source_patches.py --output "$PWD/sources"
 export VERL_DIR="$PWD/sources/verl"
 bridge="$PWD/sources/MindSpeed-Bridge"
 third_party="$bridge/3rdparty"
 export LEGACY_PYTHONPATH="$VERL_DIR:$bridge:$third_party/Megatron-LM:$third_party/Megatron-Bridge/src:$third_party/MindSpeed:$third_party/MegatronAdaptor:$third_party/TransformerEngineNPU"
 ```
+
+在独立的 A5 构建环境里，从本目录使用 [a5-overrides.txt](a5-overrides.txt) 统一安装版本。MindSpeed-Bridge 的 requirements.txt 声明 5.3.0，Megatron-Bridge 的 pyproject.toml 声明 >=5.8.1,<5.9.0。这里保留上游源码，通过 uv 显式覆盖这些约束。其他包若也使用 uv 安装，请传入相同的覆盖文件，避免 veRL 的项目级配置改写版本。请先检查解析计划是否更换 torch 或 torch-npu。
+
+```bash
+uv --no-config pip install --dry-run --overrides a5-overrides.txt -r "$bridge/requirements.txt"
+uv --no-config pip install --overrides a5-overrides.txt -r "$bridge/requirements.txt"
+```
+
+ARM64、Python 3.12、torch 2.10.0 的纯 wheel 解析在 manylinux 2.39 上通过。manylinux 2.28 缺少适配的 nvidia-resiliency-ext wheel，须先确认目标镜像已有兼容依赖或可用构建产物。该检查只覆盖 Bridge requirements.txt，不代表整套 A5 环境可安装。
+
+当前仅验证 CPU 侧 Processor、KDA 导入和部分 veRL 测试。完整 Bridge 安装和 A5 运行仍待验证。
 
 按锁定提交准备 post7 的 A5 构建环境，从回放后的 `sources/vllm` 和 `sources/vllm-ascend` 构建并安装配套 wheel。将 `HC_POST_LIBRARY` 指向这套环境对应的 HC post 原生共享库。扩展缓存也应由该环境独立准备。同步构建匹配的 A5 OPP 与主机扩展，避免旧镜像中的同名模块或版本元数据覆盖新构建。
 
@@ -63,6 +90,10 @@ for package, module in [('torch','torch'), ('torch-npu','torch_npu'), ('transfor
                         ('vllm','vllm'), ('vllm-ascend','vllm_ascend')]:
     print(package, metadata.version(package), util.find_spec(module).origin)
 print("verl", util.find_spec("verl").origin)
+from transformers import Glm5NextTextConfig
+for package, expected in [("transformers", "5.19.0"), ("tokenizers", "0.23.3"), ("huggingface-hub", "1.33.0")]:
+    if metadata.version(package) != expected:
+        raise RuntimeError(f"{package} requires {expected}")
 PY
 ```
 
@@ -70,7 +101,9 @@ PY
 
 ## 2. 准备模型和数据
 
-按[公开输入准备包](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1)内的说明构建 Processor 和 BF16 权重。需要预检时，从解压后的准备包运行 `python check_checkpoint.py /path/to/bf16-model`。启动器也会检查模型配置和 48 个分片是否齐全。 Processor 必须使用准备包生成的完整目录，包含 `processor_config.json` 的 `auto_map` 和配套源码；加载统一使用 `AutoProcessor.from_pretrained()`。
+图片展开沿用锁定版 vLLM 的 mm_preprocess.py。图片角色使用词表内 ID 129257 至 129261。请勿直接传入参考实现的 vocab_size + type（129280 至 129284），该格式不在本配方的输入范围内。
+
+按[公开输入准备包](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1)内的说明构建 Processor 和 BF16 权重。从解压后的准备包运行 `python check_checkpoint.py /path/to/bf16-model`。转换器会删除配对的 .scale 张量。推理使用上游加载器，未转换的量化权重、混有 .weight_scale 的目录均不适用。启动器只检查模型配置和分片完整性，不能代替权重检查。 Processor 必须使用准备包生成的完整目录，包含 `processor_config.json` 的 `auto_map` 和配套源码；加载统一使用 `AutoProcessor.from_pretrained()`。
 
 使用校验过的原始输入包直接构建 Processor。
 
@@ -167,6 +200,8 @@ python launch_dsv4_vision_a5_grpo.py --launch
 [启动脚本](launch_dsv4_vision_a5_grpo.py) 内含训练、Rollout 和通信参数。可用 `--example` 查看示例。
 
 ## 验证
+
+下方训练数据来自原配方。veRL #9168、#9620、两个 Megatron 修复及 TransformerEngineNPU !457 的组合尚未完成 A5 训练验收。!457 相对 Bridge 子模块基线多 145 个提交，覆盖 522 个文件。回放会核对子模块基线，实际构建使用 upstream_mr.commit 锁定的完整源码。
 
 ### 历史单机 CountBenchQA（2026-12-26，veRL cc4a859f）
 

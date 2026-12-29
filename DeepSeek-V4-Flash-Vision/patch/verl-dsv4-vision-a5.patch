@@ -1,41 +1,5 @@
-diff --git a/verl/experimental/agent_loop/agent_loop.py b/verl/experimental/agent_loop/agent_loop.py
-index a871b728..572718a7 100644
---- a/verl/experimental/agent_loop/agent_loop.py
-+++ b/verl/experimental/agent_loop/agent_loop.py
-@@ -998,7 +998,17 @@ class AgentLoopWorker:
-         videos = multi_modal_data.get("videos")
-         audios = multi_modal_data.get("audios")
-         qwen3_video = bool(videos) and any(cls.__name__ == "Qwen3VLProcessor" for cls in type(self.processor).__mro__)
--        if qwen3_video:
-+        collapse = getattr(self.processor, "collapse_media_blocks", None)
-+        if callable(collapse):
-+            # Each media block becomes one token. Adjacent images must remain distinct.
-+            ids = collapse(input_ids.reshape(-1).tolist())
-+            text = self.tokenizer.decode(ids, skip_special_tokens=True)
-+            image_id = get_processor_token_id(self.processor, "image")
-+            if images and image_id is not None:
-+                if self.tokenizer.encode(text, add_special_tokens=False).count(image_id) != len(images):
-+                    raise RuntimeError("Image placeholder count changed after decoding media blocks")
-+            sequence_input = {"text": [text]}
-+        elif qwen3_video:
-             # Qwen3-VL expands each video into timestamped temporal blocks, which
-             # cannot be fed back as separate videos. Only rebuild media features:
-             # use one placeholder per media item and keep the trajectory IDs.
-diff --git a/verl/experimental/agent_loop/single_turn_agent_loop.py b/verl/experimental/agent_loop/single_turn_agent_loop.py
-index 288fd224..4382cdbe 100644
---- a/verl/experimental/agent_loop/single_turn_agent_loop.py
-+++ b/verl/experimental/agent_loop/single_turn_agent_loop.py
-@@ -97,7 +97,7 @@ class SingleTurnAgentLoop(AgentLoopBase):
-             response_mask=response_mask[: self.response_length],
-             response_logprobs=response_logprobs[: self.response_length] if response_logprobs else None,
-             routed_experts=(
--                output.routed_experts[: len(prompt_ids) + self.response_length]
-+                output.routed_experts
-                 if output.routed_experts is not None
-                 else None
-             ),
 diff --git a/verl/trainer/ppo/v1/agent_loop_tq.py b/verl/trainer/ppo/v1/agent_loop_tq.py
-index 47200c11..8719a7c0 100644
+index 47200c117aac8e7a0674084125a1a805f85ed618..8719a7c02dc7bc1e0d803e7bc1824a7c7a8d2240 100644
 --- a/verl/trainer/ppo/v1/agent_loop_tq.py
 +++ b/verl/trainer/ppo/v1/agent_loop_tq.py
 @@ -233,6 +233,10 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
@@ -49,158 +13,12 @@ index 47200c11..8719a7c0 100644
              prompts = torch.tensor(output.prompt_ids, dtype=torch.int64)
              responses = torch.tensor(output.response_ids, dtype=torch.int64)
              input_ids = torch.cat([prompts, responses], dim=0)
-diff --git a/verl/utils/tokenizer/continuous_token_wiring.py b/verl/utils/tokenizer/continuous_token_wiring.py
-index 928aa01b..8369638e 100644
---- a/verl/utils/tokenizer/continuous_token_wiring.py
-+++ b/verl/utils/tokenizer/continuous_token_wiring.py
-@@ -36,7 +36,7 @@ from .continuous_token import (
-     QwenVLContinuousTokenBuilder,
-     VLContinuousTokenBuilder,
- )
--from .deepseek import DeepSeekV4ContinuousTokenBuilder
-+from .deepseek import DeepSeekV4ContinuousTokenBuilder, DeepSeekV4VLContinuousTokenBuilder
- 
- logger = logging.getLogger(__name__)
- 
-@@ -73,6 +73,7 @@ class ContinuousTokenModelFamily(str, Enum):
-     GLM4V = "glm4v"
-     DEEPSEEK_VL2 = "deepseekvl2"
-     DEEPSEEKV4 = "deepseekv4"
-+    DEEPSEEKV4_VL = "deepseekv4vl"
- 
- 
- _CONTINUOUS_TOKEN_BUILDER_REGISTRY: dict[ContinuousTokenModelFamily, type[Any]] = {
-@@ -101,6 +102,7 @@ _CONTINUOUS_TOKEN_BUILDER_REGISTRY: dict[ContinuousTokenModelFamily, type[Any]]
-     ContinuousTokenModelFamily.GLM4V: GLM46VContinuousTokenBuilder,
-     ContinuousTokenModelFamily.DEEPSEEK_VL2: DeepSeekVL2ContinuousTokenBuilder,
-     ContinuousTokenModelFamily.DEEPSEEKV4: DeepSeekV4ContinuousTokenBuilder,
-+    ContinuousTokenModelFamily.DEEPSEEKV4_VL: DeepSeekV4VLContinuousTokenBuilder,
- }
- 
- CONTINUOUS_TOKEN_BUILDER_FAMILIES = tuple(family.value for family in _CONTINUOUS_TOKEN_BUILDER_REGISTRY)
-@@ -150,6 +152,7 @@ _TEXT_TO_VL_FAMILY: dict[ContinuousTokenModelFamily, ContinuousTokenModelFamily]
-     ContinuousTokenModelFamily.DEFAULT: ContinuousTokenModelFamily.VL_DEFAULT,
-     ContinuousTokenModelFamily.GEMMA4: ContinuousTokenModelFamily.GEMMA4_VL,
-     ContinuousTokenModelFamily.QWEN35: ContinuousTokenModelFamily.QWEN3_VL,
-+    ContinuousTokenModelFamily.DEEPSEEKV4: ContinuousTokenModelFamily.DEEPSEEKV4_VL,
- }
- 
- 
-diff --git a/verl/utils/tokenizer/deepseek.py b/verl/utils/tokenizer/deepseek.py
-index 740b2318..245444ab 100644
---- a/verl/utils/tokenizer/deepseek.py
-+++ b/verl/utils/tokenizer/deepseek.py
-@@ -34,7 +34,7 @@ from __future__ import annotations
- import json
- from typing import Any, Optional
- 
--from .continuous_token import ContinuousTokenBuilder, MergeResult, require_token_id
-+from .continuous_token import ContinuousTokenBuilder, MergeResult, require_token_id, VLContinuousTokenMixin
- from .tokenizer import normalize_token_ids
- 
- BOS_TOKEN = "<｜begin▁of▁sentence｜>"
-@@ -437,3 +437,14 @@ class DeepSeekV4ContinuousTokenBuilder(ContinuousTokenBuilder):
-             kind="context",
-             inserted_token_ids=inserted_token_ids,
-         )
-+
-+
-+class DeepSeekV4VLContinuousTokenBuilder(VLContinuousTokenMixin, DeepSeekV4ContinuousTokenBuilder):
-+    """DeepSeek-V4 vision-language continuous token builder.
-+
-+    Renders through the multimodal processor (official encoding_dsv4 +
-+    image_processor logic) and reuses DeepSeek-V4 turn-boundary merging.
-+    Selected automatically when model_type='deepseek_v4' carries a processor.
-+    """
-+
-+    pass
-diff --git a/verl/utils/tokenizer/tokenizer.py b/verl/utils/tokenizer/tokenizer.py
-index 4399262c..581829cb 100644
---- a/verl/utils/tokenizer/tokenizer.py
-+++ b/verl/utils/tokenizer/tokenizer.py
-@@ -282,7 +282,7 @@ def hf_processor(name_or_path, **kwargs):
-                 from transformers.models.glm46v import Glm46VModel
- 
-                 model_class = Glm46VModel
--            case "MllamaProcessor":
-+            case "DeepseekV4VLProcessor" | "DeepseekV4Processor" | "MllamaProcessor":
-                 pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
-             case "Gemma4Processor":
-                 # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
 diff --git a/verl/workers/engine/megatron/models/model_forward.py b/verl/workers/engine/megatron/models/model_forward.py
-index 44874b42..0576e815 100644
+index 23ae7fa093f9616fc4f1953a9bd9e64f446703be..4f1ca96491f2321dba87abab4d8f42eefdc0d7ee 100644
 --- a/verl/workers/engine/megatron/models/model_forward.py
 +++ b/verl/workers/engine/megatron/models/model_forward.py
-@@ -16,6 +16,7 @@
- from typing import Optional
- 
- import torch
-+from megatron.core import parallel_state as mpu
- from torch.nested._internal.nested_tensor import NestedTensor
- 
- from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model
-@@ -111,6 +112,59 @@ def _build_mtp_loss_mask_nested(response_mask, input_ids_lengths, response_atten
-     return torch.nested.nested_tensor(pieces, layout=torch.jagged)
- 
- 
-+_DSV4_IMAGE_SENTINEL_BASE = 129257
-+
-+
-+def _build_dsv4_images_from_mm(multi_modal_inputs, ids):
-+    """Pair sentinel starts with image ends in the packed THD stream."""
-+    patches = multi_modal_inputs["patches"]
-+    vit_grid = multi_modal_inputs["vit_grid"]
-+    llm_grid = multi_modal_inputs["llm_grid"]
-+    perm = multi_modal_inputs["perm"]
-+    # per-position roles are derived straight from
-+    # the id stream below (BASE+type), so structural/compress pads can never
-+    # desync from the sequence; the mm `types` tensor is no longer sliced here.
-+    if ids.dim() == 1:
-+        ids = ids.unsqueeze(0)
-+    dev = ids.device
-+    images = [[] for _ in range(ids.shape[0])]
-+    pi = ai = 0
-+    img_idx = 0
-+    for b in range(ids.shape[0]):
-+        # Alignment pads belong to the next image, including after an adjacent END.
-+        roles = ids[b] - _DSV4_IMAGE_SENTINEL_BASE
-+        visual = (roles >= 0) & (roles <= 4)
-+        starts = visual.clone()
-+        starts[1:] &= ~visual[:-1] | (roles[:-1] == 4)
-+        boundaries = torch.stack((starts, roles == 4), dim=1).nonzero().tolist()
-+        start = None
-+        for pos, is_end in boundaries:
-+            if not is_end:
-+                start = pos
-+                continue
-+            if start is None:
-+                continue
-+            s, e = start, pos + 1
-+            start = None
-+            if img_idx >= len(vit_grid) or e - s < 8:
-+                continue  # stray sentinel-like ids sampled into the response
-+            h, w = (int(x) for x in vit_grid[img_idx])
-+            lh, lw = (int(x) for x in llm_grid[img_idx])
-+            n_patches, n_perm = h * w, lh * lw
-+            images[b].append({
-+                "start": s,
-+                "patches": patches[pi:pi + n_patches].to(dev),
-+                "n_vit_h": h,
-+                "n_vit_w": w,
-+                "types": (ids[b][s:e] - _DSV4_IMAGE_SENTINEL_BASE).to(dev),
-+                "perm": perm[ai:ai + n_perm].to(dev),
-+            })
-+            pi += n_patches
-+            ai += n_perm
-+            img_idx += 1
-+    return images
-+
-+
- def gptmodel_forward_model_engine(
-     model,
-     input_ids,
-@@ -133,9 +187,10 @@ def gptmodel_forward_model_engine(
- 
+@@ -134,9 +134,9 @@ def gptmodel_forward_model_engine(
+
      if data_format != "thd":
          raise ValueError(f"Only data_format='thd' is supported, got {data_format!r}")
 -    post_process = unwrap_model(model).post_process
@@ -209,38 +27,35 @@ index 44874b42..0576e815 100644
 +    inner = unwrap_model(model)
 +    post_process = inner.post_process
 +    config = inner.config
-+    quant_align_size = get_thd_quant_align_size(config)
- 
+
      model_kwargs = {}
      if "pixel_values" in multi_modal_inputs:
-@@ -150,6 +205,10 @@ def gptmodel_forward_model_engine(
+@@ -150,9 +150,13 @@ def gptmodel_forward_model_engine(
+
      batch_size = input_ids.shape[0]
      attention_mask = None
+-    _, backend_contiguous_cp = get_thd_cp_layout(unwrap_model(model))
++    _, backend_contiguous_cp = get_thd_cp_layout(inner)
      thd_kwargs = dict(
-+        # Match router replay and the fused path for short CSA microbatches.
+-        quant_align_size=quant_align_size,
++        # Router replay and fused forward use the same minimum for short CSA microbatches.
 +        min_local_rows=(
 +            config.csa_window_size if getattr(config, "experimental_attention_variant", None) == "dsv4_hybrid" else None
 +        ),
-         quant_align_size=quant_align_size,
++        quant_align_size=get_thd_quant_align_size(config),
          local_cp_size=local_cp_size,
          pad_to_length_bucket=pad_to_length_bucket,
-@@ -160,7 +219,14 @@ def gptmodel_forward_model_engine(
+         cp_layout=cp_layout,
+@@ -163,7 +167,7 @@ def gptmodel_forward_model_engine(
      input_ids_rmpad, packed_seq_params, position_ids_rmpad = preprocess_thd_engine(
          input_ids, pre_process=True, **thd_kwargs
      )
--    if vision_model:
-+    if (
-+        vision_model
-+        and type(inner).__name__ == "DeepSeekV4FlashVisionModel"
-+        and type(inner).__module__.startswith("mindspeed_bridge.")
-+        and mpu.get_context_parallel_world_size() == 1
-+    ):
-+        position_ids_rmpad = None
-+    elif vision_model:
-         input_ids_rmpad, attention_mask, position_ids_rmpad = preprocess_vlm_thd_engine(
-             model, input_ids, input_ids_rmpad, packed_seq_params, position_ids, pad_token_id, **thd_kwargs
-         )
-@@ -187,10 +253,7 @@ def gptmodel_forward_model_engine(
+-    prepare_images = getattr(unwrap_model(model), "prepare_packed_images", None)
++    prepare_images = getattr(inner, "prepare_packed_images", None)
+     if callable(prepare_images):
+         # A CP shard can cut through an image, so the backend needs the original sequences.
+         model_kwargs["images"] = prepare_images(multi_modal_inputs, input_ids, packed_seq_params)
+@@ -195,11 +199,7 @@ def gptmodel_forward_model_engine(
                  v,
                  pre_process=True,
                  need_roll=True,
@@ -248,20 +63,12 @@ index 44874b42..0576e815 100644
 -                local_cp_size=local_cp_size,
 -                pad_to_length_bucket=pad_to_length_bucket,
 -                cp_layout=cp_layout,
+-                backend_contiguous_cp=backend_contiguous_cp,
 +                **thd_kwargs,
              )[0]
- 
+
          model_kwargs["labels"] = args["label"].contiguous()
-@@ -204,6 +267,8 @@ def gptmodel_forward_model_engine(
-     if router_padding_mask is not None:
-         model_kwargs["padding_mask"] = router_padding_mask
- 
-+    if multi_modal_inputs.get("patches") is not None:
-+        model_kwargs["images"] = _build_dsv4_images_from_mm(multi_modal_inputs, input_ids_rmpad)
-     output_orig = model(
-         input_ids=input_ids_rmpad,
-         attention_mask=attention_mask,
-@@ -218,10 +283,7 @@ def gptmodel_forward_model_engine(
+@@ -227,11 +227,7 @@ def gptmodel_forward_model_engine(
                  v,
                  pre_process=True,
                  need_roll=(k == "label"),
@@ -269,108 +76,29 @@ index 44874b42..0576e815 100644
 -                local_cp_size=local_cp_size,
 -                pad_to_length_bucket=pad_to_length_bucket,
 -                cp_layout=cp_layout,
+-                backend_contiguous_cp=backend_contiguous_cp,
 +                **thd_kwargs,
              )[0]
              for k, v in logits_processor_args.items()
          }
-diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/engine/megatron/transformer_impl.py
-index 7ce16d4f..91037c98 100644
---- a/verl/workers/engine/megatron/transformer_impl.py
-+++ b/verl/workers/engine/megatron/transformer_impl.py
-@@ -167,6 +167,16 @@ def _attach_dcp_recorded_routes(losses_reduced: list[dict], layers_topk_idx: tor
-         )
- 
- 
-+
-+def _enable_dsv4_vision_bridge() -> None:
-+    """Register vision handlers; the pinned Bridge selects by HF config."""
-+    from mindspeed_bridge.models.deepseek_v4_flash_vision.deepseek_v4_flash_vision_bridge import (
-+        register,
-+    )
-+
-+    register()
-+
-+
- class MegatronEngine(BaseEngine):
-     # mcore keeps model-parallel-local params resident and moves large host
-     # buffers every step; pinning the whole delta snapshot set on top of that
-@@ -348,6 +358,8 @@ class MegatronEngine(BaseEngine):
-                 }
-             )
-         self.provider = None
-+        if os.environ.get("DSV4_VISION_BRIDGE") == "1":
-+            _enable_dsv4_vision_bridge()
-         from verl.workers.engine.megatron.models.bridge import AutoBridge
- 
-         # Use Megatron-Bridge to convert HF config to Megatron config
-@@ -1514,7 +1526,10 @@ class MegatronEngineWithLMHead(MegatronEngine):
-                 multi_modal_inputs,
-                 logits_processor=logits_processor,
-                 logits_processor_args=logits_processor_args,
--                vision_model=hasattr(self.model_config.hf_config, "vision_config"),
-+                vision_model=(
-+                    hasattr(self.model_config.hf_config, "vision_config")
-+                    or hasattr(self.model_config.hf_config, "vision_n_layers")
-+                ),
-                 pad_token_id=self.model_config.tokenizer.pad_token_id,
-                 data_format=data_format,
-                 mtp_enable_train=self.model_config.mtp.enable and self.model_config.mtp.enable_train,
 diff --git a/verl/workers/engine/megatron/utils/tensor_parallel.py b/verl/workers/engine/megatron/utils/tensor_parallel.py
-index dc7a3f81..d79cfefe 100644
+index dc7a3f81e3bcc8f76f82e11aa1b226735ef125fa..c2c9d8f4d904b6e0550210746c90611bb6ac3847 100644
 --- a/verl/workers/engine/megatron/utils/tensor_parallel.py
 +++ b/verl/workers/engine/megatron/utils/tensor_parallel.py
 @@ -16,6 +16,7 @@
  Utilities for using tensor_parallel in megatron
  """
- 
+
 +import os
  from typing import TYPE_CHECKING
- 
+
  import torch
-@@ -207,6 +208,14 @@ def vocab_parallel_log_probs_from_logits(logits, labels):
+@@ -207,4 +208,8 @@ def vocab_parallel_log_probs_from_logits(logits, labels):
      """TODO(zhangchi.usc1992): We may change the implementation later"""
      from megatron.core import tensor_parallel
- 
-+    if os.environ.get("DSV4_FP32_LOGPROBS", "0") == "1":
-+        # serve 侧 log_softmax 在 fp32 计算；对齐训练侧 logsumexp 精度，消除系统性偏置。
-+        # BF16 inputs are promoted to FP32; already-FP32 inputs are not copied.
-+        logits = logits.float()
+
 +    if os.environ.get("DSV4_ALIGN_LOGSOFTMAX") == "1" and mpu.get_tensor_model_parallel_world_size() == 1:
 +        from verl.utils.tensor.torch_functional import logprobs_from_logits_naive
 +
 +        return logprobs_from_logits_naive(logits.float(), labels)
      return -tensor_parallel.vocab_parallel_cross_entropy(vocab_parallel_logits=logits, target=labels)
- 
- 
-diff --git a/verl/workers/rollout/vllm/vllm_async_server.py b/verl/workers/rollout/vllm/vllm_async_server.py
-index c86b3ee2..f91ba0b4 100644
---- a/verl/workers/rollout/vllm/vllm_async_server.py
-+++ b/verl/workers/rollout/vllm/vllm_async_server.py
-@@ -1494,23 +1494,12 @@ class vLLMHttpServer:
-             return {"aborted": False, "request_id": request_id}
- 
-         try:
--            request_states = self.engine.output_processor.request_states
--            req_state = request_states.get(request_id)
--
--            if req_state is None:
-+            output = self.engine.output_processor
-+            internal = request_id in output.request_states
-+            if not internal and not output.external_req_ids.get(request_id):
-                 return {"aborted": False, "error": f"Request {request_id} not found"}
- 
--            # Create abort output and put it to the queue
--            from vllm.v1.engine import FinishReason
--
--            request_output = req_state.make_request_output(
--                [], pooling_output=None, finish_reason=FinishReason.ABORT, stop_reason=None
--            )
--            req_state.queue.put(request_output)
--
--            # Abort in output processor and engine core
--            self.engine.output_processor.abort_requests([request_id])
--            await self.engine.engine_core.abort_requests_async([request_id])
-+            await self.engine.abort(request_id, internal=internal)
- 
-             # Try to reset prefix cache to ensure clean state
-             if reset_prefix_cache:

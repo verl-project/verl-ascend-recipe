@@ -197,260 +197,6 @@ index 3e97d94..18eea27 100644
 +    # Pad to one or more 128-entry tiles. The causal mask bounds each query.
 +    tile = 128 * 128  # 128 compressed positions at C128
 +    return ((max_len + tile - 1) // tile) * 128
-diff --git a/vllm_ascend/attention/utils.py b/vllm_ascend/attention/utils.py
-index 7aaedfa..60b8fd2 100644
---- a/vllm_ascend/attention/utils.py
-+++ b/vllm_ascend/attention/utils.py
-@@ -536,6 +536,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
-             dcp_local_seq_lens=_slice_reqs(self.dcp_local_seq_lens),
-             dcp_local_seq_lens_cpu=_slice_reqs(self.dcp_local_seq_lens_cpu),
-             is_prefilling=_slice_reqs(self.is_prefilling),
-+            mm_req_doc_ranges={
-+                i: spans for i, spans in (self.mm_req_doc_ranges or {}).items() if i < num_actual_reqs and spans
-+            } or None,
-             encoder_seq_lens=_slice_reqs(self.encoder_seq_lens),
-             encoder_seq_lens_cpu=_slice_reqs(self.encoder_seq_lens_cpu),
-             logits_indices_padded=self.logits_indices_padded,
-diff --git a/vllm_ascend/models/deepseek_v4/model.py b/vllm_ascend/models/deepseek_v4/model.py
-index 61427fc..3ab4e00 100644
---- a/vllm_ascend/models/deepseek_v4/model.py
-+++ b/vllm_ascend/models/deepseek_v4/model.py
-@@ -135,6 +135,11 @@ class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
- 
-         self.block_size = DSV4_BLOCK_SIZES[cache_config.block_size][0][1]
- 
-+    def _kv_retention_window(self, vllm_config: VllmConfig) -> int:
-+        config = vllm_config.model_config
-+        span = getattr(config.hf_config, "vision_max_n_token", 0) if config.is_mm_prefix_lm else 0
-+        return max(self.window_size, int(span or 0))
-+
-     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-         # FP8 SWA cache row: quantMode=1 layout = 608 B/token (rope 128 +
-         # nope 448 + bf16 scale 14 + pad 18), i.e. head_dim + 96.
-@@ -144,7 +149,7 @@ class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
-             num_kv_heads=1,
-             head_size=cached_head_size,
-             dtype=self.dtype,
--            sliding_window=self.window_size,
-+            sliding_window=self._kv_retention_window(vllm_config),
-             cache_dtype_str=self.cache_config.cache_dtype,
-             model_version="deepseek_v4",
-             alignment=None,
-@@ -936,6 +941,18 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
-     ) -> torch.Tensor | IntermediateTensors:
-         pp_group = get_pp_group()
-         if pp_group.is_first_rank:
-+            # [fix 20261204] normalize the raw vlm_data sentinel form
-+            # (vocab_size + type) to the in-vocab 129257 + type form so the
-+            # embedding lookup, sentinel-table overwrite and router
-+            # bias_vl/tid2eid paths all see one representation (matches
-+            # MindSpeed-Bridge router.py dual-reception semantics).
-+            if input_ids is not None:
-+                _vocab = self.config.vocab_size
-+                input_ids = torch.where(
-+                    (input_ids >= _vocab) & (input_ids < _vocab + 5),
-+                    input_ids - (_vocab - 129257),
-+                    input_ids,
-+                )
-             if inputs_embeds is not None:
-                 hidden_states = inputs_embeds
-             else:
-@@ -1188,6 +1205,10 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
-         heads_per_rank = self.config.num_attention_heads // tp_size
-         head_start = tp_rank * heads_per_rank
- 
-+        def skip_parameter(key: str) -> bool:
-+            # BF16 checkpoints may include FP8 scales without a destination.
-+            return is_pp_missing_parameter(key, self) or (key.endswith(".weight_scale") and key not in params_dict)
-+
-         for name, loaded_weight in weights:
-             spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
-             if spec_layer is not None:
-@@ -1238,7 +1259,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
-                 continue
- 
-             if "sink" in name:
--                if is_pp_missing_parameter(name, self):
-+                if skip_parameter(name):
-                     continue
-                 param = params_dict[name]
-                 # Route the write through the parameter's loader. A live weight
-@@ -1284,7 +1305,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
-                 if name.endswith(".bias") and name not in params_dict:
-                     continue
- 
--                if is_pp_missing_parameter(name, self):
-+                if skip_parameter(name):
-                     continue
- 
-                 param = params_dict[name]
-@@ -1347,7 +1368,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
-                         # Instead, create a new variable
-                         name_mapped = chunk_name.replace(weight_name, param_name)
- 
--                        if is_pp_missing_parameter(name_mapped, self):
-+                        if is_pp_missing_parameter(name_mapped, self) or name_mapped not in params_dict:
-                             continue
- 
-                         param = params_dict[name_mapped]
-@@ -1385,7 +1406,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
-                         if name is None:
-                             continue
- 
--                        if is_pp_missing_parameter(name, self):
-+                        if skip_parameter(name):
-                             continue
- 
-                         param = params_dict[name]
-diff --git a/vllm_ascend/models/deepseek_v4/vision.py b/vllm_ascend/models/deepseek_v4/vision.py
-index 2e93646..074b459 100644
---- a/vllm_ascend/models/deepseek_v4/vision.py
-+++ b/vllm_ascend/models/deepseek_v4/vision.py
-@@ -11,6 +11,7 @@ from functools import lru_cache
- 
- import torch
- import torch.nn.functional as F
-+import torch_npu
- from torch import nn
- 
- 
-@@ -25,9 +26,15 @@ def get_vision_cos_sin(n_h: int, n_w: int, dim: int, theta: float) -> tuple[torc
- 
- 
- def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-+    # Aligned with megatron _apply_rotary (fused kernel, bf16 cos/sin, half mode).
-     dtype = x.dtype
--    x1, x2 = x.float().chunk(2, dim=-1)
--    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).to(dtype)
-+    cos = cos.to(dtype)
-+    sin = sin.to(dtype)
-+    cos2 = torch.cat([cos, cos], dim=-1).unsqueeze(0)
-+    sin2 = torch.cat([sin, sin], dim=-1).unsqueeze(0)
-+    return torch_npu.npu_rotary_mul(
-+        x.unsqueeze(0), cos2, sin2, rotary_mode="half"
-+    ).squeeze(0)
- 
- 
- class DeepseekV4RMSNorm(nn.Module):
-@@ -37,10 +44,9 @@ class DeepseekV4RMSNorm(nn.Module):
-         self.weight = nn.Parameter(torch.ones(dim, dtype=torch.float32))
- 
-     def forward(self, x: torch.Tensor) -> torch.Tensor:
--        dtype = x.dtype
--        x = x.float()
--        x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.eps)
--        return (self.weight * x).to(dtype)
-+        # Aligned with megatron DeepSeekViTRMSNorm (fused CANN kernel) for
-+        # train/rollout bitwise parity.
-+        return torch_npu.npu_rms_norm(x, self.weight, self.eps)[0]
- 
- 
- class DeepseekV4PatchEmbed(nn.Module):
-@@ -61,12 +67,31 @@ class DeepseekV4VisionAttention(nn.Module):
-         self.wo = nn.Linear(config.vision_dim, config.vision_dim)
- 
-     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-+        # Aligned with megatron DeepSeekViTAttention (fused CANN attention).
-+        # Aligned with megatron attn_fused.fused_attention (npu_fusion_attention
-+        # v1, TND layout, sparse_mode=0 - full bidirectional, same as training).
-+        # NOTE: npu_fusion_attention_v3 is NOT supported on Ascend950; keep v1.
-         n = x.size(0)
-         q, k, v = (t.view(n, self.n_heads, self.head_dim) for t in self.wqkv(x).chunk(3, dim=-1))
-         q = apply_rotary(q, cos, sin)
-         k = apply_rotary(k, cos, sin)
--        o = F.scaled_dot_product_attention(q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1))
--        return self.wo(o.transpose(0, 1).reshape(n, -1))
-+        seq_lens = [q.size(0)]
-+        o = torch_npu.npu_fusion_attention(
-+            q.contiguous(),
-+            k.contiguous(),
-+            v.contiguous(),
-+            head_num=self.n_heads,
-+            input_layout="TND",
-+            atten_mask=None,
-+            scale=self.head_dim ** -0.5,
-+            keep_prob=1.0,
-+            pre_tockens=2147483647,
-+            next_tockens=2147483647,
-+            actual_seq_qlen=seq_lens,
-+            actual_seq_kvlen=seq_lens,
-+            sparse_mode=0,
-+        )[0].reshape(n, -1)
-+        return self.wo(o)
- 
- 
- class DeepseekV4VisionMLP(nn.Module):
-@@ -76,8 +101,8 @@ class DeepseekV4VisionMLP(nn.Module):
-         self.w2 = nn.Linear(config.vision_inter_dim, config.vision_dim, bias=False)
- 
-     def forward(self, x: torch.Tensor) -> torch.Tensor:
--        gate, up = self.w1(x).chunk(2, dim=-1)
--        return self.w2(F.silu(gate) * up)
-+        # Aligned with megatron DeepSeekViTMLP (fused CANN swiglu).
-+        return self.w2(torch_npu.npu_swiglu(self.w1(x), dim=-1))
- 
- 
- class DeepseekV4VisionBlock(nn.Module):
-diff --git a/vllm_ascend/models/deepseek_v4/vl_model.py b/vllm_ascend/models/deepseek_v4/vl_model.py
-index 1bd009c..80c0aa5 100644
---- a/vllm_ascend/models/deepseek_v4/vl_model.py
-+++ b/vllm_ascend/models/deepseek_v4/vl_model.py
-@@ -20,6 +20,7 @@ from vllm.model_executor.models.interfaces import (
- )
- from vllm.model_executor.models.utils import maybe_prefix
- from vllm.models.deepseek_v4.common.mm_preprocess import (
-+    COMPRESS_PAD_TO,
-     IMAGE_PLACEHOLDER,
-     IMAGE_SENTINEL_BASE_ID,
-     DeepseekV4VLDummyInputsBuilder,
-@@ -59,6 +60,8 @@ class AscendDeepseekV4ForConditionalGeneration(
-     """DeepSeek-V4 vision entry point using the Ascend text backbone."""
- 
-     requires_raw_input_tokens = True
-+    mm_prefix_clamp_sliding_window = True
-+    mm_prefix_span_leading_pad_modulus = COMPRESS_PAD_TO
- 
-     @classmethod
-     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
-@@ -71,9 +74,6 @@ class AscendDeepseekV4ForConditionalGeneration(
-         super().__init__()
-         model_config = vllm_config.model_config
-         config = model_config.hf_config
--        if getattr(config, "vision_n_layers", 0) > 0:
--            config.mm_prefix_clamp_sliding_window = True
--            config.mm_prefix_span_leading_pad_modulus = 4
-         self.config = config
-         self.multimodal_config = model_config.multimodal_config
-         assert self.multimodal_config is not None
-diff --git a/vllm_ascend/models/glm5next/kda.py b/vllm_ascend/models/glm5next/kda.py
-index 30f02c5..504e188 100644
---- a/vllm_ascend/models/glm5next/kda.py
-+++ b/vllm_ascend/models/glm5next/kda.py
-@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
- 
- import torch
- from torch import nn
--from transformers import Glm5NextTextConfig
- from vllm.compilation.breakable_cudagraph import eager_break_during_capture
- from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
- from vllm.distributed import divide, get_pcp_group, get_tp_group
-@@ -45,6 +44,7 @@ from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
- from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
- 
- if TYPE_CHECKING:
-+    from transformers import Glm5NextTextConfig
-     from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
- 
- 
-@@ -378,7 +378,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
- 
-     def __init__(
-         self,
--        config: Glm5NextTextConfig,
-+        config: "Glm5NextTextConfig",
-         vllm_config: VllmConfig,
-         prefix: str = "",
-     ) -> None:
 diff --git a/vllm_ascend/ops/fused_moe/router/fused_topk_router.py b/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
 index 90cf0fe..5b62c7c 100644
 --- a/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
@@ -464,26 +210,6 @@ index 90cf0fe..5b62c7c 100644
                  # The PyTorch vision route indexes the table itself. The fused
                  # kernel accepts INT32/INT64 IDs and maps -1 to zero on load.
                  input_ids = input_ids.to(torch.int64)
-diff --git a/vllm_ascend/worker/v2/attn_utils.py b/vllm_ascend/worker/v2/attn_utils.py
-index bac7900..eb93a41 100644
---- a/vllm_ascend/worker/v2/attn_utils.py
-+++ b/vllm_ascend/worker/v2/attn_utils.py
-@@ -340,6 +340,7 @@ def build_attn_metadata(
-     attn_groups: list[list[AttentionGroup]],
-     num_reqs: int,
-     num_actual_reqs: int | None = None,
-+    mm_req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None,
-     num_tokens: int,
-     query_start_loc_gpu: torch.Tensor,
-     query_start_loc_cpu: torch.Tensor,
-@@ -493,6 +494,7 @@ def build_attn_metadata(
-         )
-         common_attn_metadata = AscendCommonAttentionMetadata(
-             query_start_loc=query_start_loc_gpu,
-+            mm_req_doc_ranges=mm_req_doc_ranges,
-             query_start_loc_cpu=query_start_loc_cpu,
-             seq_lens_cpu=seq_lens_cpu,
-             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
 diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
 index b5e91ab..3917333 100644
 --- a/vllm_ascend/worker/v2/model_runner.py
@@ -588,3 +314,56 @@ index 5e58072..7be5049 100644
              # Reverse the sleep/discard unregister order (and match future
              # super().wake_up() in RFC #22572 P6): restore KV connector caches
              # before re-registering Mooncake buffers.
+diff --git a/vllm_ascend/models/deepseek_v4/vision.py b/vllm_ascend/models/deepseek_v4/vision.py
+index 286cd11e..66a5405b 100644
+--- a/vllm_ascend/models/deepseek_v4/vision.py
++++ b/vllm_ascend/models/deepseek_v4/vision.py
+@@ -7,7 +7,6 @@ Ported from the official reference implementation
+ checkpoint so no renaming is needed at load time.
+ """
+
+-import math
+ from functools import lru_cache
+
+ import torch
+@@ -85,10 +84,23 @@ class DeepseekV4VisionAttention(nn.Module):
+             return self.wo(o.transpose(0, 1).reshape(n, -1))
+         q = _fused_rotary(q, cos, sin)
+         k = _fused_rotary(k, cos, sin)
+-        q4, k4, v4 = (t.view(1, n, self.n_heads, self.head_dim) for t in (q, k, v))
+-        scale = 1.0 / math.sqrt(self.head_dim)
+-        y = torch.ops.npu.npu_fusion_attention_v3(q4, k4, v4, self.n_heads, "BSND", scale=scale)
+-        o = y[0].view(n, self.n_heads, self.head_dim).to(q.dtype).reshape(n, -1)
++        # Match the A5 training kernel and per-image TND layout.
++        seq_lens = [q.size(0)]
++        o = torch_npu.npu_fusion_attention(
++            q.contiguous(),
++            k.contiguous(),
++            v.contiguous(),
++            head_num=self.n_heads,
++            input_layout="TND",
++            atten_mask=None,
++            scale=self.head_dim ** -0.5,
++            keep_prob=1.0,
++            pre_tockens=2147483647,
++            next_tockens=2147483647,
++            actual_seq_qlen=seq_lens,
++            actual_seq_kvlen=seq_lens,
++            sparse_mode=0,
++        )[0].reshape(n, -1)
+         return self.wo(o)
+
+
+diff --git a/vllm_ascend/models/deepseek_v4/vl_model.py b/vllm_ascend/models/deepseek_v4/vl_model.py
+index 80c0aa53..ed662a0d 100644
+--- a/vllm_ascend/models/deepseek_v4/vl_model.py
++++ b/vllm_ascend/models/deepseek_v4/vl_model.py
+@@ -87,7 +87,7 @@ class AscendDeepseekV4ForConditionalGeneration(
+             self.image_newline: nn.Parameter | None = None
+             self.image_pad: nn.Parameter | None = None
+             if image_enabled:
+-                self.vision = DeepseekV4ViT(config)
++                self.vision = DeepseekV4ViT(config, use_fused=True)
+                 self.aligner = DeepseekV4Aligner(config)
+                 for name in (
+                     "image_start",

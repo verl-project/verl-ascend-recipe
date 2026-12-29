@@ -67,6 +67,9 @@ def build_launch_config(example=False, output_override=None):
     values.update(TRAINING_STEPS=str(steps), RUN_TOKEN="example-run" if example else str(uuid.uuid4()))
     overrides = []
     env = dict(os.environ)
+    modules = env.get("VERL_USE_EXTERNAL_MODULES", "").split(",")
+    modules.append("mindspeed_bridge.runtime.autoload")
+    values["BRIDGE_MODULES"] = ",".join(dict.fromkeys(name for name in modules if name))
     for key in LEGACY_WORKER_ENV:
         env.pop(key, None)
     for line in GRPO_OVERRIDES.strip().splitlines():
@@ -82,6 +85,7 @@ def build_launch_config(example=False, output_override=None):
         overrides.append(f"{key}={value}")
     output = Path(values["OUTPUT_ROOT"])
     env.update(
+        DSV4_VISION_RL="1",
         XDG_CACHE_HOME=str(output / "cache"),
         RAY_DATA_HOME=str(output / "ray-data"),
         ASCEND_PROCESS_LOG_PATH=str(output / "ascend-logs"),
@@ -375,12 +379,13 @@ transfer_queue.backend.SimpleStorage.num_data_storage_units=8
 ++ray_kwargs.ray_init.runtime_env.env_vars.HCCL_CONNECT_TIMEOUT="7200"
 ++ray_kwargs.ray_init.runtime_env.env_vars.HCCL_EXEC_TIMEOUT="17340"
 ++ray_kwargs.ray_init.runtime_env.env_vars.HCCL_BUFFSIZE="1024"
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_VISION_BRIDGE="1"
+++ray_kwargs.ray_init.runtime_env.env_vars.VERL_USE_EXTERNAL_MODULES="${BRIDGE_MODULES}"
+++ray_kwargs.ray_init.runtime_env.env_vars.MINDSPEED_BRIDGE_AUTOREG_MODE="strict"
+++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_VISION_RL="1"
 ++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_TID2EID_CKPT="${MODEL_PATH}"
 ++ray_kwargs.ray_init.address=${RAY_ADDRESS}
 ++actor_rollout_ref.actor.megatron.override_transformer_config.use_fused_gmm=True
 ++actor_rollout_ref.ref.megatron.override_transformer_config.use_fused_gmm=True
-++ray_kwargs.ray_init.runtime_env.env_vars.DSV4_FP32_LOGPROBS="1"
 ++actor_rollout_ref.actor.megatron.override_transformer_config.use_fused_moe_permute=True
 ++actor_rollout_ref.ref.megatron.override_transformer_config.use_fused_moe_permute=True
 ++actor_rollout_ref.actor.megatron.forward_only=False
