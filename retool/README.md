@@ -31,12 +31,34 @@ pip install verl==0.6.1
 ```
 
 ## SFT
+
+Run the commands below from a directory containing this recipe at
+`recipe/retool/`. The preprocessor also reads its tool configuration
+relative to that directory.
+
 1. Data preparation
 ```bash
+mkdir -p "$HOME/ReTool-SFT/data"
 python3 recipe/retool/retool_sft_preprocess.py
 ```
 
 2. Training
+
+The preprocessor writes to `$HOME/ReTool-SFT/data/`. The 32B launcher looks
+under `$DATA_ROOT/dataset/wuxibin/ReTool-SFT/data/` instead (`DATA_ROOT`
+defaults to the working directory). To use the generated file directly,
+replace the two data assignments in [the launcher](run_qwen2-32b_sft.sh):
+
+```bash
+TRAIN_DATA="$HOME/ReTool-SFT/data/train-00000-of-00001.parquet"
+EVAL_DATA="$TRAIN_DATA"
+```
+
+Use paths without spaces because the launcher expands both paths unquoted.
+Make the file available on both nodes, or use its shared path for `TRAIN_DATA`.
+The example reuses the training file for evaluation. Set `EVAL_DATA` to a
+separate file for held-out evaluation.
+
 ```bash
 bash recipe/retool/run_qwen2-32b_sft.sh
 ```
