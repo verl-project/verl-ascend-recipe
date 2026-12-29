@@ -64,6 +64,7 @@ The script requires only `bash`, `git`, `awk`, and `pip`/`pip3` on `PATH`. It do
 | r1_ascend | [`recipe/r1_ascend/REQUIRED_VERL.txt`](r1_ascend/REQUIRED_VERL.txt) |
 | grpo/router_replay | [`grpo/router_replay/REQUIRED_VERL.txt`](grpo/router_replay/REQUIRED_VERL.txt) |
 | mopd | [`mopd/REQUIRED_VERL.txt`](mopd/REQUIRED_VERL.txt) — [Qwen3 multi-teacher FSDP recipe](verl_ascend_practice/reports/mopd/README.md) |
+| prefix_grouper | [`prefix_grouper/REQUIRED_VERL.txt`](prefix_grouper/REQUIRED_VERL.txt) — [Qwen3-8B shared-prefix GRPO on Ascend Megatron](verl_ascend_practice/reports/prefix_grouper/README.md) |
 | retool | [`recipe/retool/REQUIRED_VERL.txt`](retool/REQUIRED_VERL.txt) |
 | [MiniMax H3 Image DiffusionNFT LoRA on Ascend 950](Ascend_950/minimax_h3_image/README.md) | [`Ascend_950/minimax_h3_image/REQUIRED_VERL.txt`](Ascend_950/minimax_h3_image/REQUIRED_VERL.txt) |
 
