@@ -18,7 +18,9 @@ This recipe integrates [TransferQueue](https://github.com/TransferQueue/Transfer
 |-----------|------------------|
 | `main_dapo.py` | 入口：Hydra 加载 `dapo_transfer_queue_trainer`，设置 `TRANSFER_QUEUE_ENABLE=1`，创建 `RayDAPOTrainer` 并执行 `fit()` / Entry: Hydra loads `dapo_transfer_queue_trainer`, sets `TRANSFER_QUEUE_ENABLE=1`, creates `RayDAPOTrainer` and runs `fit()` |
 | `dapo_ray_trainer.py` | `RayDAPOTrainer` 实现：继承 `RayPPOTrainer`，重写 `compute_kl_related_metrics` 与 `fit()` / Implements `RayDAPOTrainer`: extends `RayPPOTrainer`, overrides `compute_kl_related_metrics` and `fit()` |
-| `config/dapo_transfer_queue_trainer.yaml` | 主配置：继承 `ppo_trainer`，DAPO + TransferQueue 配置 / Main config: extends `ppo_trainer` with DAPO and TransferQueue options |
+| `config/dapo_transfer_queue_base.yaml` | 共享 DAPO 和 TransferQueue 配置 / Shared DAPO and TransferQueue settings |
+| `config/dapo_transfer_queue_trainer.yaml` | 默认训练入口 / Default training config |
+| `config/dapo_transfer_queue_quickstart.yaml` | 快速开始：vLLM、总步数 2、仅控制台日志 / Quickstart: vLLM, 2 total steps, console logging only |
 | `30B_megatron_dapo_npu.sh` | 示例脚本：30B Megatron + NPU 上 `ray job submit` 提交 DAPO+TQ / Example: submit DAPO+TQ via `ray job submit` (Megatron, NPU) |
 | `DESIGN.md` | 设计文档（架构、数据流、配置）/ Design document (architecture, data flow, config) |
 
@@ -51,15 +53,18 @@ python3 -m recipe.dapo.dapo_transfer_queue.main_dapo \
 
 **快速开始 / Quickstart**
 
-要将总训练步数设为 2 并仅在控制台记录日志，请在已配置好的 DAPO + TransferQueue 启动命令中设置以下参数。保留原有的模型、数据和推理后端参数。
+在 verl 根目录下，按 30B 脚本的目录布局将本配方放在 `recipe/dapo/dapo_transfer_queue/`。先用 `--cfg job` 查看配置，不启动训练。
 
-To set the total training steps to 2 and log only to the console, set the following options in your existing DAPO + TransferQueue command. Keep your model, data and rollout backend settings.
+Run from the verl root with this recipe under `recipe/dapo/dapo_transfer_queue/`, as in the 30B script. Use `--cfg job` to inspect the config without starting training.
 
-```text
---config-name=dapo_transfer_queue_trainer
-trainer.total_training_steps=2
-'trainer.logger=[console]'
+```bash
+python3 -m recipe.dapo.dapo_transfer_queue.main_dapo \
+  --config-name=dapo_transfer_queue_quickstart --cfg job
 ```
+
+训练时，在已配置好模型、数据和设备的启动命令中改用 `--config-name=dapo_transfer_queue_quickstart`，不要加 `--cfg job`。命令行参数优先。使用 30B 脚本时，移除 `trainer.total_training_steps=100` 才能使用默认的 2 个总训练步。续训时，已完成的步数也计入总数。
+
+To train, switch your configured launch command to `--config-name=dapo_transfer_queue_quickstart` without `--cfg job`. Keep your model, data and device settings. Command-line overrides take precedence. In the 30B script, remove `trainer.total_training_steps=100` to use the default of 2 total steps, including any steps restored from a checkpoint.
 
 **中文**  
 更多参数可参考同目录下的 `30B_megatron_dapo_npu.sh` 或 `recipe/dapo/run_dapo_*.sh`；DAPO 使用 async rollout，需保证 rollout 相关配置一致。
@@ -92,10 +97,10 @@ For more arguments, see `30B_megatron_dapo_npu.sh` or `recipe/dapo/run_dapo_*.sh
 ## 配置 / Configuration
 
 **中文**  
-默认继承 **ppo_trainer**（见 `config/dapo_transfer_queue_trainer.yaml` 的 `defaults`），在此基础上增加/覆盖：DAPO 相关（如 `data.gen_batch_size`、`reward_model.reward_manager: dapo`、`algorithm.filter_groups`）；TransferQueue（`transfer_queue.enable: True`，以及 `num_global_batch`、`storage_backend`、`num_data_storage_units` 等，详见该 yaml）。
+两个入口共用 `config/dapo_transfer_queue_base.yaml`。它继承 `ppo_megatron_trainer`，设置 DAPO 的 `data.gen_batch_size`、`reward_model.reward_manager` 和 `algorithm.filter_groups`，并启用 TransferQueue。
 
 **English**  
-Config inherits from **ppo_trainer** (see `defaults` in `config/dapo_transfer_queue_trainer.yaml`), then adds/overrides: **DAPO** (e.g. `data.gen_batch_size`, `reward_model.reward_manager: dapo`, `algorithm.filter_groups`); **TransferQueue** (`transfer_queue.enable: True`, and optionally `num_global_batch`, `storage_backend`, `num_data_storage_units` — see that yaml).
+Both entry points share `config/dapo_transfer_queue_base.yaml`. It extends `ppo_megatron_trainer`, sets DAPO's `data.gen_batch_size`, `reward_model.reward_manager` and `algorithm.filter_groups`, and enables TransferQueue.
 
 ---
 
