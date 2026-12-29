@@ -6,7 +6,7 @@
 
 ## 环境配套
 
-详细的版本配套可以参考该指导文件 [verl github](https://github.com/verl-project/verl)，对于vllm-ascend需要加相关的patch文件，其安装方式可以参考下节 [安装 vLLM Ascend 0.23.0](#安装依赖)
+详细的版本配套可以参考该指导文件 [verl github](https://github.com/verl-project/verl)，对于vllm-ascend需要加相关的patch文件，其安装方式可以参考下节 [安装 vLLM Ascend 0.23.0](#安装-vllm-ascend-0230)
 
 ## 安装 vLLM Ascend 0.23.0
 
