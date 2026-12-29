@@ -82,7 +82,7 @@ bucketed actor-to-rollout weight synchronization
 
 ### 3.1 依赖
 
-按 [`verl/main` Ascend 安装指南](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/get_start/install_guidance.rst)配置 vLLM + Megatron 支持组合：
+按 [`verl/main` Ascend 安装指南](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/get_start/install_guidance.rst)配置 vLLM + Megatron 支持组合：
 
 | 组件 | 要求 |
 | --- | --- |

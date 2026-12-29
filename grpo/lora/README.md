@@ -27,7 +27,7 @@ GSM8K prompts -> vLLM-Ascend LoRA rollout -> rule reward -> GRPO advantage
 
 ## 环境
 
-推荐使用 [`verl/main` Ascend 安装指南](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/get_start/install_guidance.rst)中的 vLLM + FSDP 支持组合：
+推荐使用 [`verl/main` Ascend 安装指南](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/get_start/install_guidance.rst)中的 vLLM + FSDP 支持组合：
 
 | 组件 | 版本或配置 |
 | --- | --- |
