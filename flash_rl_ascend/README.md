@@ -78,10 +78,12 @@ pip install flash-llm-rl # need to be installed in all nodes in multi-node train
 
 #### 3、生成性能分析文件
 
+手动执行第 3–5 步时，请在同一终端设置并复用路径。若要在子脚本中沿用自定义路径，请先执行 `export PROFILE_PATH CONFIG_PATH`。
+
 具体来说，profile 文件会比较 bf16 模型和 int8 模型，以确定如何对更新后的模型执行在线量化：
 
 ```
-flashrl profile -m Qwen3-30B-A3B -q Qwen3-30B-A3B-w8a8 -o ${PROFILE_PATH:-"$HOME/profile.30b.pt"} --fn int8
+flashrl profile -m Qwen3-30B-A3B -q Qwen3-30B-A3B-w8a8 -o "${PROFILE_PATH:-$HOME/profile.30b.pt}" --fn int8
 ```
 
 `-m` 参数后是 bf16 模型路径，`-q` 参数后是 int8 模型路径，`-o` 参数后是生成文件路径；
@@ -92,7 +94,7 @@ flashrl profile -m Qwen3-30B-A3B -q Qwen3-30B-A3B-w8a8 -o ${PROFILE_PATH:-"$HOME
 通过以下命令生成 yaml 配置文件，供 patch 程序使用：
 
 ```
-flashrl setup -m Qwen3-30B-A3B-w8a8 -p $HOME/profile.30b.pt --fn int8 -o ${CONFIG_PATH:-"$HOME/.flashrl_config.30b.yaml"}
+flashrl setup -m Qwen3-30B-A3B-w8a8 -p "${PROFILE_PATH:-$HOME/profile.30b.pt}" --fn int8 -o "${CONFIG_PATH:-$HOME/.flashrl_config.30b.yaml}"
 ```
 
 `-m` 参数后是 int8 模型路径，`-p` 参数后是 profile 文件路径，`-o` 参数后是生成文件路径；
@@ -100,7 +102,7 @@ flashrl setup -m Qwen3-30B-A3B-w8a8 -p $HOME/profile.30b.pt --fn int8 -o ${CONFI
 （可选）为了缩小 rollout 生成和梯度计算之间的差距，FlashRL 提供了在 DP 工作线程间以混合方式进行 16 位和 8 位 rollout 生成的功能。具体来说，运行以下命令会将第二个配置附加到现有的 yaml 配置文件中。
 
 ```
-flashrl setup -a --fn bf16 -o ${CONFIG_PATH:-"$HOME/.flashrl_config.30b.yaml"}
+flashrl setup -a --fn bf16 -o "${CONFIG_PATH:-$HOME/.flashrl_config.30b.yaml}"
 ```
 
 #### 5、开始训练
@@ -111,7 +113,7 @@ flashrl setup -a --fn bf16 -o ${CONFIG_PATH:-"$HOME/.flashrl_config.30b.yaml"}
 # 打印详细日志，查看是否 patch 成功：
 export FLASHRL_LOGGING_LEVEL=DEBUG
 # 指定配置文件：
-export FLASHRL_CONFIG=$HOME/.flashrl_config.30b.yaml
+export FLASHRL_CONFIG="${CONFIG_PATH:-$HOME/.flashrl_config.30b.yaml}"
 # 强制 lm-head 使用 bf16，减小精度损失：
 export FLASHRL_LMHEAD_FP32=1
 ```
