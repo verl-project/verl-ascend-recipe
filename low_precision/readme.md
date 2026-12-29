@@ -10,9 +10,13 @@ low_precision/
 ├── megatron/                 # Megatron + MindSpeed 链路（上游 #169 Qwen3-30B-A3B 配方原件）
 │   ├── readme.md / install.sh                    # 补丁引用上层 patch/（上游 #169 原件）
 │   └── examples/Qwen3-30B-A3B/                   # Qwen3-30B-A3B（4 x Atlas A5）
-└── fsdp_turbo/               # FSDPTurbo 链路（训练侧动态 MXFP8）
-    ├── readme.md / install.sh / patch/           # FSDP 专属 verl 补丁（含 GDN refit 刷新）
-    └── examples/Qwen3.5-35B-A3B/                 # Qwen3.5-35B-A3B（1 x Atlas A5，8 x Ascend950DT）
+├── fsdp_turbo/               # FSDPTurbo 链路（训练侧动态 MXFP8）
+│   ├── readme.md / install.sh / patch/           # FSDP 专属 verl 补丁（含 GDN refit 刷新）
+│   └── examples/Qwen3.5-35B-A3B/                 # Qwen3.5-35B-A3B（1 x Atlas A5，8 x Ascend950DT）
+└── mxfp4_hybrid/             # MXFP4 混合低比特链路（W4A4/W4A8/MXFP8 + RHT-32 + CX，0-PTQ 训推闭环）
+    ├── README.md / REQUIRED_VERL.txt / install.sh
+    ├── hooks/ / patches/ / tool/                 # 离线敏感层诊断工具 mxfp4_layer_diag + Rollout 配置生成
+    └── examples/                                 # Qwen3.5-35B-A3B & Qwen3-30B-A3B（acc 精度优先 / perf 性能优先）
 ```
 
 各链路的版本矩阵、安装步骤、模型使用方式见对应后端目录的 readme.md。**新增模型**：确认所属后端后，只在该后端 `examples/<模型>/` 下添加 launcher（权重生成按下方工具用法）；**新增后端**：新增同级目录（readme + install + examples + patch，按需）。
@@ -48,3 +52,4 @@ python tool/smart_create_quant_weight_dir.py \
 | :--- | :--- | :--- | :--- |
 | megatron | Qwen3-30B-A3B | vLLM 0.30.0 + Megatron core_v0.18.0 + MindSpeed | [megatron/readme.md](megatron/readme.md) |
 | fsdp\_turbo | Qwen3.5-35B-A3B | vLLM-Ascend + FSDPTurbo（训练侧动态 MXFP8） | [fsdp_turbo/readme.md](fsdp_turbo/readme.md) |
+| mxfp4\_hybrid | Qwen3.5-35B-A3B / Qwen3-30B-A3B | vLLM-Ascend + MindSpeed-Bridge + Megatron（H2 精度优先 / H3 性能优先） | [mxfp4_hybrid/README.md](mxfp4_hybrid/README.md) |
