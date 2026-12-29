@@ -1,0 +1,946 @@
+diff --git a/vllm/distributed/parallel_state.py b/vllm/distributed/parallel_state.py
+index 7665fd7ff4b256df691116d35363d9b6225fd01d..6b801264a2e7a66f1ab5f510ee642ddebcba3df6 100644
+--- a/vllm/distributed/parallel_state.py
++++ b/vllm/distributed/parallel_state.py
+@@ -63,6 +63,9 @@ from vllm.utils.torch_utils import (
+     direct_register_custom_op,
+ )
+
++
++_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
++
+ if TYPE_CHECKING:
+     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
+
+@@ -778,7 +781,29 @@ class GroupCoordinator:
+         # Launch before yielding: the comm stream then waits on a compute event
+         # recorded after every read of whichever freed block the output reuses.
+         dbo_switch_to_comm_sync("all-reduce-overlap")
+-        out = self.device_communicator.all_reduce(input_)
++        if _QWEN4_RL_ALIGNMENT:
++            if (self.world_size == 4 and input_.dtype == torch.bfloat16 and input_.ndim == 2
++                    and input_.shape[1] == 2048 and 6144 <= input_.shape[0] <= 8192
++                    and getattr(self.device_communicator, "quantized_ar", None) is None):
++                from vllm.qwen4_alignment.q4_tp_pairwise import gather_pairwise
++                out = gather_pairwise(input_, self.device_group)
++            elif self.world_size == 4 and input_.dtype == torch.bfloat16 and input_.ndim == 2 and input_.shape[1] == 2048 and input_.shape[0] > 1024:
++                # Keep each BF16 TP4 collective within the measured pairwise reduction range.
++                if not getattr(self, "_logged_tp49", False):
++                    print("Q4_TP49", self.unique_name, input_.shape, input_.dtype, flush=True)
++                    self._logged_tp49 = True
++                chunks = []
++                for slab in input_.split(2048, dim=0):
++                    if slab.shape[0] == 2048 or slab.shape[0] <= 1024:
++                        chunks.append(self.device_communicator.all_reduce(slab.contiguous()))
++                    else:
++                        chunks.extend(self.device_communicator.all_reduce(chunk.contiguous())
++                                      for chunk in slab.split(1024, dim=0))
++                out = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
++            else:
++                out = self.device_communicator.all_reduce(input_)
++        else:
++            out = self.device_communicator.all_reduce(input_)
+         dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
+         return out
+
+diff --git a/vllm/qwen4_alignment/q4_decode_classes.py b/vllm/qwen4_alignment/q4_decode_classes.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..235dbf0e724a4efcbad4587fc5bec7f846b22e63
+--- /dev/null
++++ b/vllm/qwen4_alignment/q4_decode_classes.py
+@@ -0,0 +1,147 @@
++"""Select dense-only decode graphs from host sequence lengths; keep mixed batches on general graphs."""
++
++from .state import long_capture, dense_capture, dense_replay_metadata, capture_key, replay_key, captured_geometry, eager_bound
++
++from vllm.config.compilation import CUDAGraphMode
++
++VALIDATED_SIZES = frozenset((4, 8, 12, 16, 24, 32, 48, 56, 64))
++
++
++def is_dense(desc):
++    return not desc.q4_long_graph and desc.q4_dense_graph
++
++
++def supported(manager, desc):
++    config = manager.vllm_config
++    eligible = (
++        hasattr(manager, "model_runner")
++        and config.speculative_config is None
++        and config.parallel_config.data_parallel_size == 1
++        and config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")
++        and desc.cg_mode == CUDAGraphMode.FULL
++        and (desc.uniform_token_count == 1 or (desc.uniform_token_count is None and desc.max_query_len == 1))
++        and desc.num_tokens == desc.num_reqs
++        and desc.num_ubatches == 1
++        and desc.num_active_loras == 0
++    )
++    if not eligible:
++        return False
++    cache = getattr(manager, "_q4_graph_layouts", None)
++    if cache is None:
++        cache = manager._q4_graph_layouts = {}
++    key = (desc.uniform_token_count, desc.max_query_len)
++    if key not in cache:
++        sizes = {
++            d.num_tokens
++            for d in manager._capture_descs.get(CUDAGraphMode.FULL, ())
++            if (d.uniform_token_count, d.max_query_len) == key
++            and d.num_tokens == d.num_reqs
++            and d.num_ubatches == 1
++            and d.num_active_loras == 0
++        }
++        cache[key] = sizes == VALIDATED_SIZES
++    return cache[key]
++
++
++
++
++def capture_forward(manager, desc, forward, mode):
++    key = capture_key.set((id(manager), desc) if supported(manager, desc) else None)
++    long_token = long_capture.set(desc.q4_long_graph and supported(manager, desc))
++    token = dense_capture.set(supported(manager, desc) and is_dense(desc))
++    try:
++        return forward(mode)
++    finally:
++        capture_key.reset(key)
++        dense_capture.reset(token)
++        long_capture.reset(long_token)
++
++
++
++
++def prepare_for_graph(runner, desc, *args, q4_eager_bound=None, q4_phase_spans=None, q4_prompt_spans=None, **kwargs):
++    manager = runner.cudagraph_manager
++    dense = (
++        desc.cg_mode == CUDAGraphMode.FULL
++        and is_dense(desc)
++        and not kwargs.get("for_capture")
++        and desc in manager.graphs
++        and supported(manager, desc)
++    )
++    from vllm.qwen4_alignment.q4_phase_gdn import scheduler_spans
++    from vllm.qwen4_alignment.q4_prefill_rows import prompt_spans
++
++    prompt_token = prompt_spans.set(q4_prompt_spans)
++    span_token = scheduler_spans.set(q4_phase_spans)
++    boundary = eager_bound.set(q4_eager_bound)
++    ready = (
++        desc.cg_mode == CUDAGraphMode.FULL
++        and not kwargs.get("for_capture")
++        and desc in manager.graphs
++        and supported(manager, desc)
++    )
++    key = replay_key.set((id(manager), desc) if ready else None)
++    token = dense_replay_metadata.set(dense)
++    try:
++        return runner.model_state.prepare_attn(*args, **kwargs)
++    finally:
++        replay_key.reset(key)
++        dense_replay_metadata.reset(token)
++        eager_bound.reset(boundary)
++        scheduler_spans.reset(span_token)
++        prompt_spans.reset(prompt_token)
++
++
++def route(runner, desc, batch, live_tokens, dummy):
++    manager = runner.cudagraph_manager
++    if not supported(manager, desc) or desc not in manager.graphs:
++        return desc
++
++    def kind(d):
++        return "long" if d.q4_long_graph else ("dense" if is_dense(d) else "general")
++
++    desired = "general"
++    if (
++        not dummy
++        and batch is not None
++        and batch.decode_graph_eligible
++        and len(batch.idx_mapping_np) == live_tokens
++        and live_tokens > 0
++    ):
++        ends = runner.req_states.num_computed_tokens_np[batch.idx_mapping_np] + batch.num_scheduled_tokens
++        desired = (
++            "dense"
++            if int(ends.max()) <= 2048
++            else ("long" if int(ends.min()) > 2048 and int(ends.max()) <= 4096 else "general")
++        )
++    if kind(desc) == desired:
++        selected = desc
++    else:
++        cache = getattr(manager, "_q4_decode_routes", None)
++        if cache is None:
++            cache = manager._q4_decode_routes = {}
++        key = (desc, live_tokens, desired)
++        if key not in cache:
++            choices = [
++                d
++                for d in manager.graphs
++                if supported(manager, d)
++                and d.max_query_len == desc.max_query_len
++                and d.uniform_token_count == desc.uniform_token_count
++                and d.num_tokens >= live_tokens
++            ]
++            preferred = [d for d in choices if kind(d) == desired]
++            general = [d for d in choices if kind(d) == "general"]
++            valid = preferred or general
++            if not valid:
++                raise RuntimeError("No safe general decode graph for this batch")
++            cache[key] = min(valid, key=lambda d: d.num_tokens)
++        selected = cache[key]
++    flags = getattr(manager, "_q4_reported_graph_classes", None)
++    if flags is None:
++        flags = manager._q4_reported_graph_classes = set()
++    key = (kind(selected), selected.num_tokens)
++    if not dummy and key not in flags:
++        print(f"Q4_DECODE_CLASS phase={key[0]} graph={selected.num_tokens} live={live_tokens}", flush=True)
++        flags.add(key)
++    return selected
+diff --git a/vllm/qwen4_alignment/q4_phase_gdn.py b/vllm/qwen4_alignment/q4_phase_gdn.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7492db5d914cdaa0b9f16e71b51dd0153729b33
+--- /dev/null
++++ b/vllm/qwen4_alignment/q4_phase_gdn.py
+@@ -0,0 +1,6 @@
++from .state import scheduler_spans as scheduler_spans
++
++
++def prefix_length(prompt_tokens):
++    # Leave the final prompt row on the recurrent path, including one-row prompts.
++    return max(0, (prompt_tokens - 1) // 32 * 32)
+diff --git a/vllm/qwen4_alignment/q4_prefill_rows.py b/vllm/qwen4_alignment/q4_prefill_rows.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f36441157259724437eb022c9ce92331d1ddfed
+--- /dev/null
++++ b/vllm/qwen4_alignment/q4_prefill_rows.py
+@@ -0,0 +1 @@
++from .state import prompt_spans as prompt_spans
+diff --git a/vllm/qwen4_alignment/q4_prompt_qsa.py b/vllm/qwen4_alignment/q4_prompt_qsa.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e26c8faacbf8a04376c656b84d59563ddff8a785
+--- /dev/null
++++ b/vllm/qwen4_alignment/q4_prompt_qsa.py
+@@ -0,0 +1 @@
++MAX_CANONICAL_TOKENS = 32768
+diff --git a/vllm/qwen4_alignment/q4_prompt_textgr.py b/vllm/qwen4_alignment/q4_prompt_textgr.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3b6f67937c6585ecf85c75e245f61e751ba8420
+--- /dev/null
++++ b/vllm/qwen4_alignment/q4_prompt_textgr.py
+@@ -0,0 +1 @@
++from .state import scheduled_rows as scheduled_rows
+diff --git a/vllm/qwen4_alignment/q4_tp_pairwise.py b/vllm/qwen4_alignment/q4_tp_pairwise.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f717c77b86c5cc758930c1883310009b7f2a4845
+--- /dev/null
++++ b/vllm/qwen4_alignment/q4_tp_pairwise.py
+@@ -0,0 +1,27 @@
++"""Collect TP4 BF16 contributions once, with the same two rounding points as the actor."""
++
++import torch
++import torch.distributed as dist
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _sum_four(buf, out, size, BLOCK: tl.constexpr):
++    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    mask = i < size
++    a = tl.load(buf + i, mask, other=0).to(tl.float32)
++    b = tl.load(buf + size + i, mask, other=0).to(tl.float32)
++    c = tl.load(buf + 2 * size + i, mask, other=0).to(tl.float32)
++    d = tl.load(buf + 3 * size + i, mask, other=0).to(tl.float32)
++    ac = (a + c).to(tl.bfloat16).to(tl.float32)
++    bd = (b + d).to(tl.bfloat16).to(tl.float32)
++    tl.store(out + i, (ac + bd).to(tl.bfloat16), mask)
++
++
++def gather_pairwise(x, group):
++    rows, width = x.shape
++    gathered = torch.empty((4 * rows, width), dtype=x.dtype, device=x.device)
++    out = torch.empty((rows, width), dtype=x.dtype, device=x.device)
++    dist.all_gather_into_tensor(gathered, x.contiguous(), group=group)
++    _sum_four[(triton.cdiv(x.numel(), 2048),)](gathered, out, x.numel(), 2048)
++    return out
+diff --git a/vllm/qwen4_alignment/state.py b/vllm/qwen4_alignment/state.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..25c69e506c55bb36f194d367a3f10df05d15fc39
+--- /dev/null
++++ b/vllm/qwen4_alignment/state.py
+@@ -0,0 +1,12 @@
++from contextvars import ContextVar
++
++long_capture = ContextVar("q4_long_capture", default=False)
++dense_capture = ContextVar("q4_dense_capture", default=False)
++dense_replay_metadata = ContextVar("q4_dense_replay_metadata", default=False)
++capture_key = ContextVar("q4_capture_key", default=None)
++replay_key = ContextVar("q4_replay_key", default=None)
++captured_geometry = set()
++eager_bound = ContextVar("q4_eager_length_bound", default=None)
++scheduler_spans = ContextVar("q4_scheduler_prompt_spans", default=None)
++prompt_spans = ContextVar("q4_attention_prompt_spans", default=None)
++scheduled_rows = ContextVar("q4_textgr_scheduled_rows", default=None)
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 7e69aab768aab41781b2c6672d8acc3e0af15ee3..bd884c5354558afaf8da94ce6d6c8d15beab9785 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -99,6 +99,9 @@ from vllm.v1.structured_output import StructuredOutputManager
+ from vllm.v1.token_buffer import extend_from_slice
+ from vllm.v1.utils import record_function_or_nullcontext
+
++
++_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
++
+ logger = init_logger(__name__)
+
+
+@@ -503,6 +506,10 @@ class Scheduler(SchedulerInterface):
+             and self.hash_block_size < self.block_size
+             and self.kv_cache_manager.enable_partial_hash_hits
+         )
++        if _QWEN4_RL_ALIGNMENT:
++            if (vllm_config.speculative_config is None and not vllm_config.cache_config.enable_prefix_caching
++                    and vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")):
++                self.prefill_chunk_alignment = max(32, self.prefill_chunk_alignment)
+         if self.prefill_chunk_alignment > 1:
+             self._validate_prefill_chunk_alignment()
+         # Only split at shared-prefix junctions the manager can publish.
+diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
+index cc019cdc90252035cf331ece45e486d4f0110655..f39c2f5e9db28b96b39c3c6e0d4acaf5235756f0 100644
+--- a/vllm/v1/worker/gpu/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/cudagraph_utils.py
+@@ -59,6 +59,9 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
+ from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
+ from vllm.v1.worker.utils import AttentionGroup, clear_layer_kv_caches
+
++
++_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
++
+ if TYPE_CHECKING:
+     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+     from vllm.v1.worker.gpu.pcp_manager import PCPManager
+@@ -90,6 +93,9 @@ class BatchExecutionDescriptor:
+     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
+     num_ubatches: int = 1
+
++    if _QWEN4_RL_ALIGNMENT:
++        q4_dense_graph: bool = False
++        q4_long_graph: bool = False
+     def dummy_num_reqs(self, max_num_reqs: int) -> int:
+         return self.num_reqs or min(self.num_tokens, max_num_reqs)
+
+@@ -412,9 +418,23 @@ class CudaGraphManager:
+         )
+         for desc in decode_descs + token_keyed_descs:
+             descs_by_mode[desc.cg_mode].append(desc)
+-        for mode, descs in descs_by_mode.items():
+-            descs.sort(key=lambda d: d.num_tokens, reverse=True)
+-            self._capture_descs[mode] = descs
++        if _QWEN4_RL_ALIGNMENT:
++            for mode, descs in descs_by_mode.items():
++                if (mode == CUDAGraphMode.FULL and self.vllm_config.speculative_config is None
++                        and self.vllm_config.parallel_config.data_parallel_size == 1
++                        and self.vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")
++                        and {d.num_tokens for d in descs} == {4, 8, 12, 16, 24, 32, 48, 56, 64}):
++                    choices = [d for d in descs if d.num_tokens == d.num_reqs
++                               and d.num_ubatches == 1 and d.num_active_loras == 0
++                               and (d.uniform_token_count == 1 or (d.uniform_token_count is None and d.max_query_len == 1))]
++                    descs.extend(replace(d, q4_long_graph=True) for d in choices)
++                    descs.extend(replace(d, q4_dense_graph=True) for d in choices)
++                descs.sort(key=lambda d: d.num_tokens, reverse=True)
++                self._capture_descs[mode] = descs
++        else:
++            for mode, descs in descs_by_mode.items():
++                descs.sort(key=lambda d: d.num_tokens, reverse=True)
++                self._capture_descs[mode] = descs
+
+         # A uniform decode batch looks up its request count among the graphs of
+         # its own query length, so one query length never shadows another.
+@@ -499,78 +519,153 @@ class CudaGraphManager:
+             stream: Capture on this stream instead of a new one.
+
+         """
+-        with graph_capture(self.device, stream) as context, ExitStack() as stack:
+-            self.capture_stream = context.stream
+-            if self.ubatch_runner is not None:
+-                # Join parked threads on failure to avoid blocking later captures.
+-                stack.callback(self.ubatch_runner.abort_pending_run)
+-            # Capture in order: PIECEWISE first, then FULL. FULL graphs no wider
+-            # than the widest PIECEWISE graph fit in its already allocated
+-            # buffers in the graph pool.
+-            for mode in [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]:
+-                if mode not in self._capture_descs:
+-                    continue
+-
+-                descs = self._capture_descs[mode]
+-                if (
+-                    mode == CUDAGraphMode.FULL
+-                    and self._max_full_descs_to_capture is not None
+-                ):
+-                    # Profiling only: capture a sample of the largest FULL
+-                    # graphs; the total cost is extrapolated from their
+-                    # per-graph memory deltas.
+-                    descs = descs[: self._max_full_descs_to_capture]
+-                to_warm = descs_to_warm(
+-                    descs, self.compilation_config, self.max_num_reqs
+-                )
+-                if is_global_first_rank():
+-                    descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
+-                for desc in descs:
+-                    # Prepare inputs and get forward function
+-                    forward_fn = create_forward_fn(desc)
+-                    if desc in to_warm:
+-                        self._warmup_for_capture(forward_fn)
+-                        if desc.cg_mode == CUDAGraphMode.FULL or self.use_breakable_cg:
+-                            # The eager forward consumed the prepared state.
+-                            forward_fn = create_forward_fn(desc)
+-
+-                    # Capture
+-                    logger.debug(
+-                        "CG Capture: mode=%s, batch_desc=%s",
+-                        desc.cg_mode.name,
+-                        desc,
++        if _QWEN4_RL_ALIGNMENT:
++            with graph_capture(self.device, stream) as context, ExitStack() as stack:
++                self.capture_stream = context.stream
++                if self.ubatch_runner is not None:
++                    # Join parked threads on failure to avoid blocking later captures.
++                    stack.callback(self.ubatch_runner.abort_pending_run)
++                # Capture in order: PIECEWISE first, then FULL. FULL graphs no wider
++                # than the widest PIECEWISE graph fit in its already allocated
++                # buffers in the graph pool.
++                for mode in [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]:
++                    if mode not in self._capture_descs:
++                        continue
++
++                    descs = self._capture_descs[mode]
++                    if (
++                        mode == CUDAGraphMode.FULL
++                        and self._max_full_descs_to_capture is not None
++                    ):
++                        # Profiling only: capture a sample of the largest FULL
++                        # graphs; the total cost is extrapolated from their
++                        # per-graph memory deltas.
++                        descs = descs[: self._max_full_descs_to_capture]
++                    to_warm = descs_to_warm(
++                        descs, self.compilation_config, self.max_num_reqs
+                     )
+-                    if desc.cg_mode == CUDAGraphMode.PIECEWISE:
+-                        forward_fn(CUDAGraphMode.PIECEWISE)
+-                    else:
+-                        assert desc not in self.graphs, (
+-                            f"Graph already captured for {desc}"
++                    if is_global_first_rank():
++                        descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
++                    for desc in descs:
++                        # Prepare inputs and get forward function
++                        forward_fn = create_forward_fn(desc)
++                        from vllm.qwen4_alignment.q4_decode_classes import capture_forward
++                        if desc in to_warm or desc.q4_dense_graph or desc.q4_long_graph:
++                            self._warmup_for_capture(lambda mode: capture_forward(self, desc, forward_fn, mode))
++                            if desc.cg_mode == CUDAGraphMode.FULL or self.use_breakable_cg:
++                                # The eager forward consumed the prepared state.
++                                forward_fn = create_forward_fn(desc)
++
++                        # Capture
++                        logger.debug(
++                            "CG Capture: mode=%s, batch_desc=%s",
++                            desc.cg_mode.name,
++                            desc,
++                        )
++                        if desc.cg_mode == CUDAGraphMode.PIECEWISE:
++                            forward_fn(CUDAGraphMode.PIECEWISE)
++                        else:
++                            assert desc not in self.graphs, (
++                                f"Graph already captured for {desc}"
++                            )
++                            graph = torch.cuda.CUDAGraph()
++                            # Sync offloader's copy stream before capture.
++                            # Ensure any pre-capture prefetches from offloader are complete.
++                            get_offloader().sync_prev_onload()
++                            if self._capture_mem_samples is not None:
++                                torch.accelerator.synchronize()
++                                free_before = torch.accelerator.get_memory_info()[0]
++                            with (
++                                capture_pool(self.pool, self.vllm_config) as pool,
++                                torch.cuda.graph(
++                                    graph, pool, stream=self._capture_stream(desc)
++                                ),
++                            ):
++                                capture_forward(self, desc, forward_fn, CUDAGraphMode.FULL)
++                                # Join offloader's copy stream after forward to avoid
++                                # unjoined stream error. The last layer's start_prefetch
++                                # forks copy_stream, but wait_prefetch only happens in
++                                # the next forward pass.
++                                get_offloader().join_after_forward()
++                            if self._capture_mem_samples is not None:
++                                torch.accelerator.synchronize()
++                                free_after = torch.accelerator.get_memory_info()[0]
++                                self._capture_mem_samples.append(free_before - free_after)
++                            self.graphs[desc] = graph
++                            compilation_counter.num_cudagraph_captured += 1
++        else:
++            with graph_capture(self.device, stream) as context, ExitStack() as stack:
++                self.capture_stream = context.stream
++                if self.ubatch_runner is not None:
++                    # Join parked threads on failure to avoid blocking later captures.
++                    stack.callback(self.ubatch_runner.abort_pending_run)
++                # Capture in order: PIECEWISE first, then FULL. FULL graphs no wider
++                # than the widest PIECEWISE graph fit in its already allocated
++                # buffers in the graph pool.
++                for mode in [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]:
++                    if mode not in self._capture_descs:
++                        continue
++
++                    descs = self._capture_descs[mode]
++                    if (
++                        mode == CUDAGraphMode.FULL
++                        and self._max_full_descs_to_capture is not None
++                    ):
++                        # Profiling only: capture a sample of the largest FULL
++                        # graphs; the total cost is extrapolated from their
++                        # per-graph memory deltas.
++                        descs = descs[: self._max_full_descs_to_capture]
++                    to_warm = descs_to_warm(
++                        descs, self.compilation_config, self.max_num_reqs
++                    )
++                    if is_global_first_rank():
++                        descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
++                    for desc in descs:
++                        # Prepare inputs and get forward function
++                        forward_fn = create_forward_fn(desc)
++                        if desc in to_warm:
++                            self._warmup_for_capture(forward_fn)
++                            if desc.cg_mode == CUDAGraphMode.FULL or self.use_breakable_cg:
++                                # The eager forward consumed the prepared state.
++                                forward_fn = create_forward_fn(desc)
++
++                        # Capture
++                        logger.debug(
++                            "CG Capture: mode=%s, batch_desc=%s",
++                            desc.cg_mode.name,
++                            desc,
+                         )
+-                        graph = torch.cuda.CUDAGraph()
+-                        # Sync offloader's copy stream before capture.
+-                        # Ensure any pre-capture prefetches from offloader are complete.
+-                        get_offloader().sync_prev_onload()
+-                        if self._capture_mem_samples is not None:
+-                            torch.accelerator.synchronize()
+-                            free_before = torch.accelerator.get_memory_info()[0]
+-                        with (
+-                            capture_pool(self.pool, self.vllm_config) as pool,
+-                            torch.cuda.graph(
+-                                graph, pool, stream=self._capture_stream(desc)
+-                            ),
+-                        ):
+-                            forward_fn(CUDAGraphMode.FULL)
+-                            # Join offloader's copy stream after forward to avoid
+-                            # unjoined stream error. The last layer's start_prefetch
+-                            # forks copy_stream, but wait_prefetch only happens in
+-                            # the next forward pass.
+-                            get_offloader().join_after_forward()
+-                        if self._capture_mem_samples is not None:
+-                            torch.accelerator.synchronize()
+-                            free_after = torch.accelerator.get_memory_info()[0]
+-                            self._capture_mem_samples.append(free_before - free_after)
+-                        self.graphs[desc] = graph
+-                        compilation_counter.num_cudagraph_captured += 1
++                        if desc.cg_mode == CUDAGraphMode.PIECEWISE:
++                            forward_fn(CUDAGraphMode.PIECEWISE)
++                        else:
++                            assert desc not in self.graphs, (
++                                f"Graph already captured for {desc}"
++                            )
++                            graph = torch.cuda.CUDAGraph()
++                            # Sync offloader's copy stream before capture.
++                            # Ensure any pre-capture prefetches from offloader are complete.
++                            get_offloader().sync_prev_onload()
++                            if self._capture_mem_samples is not None:
++                                torch.accelerator.synchronize()
++                                free_before = torch.accelerator.get_memory_info()[0]
++                            with (
++                                capture_pool(self.pool, self.vllm_config) as pool,
++                                torch.cuda.graph(
++                                    graph, pool, stream=self._capture_stream(desc)
++                                ),
++                            ):
++                                forward_fn(CUDAGraphMode.FULL)
++                                # Join offloader's copy stream after forward to avoid
++                                # unjoined stream error. The last layer's start_prefetch
++                                # forks copy_stream, but wait_prefetch only happens in
++                                # the next forward pass.
++                                get_offloader().join_after_forward()
++                            if self._capture_mem_samples is not None:
++                                torch.accelerator.synchronize()
++                                free_after = torch.accelerator.get_memory_info()[0]
++                                self._capture_mem_samples.append(free_before - free_after)
++                            self.graphs[desc] = graph
++                            compilation_counter.num_cudagraph_captured += 1
+
+         self._graphs_captured = True
+
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index a6300ae6e574de6e2ccf86392d515c0ac125d289..8becce01db810e64f042de2dfb8d2d59efa80a16 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -217,6 +217,9 @@ from vllm.v1.worker.utils import (
+ )
+ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
+
++
++_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
++
+ logger = init_logger(__name__)
+
+
+@@ -2025,6 +2028,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             # cross-attention cache with dynamic encoder outputs.
+             skip_compiled = True
+
++        if _QWEN4_RL_ALIGNMENT:
++            if (not dummy_run and batch_req_state is not None and batch_req_state.has_prefill
++                    and self.vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")
++                    and self.vllm_config.speculative_config is None
++                    and not self.vllm_config.cache_config.enable_prefix_caching):
++                idx = batch_req_state.idx_mapping_np
++                from vllm.qwen4_alignment.q4_prompt_qsa import MAX_CANONICAL_TOKENS
++                prompt_lengths = self.req_states.prompt_len.np[idx]
++                computed = self.req_states.num_computed_tokens_np[idx]
++                wide_end = prompt_lengths // 512 * 512
++                sparse_prompt_end = np.minimum(prompt_lengths, MAX_CANONICAL_TOKENS)
++                needs_prompt_attention = (computed >= 2048) & (computed < sparse_prompt_end)
++                skip_compiled |= bool((batch_req_state.is_prefilling_np
++                                       & ((computed < wide_end) | needs_prompt_attention)).any())
+         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
+             self.cudagraph_manager,
+             num_reqs,
+@@ -2043,6 +2060,38 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             allow_skip_drafts=scheduler_output.skip_drafts,
+         )
+
++        if _QWEN4_RL_ALIGNMENT:
++            q4_segments = None
++            hc_segments = None
++            q4_eager_bound = None
++            if (batch_desc.cg_mode != CUDAGraphMode.FULL and not dummy_run and batch_req_state is not None
++                    and self.vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")
++                    and self.vllm_config.speculative_config is None and len(batch_req_state.idx_mapping_np)):
++                host_ends = (self.req_states.num_computed_tokens_np[batch_req_state.idx_mapping_np]
++                             + batch_req_state.num_scheduled_tokens)
++                q4_eager_bound = int(host_ends.max())
++                if not self.vllm_config.cache_config.enable_prefix_caching:
++                    from vllm.qwen4_alignment.q4_phase_gdn import prefix_length
++                    idx = batch_req_state.idx_mapping_np
++                    hc_segments = tuple(
++                        (int(end) - int(count), int(count), int(prompt))
++                        for end, count, prompt in zip(
++                            host_ends, batch_req_state.num_scheduled_tokens, self.req_states.prompt_len.np[idx], strict=True)
++                    )
++                    q4_segments = tuple((start, count, prefix_length(prompt)) for start, count, prompt in hc_segments)
++            if batch_desc.cg_mode == CUDAGraphMode.FULL:
++                from vllm.qwen4_alignment.q4_decode_classes import route
++                batch_desc = route(self, batch_desc, batch_req_state, num_toks, dummy_run)
++
++            if (not getattr(self, "_q4_sparse_graph_seen", False) and not dummy_run
++                    and batch_desc.cg_mode == CUDAGraphMode.FULL and batch_req_state is not None
++                    and len(batch_req_state.idx_mapping_np) > 0):
++                # CPU scheduler metadata. Record one real sparse decode graph per worker.
++                live_length = int((self.req_states.num_computed_tokens_np[batch_req_state.idx_mapping_np]
++                                   + batch_req_state.num_scheduled_tokens).max())
++                if live_length > 2048:
++                    print("Q4_SPARSE_GRAPH", self.dp_rank, live_length, batch_desc.num_tokens, flush=True)
++                    self._q4_sparse_graph_seen = True
+         if batch_desc.num_tokens == 0:
+             # All DP ranks have zero tokens to run.
+             empty_output = self.kv_connector.no_forward(scheduler_output)
+@@ -2174,45 +2223,88 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         attn_metadata = None
+         slot_mappings_by_layer = None
+         ubatch_state: UBatchState | None = None
+-        if batch_desc.num_ubatches > 1:
+-            assert self.ubatch_runner is not None
+-            assert block_tables is not None and slot_mappings is not None
+-            ubatch_state = self.ubatch_runner.prepare(
+-                input_batch,
+-                block_tables,
+-                slot_mappings,
+-                batch_desc,
+-                dp_sync_state,
+-                for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+-            )
+-        elif not (dummy_run and skip_attn_for_dummy_run):
+-            assert slot_mappings is not None
+-            slot_mappings_by_layer = build_slot_mappings_by_layer(
+-                slot_mappings, self.kv_cache_config
+-            )
+-            assert block_tables is not None
+-            attn_groups = self.attn_groups
+-            if dummy_run and is_profile and not valid_dummy_state_slots:
+-                # Mamba layers take a cheap warmup path with no metadata;
+-                # attention metadata is still built so those kernels tune.
+-                # valid_dummy_state_slots runs the real Mamba kernels on distinct
+-                # state slots; the caller must restore that state afterwards.
+-                attn_groups = [
+-                    [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
+-                    for groups in attn_groups
+-                ]
+-            attn_metadata = self.model_state.prepare_attn(
+-                input_batch,
+-                batch_desc.cg_mode,
+-                block_tables,
+-                slot_mappings,
+-                attn_groups,
+-                self.kv_cache_config,
+-                # FULL replay reads capture-time metadata buffers. Re-stage them
+-                # from the zeroed dummy block tables instead of retaining state
+-                # indices from the previous real batch.
+-                for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+-            )
++        if _QWEN4_RL_ALIGNMENT:
++            if batch_desc.num_ubatches > 1:
++                assert self.ubatch_runner is not None
++                assert block_tables is not None and slot_mappings is not None
++                ubatch_state = self.ubatch_runner.prepare(
++                    input_batch,
++                    block_tables,
++                    slot_mappings,
++                    batch_desc,
++                    dp_sync_state,
++                    for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
++                )
++            elif not (dummy_run and skip_attn_for_dummy_run):
++                assert slot_mappings is not None
++                slot_mappings_by_layer = build_slot_mappings_by_layer(
++                    slot_mappings, self.kv_cache_config
++                )
++                assert block_tables is not None
++                attn_groups = self.attn_groups
++                if dummy_run and is_profile and not valid_dummy_state_slots:
++                    # Mamba layers take a cheap warmup path with no metadata;
++                    # attention metadata is still built so those kernels tune.
++                    # valid_dummy_state_slots runs the real Mamba kernels on distinct
++                    # state slots; the caller must restore that state afterwards.
++                    attn_groups = [
++                        [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
++                        for groups in attn_groups
++                    ]
++                from vllm.qwen4_alignment.q4_decode_classes import prepare_for_graph
++                attn_metadata = prepare_for_graph(self, batch_desc,
++                    input_batch,
++                    batch_desc.cg_mode,
++                    block_tables,
++                    slot_mappings,
++                    attn_groups,
++                    self.kv_cache_config,
++                    # FULL replay reads capture-time metadata buffers. Re-stage them
++                    # from the zeroed dummy block tables instead of retaining state
++                    # indices from the previous real batch.
++                    for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
++                    q4_eager_bound=q4_eager_bound, q4_phase_spans=q4_segments, q4_prompt_spans=hc_segments,
++                )
++        else:
++            if batch_desc.num_ubatches > 1:
++                assert self.ubatch_runner is not None
++                assert block_tables is not None and slot_mappings is not None
++                ubatch_state = self.ubatch_runner.prepare(
++                    input_batch,
++                    block_tables,
++                    slot_mappings,
++                    batch_desc,
++                    dp_sync_state,
++                    for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
++                )
++            elif not (dummy_run and skip_attn_for_dummy_run):
++                assert slot_mappings is not None
++                slot_mappings_by_layer = build_slot_mappings_by_layer(
++                    slot_mappings, self.kv_cache_config
++                )
++                assert block_tables is not None
++                attn_groups = self.attn_groups
++                if dummy_run and is_profile and not valid_dummy_state_slots:
++                    # Mamba layers take a cheap warmup path with no metadata;
++                    # attention metadata is still built so those kernels tune.
++                    # valid_dummy_state_slots runs the real Mamba kernels on distinct
++                    # state slots; the caller must restore that state afterwards.
++                    attn_groups = [
++                        [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
++                        for groups in attn_groups
++                    ]
++                attn_metadata = self.model_state.prepare_attn(
++                    input_batch,
++                    batch_desc.cg_mode,
++                    block_tables,
++                    slot_mappings,
++                    attn_groups,
++                    self.kv_cache_config,
++                    # FULL replay reads capture-time metadata buffers. Re-stage them
++                    # from the zeroed dummy block tables instead of retaining state
++                    # indices from the previous real batch.
++                    for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
++                )
+
+         input_ids = input_batch.input_ids
+         inputs_embeds = None
+@@ -2290,54 +2382,111 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         self.step_timing.forward_start()
+
+         # Run model.
+-        if batch_desc.cg_mode == CUDAGraphMode.FULL:
+-            # Use explicit cudagraph replay for FULL mode.
+-            # NOTE(woosuk): Here, we don't need to pass the input tensors,
+-            # because they are already copied to the CUDA graph input buffers.
+-            assert self.cudagraph_manager is not None
+-            self.kv_connector.pre_forward(
+-                scheduler_output, input_batch, attn_metadata=attn_metadata
+-            )
+-            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+-        else:
+-            # For piecewise and eager mode, just call model().
+-            batch_descriptor = BatchDescriptor(
+-                num_tokens=input_batch.num_tokens_after_padding,
+-                num_active_loras=batch_desc.num_active_loras,
+-            )
+-
+-            with set_forward_context(
+-                attn_metadata,
+-                self.vllm_config,
+-                num_tokens=input_batch.num_tokens_after_padding,
+-                cudagraph_runtime_mode=batch_desc.cg_mode,
+-                num_tokens_across_dp=dp_sync_state
+-                and dp_sync_state.num_tokens_across_dp,
+-                batch_descriptor=batch_descriptor,
+-                ubatch_slices=ubatch_slices,
+-                slot_mapping=slot_mappings_by_layer,
+-                skip_compiled=skip_compiled,
+-                is_padding=input_batch.is_padding,
+-            ):
++        if _QWEN4_RL_ALIGNMENT:
++            if batch_desc.cg_mode == CUDAGraphMode.FULL:
++                # Use explicit cudagraph replay for FULL mode.
++                # NOTE(woosuk): Here, we don't need to pass the input tensors,
++                # because they are already copied to the CUDA graph input buffers.
++                assert self.cudagraph_manager is not None
+                 self.kv_connector.pre_forward(
+                     scheduler_output, input_batch, attn_metadata=attn_metadata
+                 )
+-                if ubatch_state is not None:
+-                    assert self.ubatch_runner is not None
+-                    model_output = self.ubatch_runner.run(
+-                        self.model, model_inputs, ubatch_state
++                model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
++            else:
++                # For piecewise and eager mode, just call model().
++                batch_descriptor = BatchDescriptor(
++                    num_tokens=input_batch.num_tokens_after_padding,
++                    num_active_loras=batch_desc.num_active_loras,
++                )
++
++                with set_forward_context(
++                    attn_metadata,
++                    self.vllm_config,
++                    num_tokens=input_batch.num_tokens_after_padding,
++                    cudagraph_runtime_mode=batch_desc.cg_mode,
++                    num_tokens_across_dp=dp_sync_state
++                    and dp_sync_state.num_tokens_across_dp,
++                    batch_descriptor=batch_descriptor,
++                    ubatch_slices=ubatch_slices,
++                    slot_mapping=slot_mappings_by_layer,
++                    skip_compiled=skip_compiled,
++                    is_padding=input_batch.is_padding,
++                ):
++                    self.kv_connector.pre_forward(
++                        scheduler_output, input_batch, attn_metadata=attn_metadata
+                     )
+-                elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
+-                    # Run the PIECEWISE graph (compiled PW cudagraph or breakable
+-                    # cudagraph, chosen inside run_pw_graph). cg_mode is only
+-                    # PIECEWISE after the cudagraph manager exists.
+-                    assert self.cudagraph_manager is not None
+-                    model_output = self.cudagraph_manager.run_pw_graph(
+-                        self.model, model_inputs
++                    if ubatch_state is not None:
++                        assert self.ubatch_runner is not None
++                        model_output = self.ubatch_runner.run(
++                            self.model, model_inputs, ubatch_state
++                        )
++                    elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
++                        # Run the PIECEWISE graph (compiled PW cudagraph or breakable
++                        # cudagraph, chosen inside run_pw_graph). cg_mode is only
++                        # PIECEWISE after the cudagraph manager exists.
++                        assert self.cudagraph_manager is not None
++                        model_output = self.cudagraph_manager.run_pw_graph(
++                            self.model, model_inputs
++                        )
++                    else:
++                        if q4_segments is None:
++                            model_output = self.model(**model_inputs)
++                        else:
++                            from vllm.qwen4_alignment.q4_prompt_textgr import scheduled_rows
++                            token = scheduled_rows.set(hc_segments)
++                            try:
++                                model_output = self.model(**model_inputs)
++                            finally:
++                                scheduled_rows.reset(token)
++        else:
++            if batch_desc.cg_mode == CUDAGraphMode.FULL:
++                # Use explicit cudagraph replay for FULL mode.
++                # NOTE(woosuk): Here, we don't need to pass the input tensors,
++                # because they are already copied to the CUDA graph input buffers.
++                assert self.cudagraph_manager is not None
++                self.kv_connector.pre_forward(
++                    scheduler_output, input_batch, attn_metadata=attn_metadata
++                )
++                model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
++            else:
++                # For piecewise and eager mode, just call model().
++                batch_descriptor = BatchDescriptor(
++                    num_tokens=input_batch.num_tokens_after_padding,
++                    num_active_loras=batch_desc.num_active_loras,
++                )
++
++                with set_forward_context(
++                    attn_metadata,
++                    self.vllm_config,
++                    num_tokens=input_batch.num_tokens_after_padding,
++                    cudagraph_runtime_mode=batch_desc.cg_mode,
++                    num_tokens_across_dp=dp_sync_state
++                    and dp_sync_state.num_tokens_across_dp,
++                    batch_descriptor=batch_descriptor,
++                    ubatch_slices=ubatch_slices,
++                    slot_mapping=slot_mappings_by_layer,
++                    skip_compiled=skip_compiled,
++                    is_padding=input_batch.is_padding,
++                ):
++                    self.kv_connector.pre_forward(
++                        scheduler_output, input_batch, attn_metadata=attn_metadata
+                     )
+-                else:
+-                    # Eager (NONE): call the raw model directly.
+-                    model_output = self.model(**model_inputs)
++                    if ubatch_state is not None:
++                        assert self.ubatch_runner is not None
++                        model_output = self.ubatch_runner.run(
++                            self.model, model_inputs, ubatch_state
++                        )
++                    elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
++                        # Run the PIECEWISE graph (compiled PW cudagraph or breakable
++                        # cudagraph, chosen inside run_pw_graph). cg_mode is only
++                        # PIECEWISE after the cudagraph manager exists.
++                        assert self.cudagraph_manager is not None
++                        model_output = self.cudagraph_manager.run_pw_graph(
++                            self.model, model_inputs
++                        )
++                    else:
++                        # Eager (NONE): call the raw model directly.
++                        model_output = self.model(**model_inputs)
+
+         self.kv_connector.finish_forward()
+
+diff --git a/vllm/qwen4_alignment/__init__.py b/vllm/qwen4_alignment/__init__.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba761a417c35bcd84fc040398ce9e865b887b0aa
+--- /dev/null
++++ b/vllm/qwen4_alignment/__init__.py
+@@ -0,0 +1 @@
++"""Opt-in Qwen4 train and rollout alignment helpers."""
