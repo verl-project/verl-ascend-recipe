@@ -19,7 +19,6 @@ This recipe integrates [TransferQueue](https://github.com/TransferQueue/Transfer
 | `main_dapo.py` | 入口：Hydra 加载 `dapo_transfer_queue_trainer`，设置 `TRANSFER_QUEUE_ENABLE=1`，创建 `RayDAPOTrainer` 并执行 `fit()` / Entry: Hydra loads `dapo_transfer_queue_trainer`, sets `TRANSFER_QUEUE_ENABLE=1`, creates `RayDAPOTrainer` and runs `fit()` |
 | `dapo_ray_trainer.py` | `RayDAPOTrainer` 实现：继承 `RayPPOTrainer`，重写 `compute_kl_related_metrics` 与 `fit()` / Implements `RayDAPOTrainer`: extends `RayPPOTrainer`, overrides `compute_kl_related_metrics` and `fit()` |
 | `config/dapo_transfer_queue_trainer.yaml` | 主配置：继承 `ppo_trainer`，DAPO + TransferQueue 配置 / Main config: extends `ppo_trainer` with DAPO and TransferQueue options |
-| `config/dapo_transfer_queue_quickstart.yaml` | 快速开始：少量 step、仅 console 日志 / Quickstart: fewer steps, console-only logging |
 | `30B_megatron_dapo_npu.sh` | 示例脚本：30B Megatron + NPU 上 `ray job submit` 提交 DAPO+TQ / Example: submit DAPO+TQ via `ray job submit` (Megatron, NPU) |
 | `DESIGN.md` | 设计文档（架构、数据流、配置）/ Design document (architecture, data flow, config) |
 
@@ -50,14 +49,16 @@ python3 -m recipe.dapo.dapo_transfer_queue.main_dapo \
   ...
 ```
 
-**快速开始 / Quickstart (少量 step、仅 console / few steps, console only):**
+**快速开始 / Quickstart**
 
-```bash
-python3 -m recipe.dapo.dapo_transfer_queue.main_dapo \
-  --config-name=dapo_transfer_queue_quickstart \
-  data.train_files=... \
-  data.val_files=... \
-  actor_rollout_ref.model.path=...
+要将总训练步数设为 2 并仅在控制台记录日志，请在已配置好的 DAPO + TransferQueue 启动命令中设置以下参数。保留原有的模型、数据和推理后端参数。
+
+To set the total training steps to 2 and log only to the console, set the following options in your existing DAPO + TransferQueue command. Keep your model, data and rollout backend settings.
+
+```text
+--config-name=dapo_transfer_queue_trainer
+trainer.total_training_steps=2
+'trainer.logger=[console]'
 ```
 
 **中文**  
