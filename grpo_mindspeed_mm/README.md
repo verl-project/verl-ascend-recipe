@@ -38,9 +38,9 @@ pip install -e .
 cd ..
 
 # Update the recipe directory.
-git clone https://github.com/verl-project/verl-recipe.git
-mkdir verl/recipe/grpo_mindspeed_mm
-cp -rf verl-recipe/grpo_mindspeed_mm verl/recipe/
+git clone https://github.com/verl-project/verl-ascend-recipe.git
+mkdir -p verl/recipe
+cp -rf verl-ascend-recipe/grpo_mindspeed_mm verl/recipe/
 
 # install MindSpeed-MM
 git clone https://gitcode.com/Ascend/MindSpeed-MM.git
@@ -62,7 +62,7 @@ pip install mathruler
 
 # The directory structure after the preparation is as follows:
 # MindSpeed-MM
-# verl-recipe
+# verl-ascend-recipe
 # verl
 # ├── recipe
 #     ├── grpo_mindspeed_mm
