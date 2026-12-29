@@ -66,5 +66,5 @@ python /verl-ascend-recipe/low_precision/tool/smart_create_quant_weight_dir.py /
 
 ```bash
 cd /verl
-bash ../verl-ascend-recipe/low_precision/megatron/examples/ray_start.sh
+bash ../verl-ascend-recipe/low_precision/megatron/examples/Qwen3-30B-A3B/ray_start.sh
 ```
