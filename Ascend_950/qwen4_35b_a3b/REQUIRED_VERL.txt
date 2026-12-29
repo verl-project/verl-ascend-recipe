@@ -1,0 +1,11 @@
+# Qwen4-35B-A3B GRPO on Ascend 950. The root installer covers verl only.
+UPSTREAM=https://github.com/wangx700/verl.git
+MODE=pinned_commit
+COMMIT=b5c15d4ea3dc1dae67effdcc984e48c4ff10b2f5
+PIP_INSTALL=pip install verl@git+https://github.com/wangx700/verl.git@b5c15d4ea3dc1dae67effdcc984e48c4ff10b2f5
+VLLM_UPSTREAM=https://github.com/wangx700/vllm.git
+VLLM_COMMIT=4bd9008afc758b21fca755590368da055a578e21
+VLLM_ASCEND_UPSTREAM=https://github.com/wangx700/vllm-ascend.git
+VLLM_ASCEND_COMMIT=7f70843d389a2d86b295c8291a33157d09951396
+FSDP_TURBO_UPSTREAM=https://gitcode.com/M_Change/FSDPTurbo.git
+FSDP_TURBO_COMMIT=49ad3d201a294be6232fae98506a09aa0cf34f9c
