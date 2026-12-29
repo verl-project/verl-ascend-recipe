@@ -42,3 +42,15 @@ python -c "import torch, torch_npu; assert torch.npu.is_available(), 'NPU unavai
 ```
 
 训练启动方式见 [readme.md](readme.md)。启动前将 FSDPTurbo 路径追加到 CANN 设置后的 `PYTHONPATH`。
+
+## 可选优化的检查
+
+`install.sh` 在各依赖构建前应用对应补丁，原启动入口不要求打开缓存或 EP 筛选。推荐在独立工作目录验证。手工安装时，在原有 verl 公共补丁和 FSDPTurbo 专用补丁之后再应用 `verl-mxfp8-runtime.patch`。其余三个新增补丁各自应用到对应依赖的固定版本，详见 [补丁清单](readme.md#patch-清单fsdp_turbo)。
+
+在已安装 PyTorch 的环境中，从工作目录运行以下 CPU 用例。它们检查专家归属和导出顺序、缓存生命周期和失效、QKV 输入复用边界。八卡训练仍需单独验证 HBM 峰值、反向梯度、权重刷新和实际 log-prob 偏差。
+
+```bash
+python verl/tests/workers/engine/test_ep_local_export.py
+python FSDPTurbo/tests/unit/test_engine_weight_cache.py
+python torchao-ascend/tests/test_qkv_reuse.py
+```

@@ -73,6 +73,7 @@ python -m pip install 'cmake>=3.26.1' ninja 'setuptools-scm>=8' 'setuptools-rust
 
 step "Install vLLM"
 clone_at vllm https://github.com/vllm-project/vllm.git ced6857afa0ea7b2e3f0846a62e1394e90f15607
+apply_recipe_patches vllm "$recipe_dir/patch/vllm-ep-refit.patch"
 # The recipe uses torch 2.10. The upstream isolated build requests torch 2.13.
 VLLM_TARGET_DEVICE=empty python -m pip install --no-build-isolation -e "$work_dir/vllm"
 
@@ -84,15 +85,21 @@ COMPILE_CUSTOM_KERNELS=1 python -m pip install --no-build-isolation --no-deps -e
 
 step "Install FSDPTurbo, verl and training extensions"
 clone_at FSDPTurbo "${FSDPTURBO_URL:-https://gitcode.com/Ascend/FSDPTurbo.git}" db33a84024bc263bb95f06e1353caf992060d4fe
+apply_recipe_patches FSDPTurbo "$recipe_dir/patch/fsdpturbo-weight-cache.patch"
 python -m pip install -e "$work_dir/FSDPTurbo"
 
 clone_at verl https://github.com/verl-project/verl.git 07ba1a854e57356ccf1c9d604898607a88e3da3e
-apply_recipe_patches verl "$recipe_dir/../patch/verl.patch" "$recipe_dir/patch/verl-fsdp-turbo.patch"
+# The runtime patch overlaps both older layers. Support fresh and already patched workspaces.
+if ! git -C verl apply --reverse --check "$recipe_dir/patch/verl-mxfp8-runtime.patch" 2>/dev/null; then
+    apply_recipe_patches verl "$recipe_dir/../patch/verl.patch" "$recipe_dir/patch/verl-fsdp-turbo.patch"
+    apply_recipe_patches verl "$recipe_dir/patch/verl-mxfp8-runtime.patch"
+fi
 # Use the vLLM-Ascend Triton version instead of verl's shared NPU pin.
 python -m pip install -r <(sed '/^triton-ascend==/d' verl/requirements-npu.txt)
 python -m pip install --no-deps -e "$work_dir/verl"
 
 clone_at torchao-ascend https://gitcode.com/Ascend/torchao-ascend.git a92753dee6e6cc625eca1f5943f0ec07459bfab0
+apply_recipe_patches torchao-ascend "$recipe_dir/patch/torchao-ascend-lp-ag.patch"
 python -m pip install --no-deps 'torchao==0.18.0' -e "$work_dir/torchao-ascend"
 clone_at MindSpeed-Ops https://gitcode.com/ascend/MindSpeed-Ops.git b1ef3adcfc2f0a2932d6b2eb831f275fe1daacfb
 python -m pip install --no-build-isolation --no-deps -e "$work_dir/MindSpeed-Ops"
