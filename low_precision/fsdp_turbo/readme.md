@@ -52,6 +52,8 @@ python verl-ascend-recipe/low_precision/tool/smart_create_quant_weight_dir.py \
 
 ## 启动训练
 
+可选的 [V2 路由重放（R3）对照](r3.md) 提供独立的补丁、CPU 检查和单步启动命令。默认入口不启用 R3。
+
 按实际数据/权重路径修改 `examples/Qwen3.5-35B-A3B/run_qwen3_5_35b_fsdp_turbo_mxfp8.sh`（`MODEL_PATH` 默认已指向上一步生成的 MXFP8 目录名）。训练启动前设置（**追加式**，覆盖式会丢 CANN 注入路径、致 vLLM 子进程 `No module named 'acl'`）：
 
 ```bash

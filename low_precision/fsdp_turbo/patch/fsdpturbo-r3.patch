@@ -1,0 +1,660 @@
+diff --git a/fsdp_turbo/fsdp_turbo.py b/fsdp_turbo/fsdp_turbo.py
+--- a/fsdp_turbo/fsdp_turbo.py
++++ b/fsdp_turbo/fsdp_turbo.py
+@@ -42,4 +42,5 @@
+ from fsdp_turbo.memory.swap.swap_manager import SwapManager
+ from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig, uses_hybrid_cp_zigzag_layout
++from fsdp_turbo.rl_accelerate.router_replay import RouterReplayController, router_replay_modules
+ from fsdp_turbo.distributed.expert_parallel.expert_parallel import (
+     expert_parallelize_modules,
+@@ -64,4 +65,5 @@
+         self.config = config
+         self.model = model
++        self.router_replay_controller: RouterReplayController | None = None
+         self.swap_manager: SwapManager | None = None
+
+@@ -74,4 +76,5 @@
+         self.apply_ep_modules()
+         self.apply_vp_modules()
++        self.apply_router_replay_modules()
+         self.apply_pre_fsdp_module_hooks()
+         self.apply_recompute_modules()
+@@ -292,4 +295,7 @@
+         def mxfp8_context_factory(module):
+             contexts = [] if replay_context is None else [replay_context]
++            controller = self.router_replay_controller
++            if controller is not None:
++                contexts.append(lambda: (nullcontext(), controller.capture_replay_context(module)))
+             if module is not None and quant_config is not None:
+                 quant_config.recompute_mark_fn(module)
+@@ -365,4 +371,24 @@
+         return self.model(*args, **kwargs)
+
++    def apply_router_replay_modules(self) -> None:
++        """Install model-agnostic MoE Rollout Routing Replay hooks before recompute/FSDP."""
++        plan = self.config.rl_accelerate.router_replay_plan
++        if not plan.enabled:
++            return
++        cp_size = self.parallel_state.get_cp_group_size()
++        cp_rank = self.parallel_state.get_cp_rank() if cp_size > 1 else 0
++        controller = router_replay_modules(
++            self.model,
++            plan,
++            cp_rank=cp_rank,
++            cp_size=cp_size,
++            zigzag=uses_hybrid_cp_zigzag_layout(self.config.distributed.cp_plan),
++        )
++        self.router_replay_controller = controller
++
++    def on_step_end(self):
++        if self.router_replay_controller is not None:
++            self.router_replay_controller.clear()
++
+     def close(self):
+         runtime = getattr(self.model, "_moonep_runtime", None)
+diff --git a/fsdp_turbo/fsdp_turbo_config.py b/fsdp_turbo/fsdp_turbo_config.py
+--- a/fsdp_turbo/fsdp_turbo_config.py
++++ b/fsdp_turbo/fsdp_turbo_config.py
+@@ -24,4 +24,5 @@
+ import yaml
+
++from fsdp_turbo.rl_accelerate.router_replay.router_replay import RouterReplayPlanConfig
+ from fsdp_turbo.memory.memfabric_adapter.config import DramPoolConfig, DramRegionConfig
+ from fsdp_turbo.utils.dtype import get_dtype
+@@ -573,4 +574,9 @@
+
+ @dataclass
++class RLAccelerateConfig:
++    router_replay_plan: RouterReplayPlanConfig = field(default_factory=RouterReplayPlanConfig)
++
++
++@dataclass
+ class FSDPTurboConfig:
+     """Training configuration normalized and validated on construction."""
+@@ -586,4 +592,5 @@
+     memory: MemoryConfig = field(default_factory=MemoryConfig)
+     quantization: QuantizationConfig = field(default_factory=QuantizationConfig)
++    rl_accelerate: RLAccelerateConfig = field(default_factory=RLAccelerateConfig)
+     # Shared remote-memory-pool (ralloc) connection detail used when any
+     # feature's ``backend`` switch is 'bigmemory'.
+@@ -606,4 +613,5 @@
+         self.validate_module_patches()
+         self.validate_ep_config()
++        self.validate_router_replay_config()
+         self.validate_engram_config()
+         self.validate_chunk_batch_config()
+@@ -617,4 +625,42 @@
+         self.validate_profile_config()
+         self.validate_optimizer_config()
++
++    def validate_router_replay_config(self) -> None:
++        """Validate rl_accelerate.router_replay_plan settings."""
++        if self.rl_accelerate is None:
++            self.rl_accelerate = RLAccelerateConfig()
++        if not isinstance(self.rl_accelerate, RLAccelerateConfig):
++            raise ValueError("rl_accelerate must be an RLAccelerateConfig instance.")
++        plan = self.rl_accelerate.router_replay_plan
++        if plan is None:
++            plan = RouterReplayPlanConfig()
++            self.rl_accelerate.router_replay_plan = plan
++        if not isinstance(plan, RouterReplayPlanConfig):
++            raise ValueError("rl_accelerate.router_replay_plan must be a RouterReplayPlanConfig instance.")
++        if plan.mode not in ("disabled", "rollout_routing_replay"):
++            raise ValueError(
++                f"Unsupported rl_accelerate.router_replay_plan.mode: {plan.mode!r}; "
++                "expected 'disabled' or 'rollout_routing_replay'."
++            )
++        if not isinstance(plan.apply_modules, list) or not all(
++            isinstance(pattern, str) and pattern.strip() for pattern in plan.apply_modules
++        ):
++            raise ValueError("rl_accelerate.router_replay_plan.apply_modules must be a list of non-empty strings.")
++        if plan.enabled and not plan.apply_modules:
++            raise ValueError(
++                "rl_accelerate.router_replay_plan.apply_modules must be non-empty when router replay is enabled."
++            )
++        if plan.num_experts is not None and (
++            not isinstance(plan.num_experts, int) or isinstance(plan.num_experts, bool) or plan.num_experts <= 0
++        ):
++            raise ValueError("rl_accelerate.router_replay_plan.num_experts must be a positive integer.")
++        if plan.enabled and plan.num_experts is None:
++            raise ValueError(
++                "rl_accelerate.router_replay_plan.num_experts must be a positive integer when router replay is enabled."
++            )
++        if plan.enabled and self.distributed.ep_plan.fixed_router:
++            raise ValueError("rl_accelerate.router_replay_plan cannot be enabled together with ep_plan.fixed_router.")
++        if plan.enabled and self.memory.chunk_batch:
++            raise ValueError("rl_accelerate.router_replay_plan cannot be enabled together with memory.chunk_batch.")
+
+     def validate_optimizer_config(self):
+@@ -1868,4 +1914,11 @@
+         memory_cfg = MemoryConfig()
+
++    # Extract rl_accelerate sub-config
++    rl_accelerate_raw = raw.pop("rl_accelerate", None)
++    if rl_accelerate_raw is not None:
++        rl_accelerate_cfg = _dict_to_dataclass(RLAccelerateConfig, rl_accelerate_raw)
++    else:
++        rl_accelerate_cfg = RLAccelerateConfig()
++
+     # Extract quantization sub-config
+     quantization_raw = raw.pop("quantization", None)
+@@ -1898,4 +1951,5 @@
+         memory=memory_cfg,
+         quantization=quantization_cfg,
++        rl_accelerate=rl_accelerate_cfg,
+         dram_pool=dram_pool_cfg,
+         **filtered_raw,
+diff --git a/fsdp_turbo/models/qwen/qwen3_5_moe/modeling_qwen3_5_moe.py b/fsdp_turbo/models/qwen/qwen3_5_moe/modeling_qwen3_5_moe.py
+--- a/fsdp_turbo/models/qwen/qwen3_5_moe/modeling_qwen3_5_moe.py
++++ b/fsdp_turbo/models/qwen/qwen3_5_moe/modeling_qwen3_5_moe.py
+@@ -37,4 +37,5 @@
+ )
+
++from fsdp_turbo.rl_accelerate.router_replay import resolve_router_replay
+ from fsdp_turbo.distributed.context_parallel.batch import (
+     cal_split_sizes,
+@@ -362,5 +363,11 @@
+         batch_size, sequence_length, hidden_size = hidden_states.shape
+         flattened_states = hidden_states.reshape(-1, hidden_size)
+-        _, routing_weights, selected_experts = self.gate(flattened_states)
++        router_logits, routing_weights, native = self.gate(flattened_states)
++        selected_experts = resolve_router_replay(native)
++        if selected_experts is not native:
++            # Use the actor's differentiable probabilities for the rollout IDs, in their original order.
++            probs = torch.nn.functional.softmax(router_logits, dtype=torch.float32, dim=-1)
++            weights = probs.gather(-1, selected_experts.long())
++            routing_weights = (weights / weights.sum(dim=-1, keepdim=True)).to(router_logits.dtype)
+         expert_output = self.experts(flattened_states, selected_experts, routing_weights)
+         shared_output = self.shared_expert(flattened_states)
+diff --git a/fsdp_turbo/rl_accelerate/__init__.py b/fsdp_turbo/rl_accelerate/__init__.py
+new file mode 100644
+--- /dev/null
++++ b/fsdp_turbo/rl_accelerate/__init__.py
+@@ -0,0 +1,13 @@
++# Copyright 2026 Huawei Technologies Co., Ltd.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
+diff --git a/fsdp_turbo/rl_accelerate/router_replay/__init__.py b/fsdp_turbo/rl_accelerate/router_replay/__init__.py
+new file mode 100644
+--- /dev/null
++++ b/fsdp_turbo/rl_accelerate/router_replay/__init__.py
+@@ -0,0 +1,28 @@
++# Copyright 2026 Huawei Technologies Co., Ltd.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Model-agnostic MoE Rollout Routing Replay."""
++
++from .router_replay import (
++    RouterReplayController,
++    RouterReplayPlanConfig,
++    resolve_router_replay,
++    router_replay_modules,
++)
++
++__all__ = [
++    "RouterReplayController",
++    "RouterReplayPlanConfig",
++    "resolve_router_replay",
++    "router_replay_modules",
++]
+diff --git a/fsdp_turbo/rl_accelerate/router_replay/router_replay.py b/fsdp_turbo/rl_accelerate/router_replay/router_replay.py
+new file mode 100644
+--- /dev/null
++++ b/fsdp_turbo/rl_accelerate/router_replay/router_replay.py
+@@ -0,0 +1,436 @@
++# Copyright 2026 Huawei Technologies Co., Ltd.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Explicit MoE Rollout Routing Replay."""
++
++from contextlib import AbstractContextManager, nullcontext
++from contextvars import ContextVar
++from dataclasses import dataclass, field
++import inspect
++import logging
++from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
++
++import torch
++from torch import nn
++
++from fsdp_turbo.utils.log import print_rank
++from fsdp_turbo.utils.str_match import module_name_match
++
++logger = logging.getLogger(__name__)
++
++_VALID_ROUTE_DTYPES = (torch.uint8, torch.int16, torch.int32, torch.int64)
++_UNSET = object()
++_ACTIVE_CONTROLLER: ContextVar[Optional["RouterReplayController"]] = ContextVar(
++    "fsdp_turbo_router_replay_controller", default=None
++)
++_ACTIVE_TARGET: ContextVar[Optional["_RouterTarget"]] = ContextVar("fsdp_turbo_router_replay_target", default=None)
++
++
++@dataclass
++class RouterReplayPlanConfig:
++    """Configuration for MoE Rollout Routing Replay."""
++
++    mode: Literal["disabled", "rollout_routing_replay"] = "disabled"
++    apply_modules: List[str] = field(default_factory=list)
++    num_experts: Optional[int] = None
++
++    @property
++    def enabled(self) -> bool:
++        return self.mode != "disabled"
++
++
++def router_replay_modules(
++    model: nn.Module,
++    plan: RouterReplayPlanConfig,
++    *,
++    cp_rank: int = 0,
++    cp_size: int = 1,
++    zigzag: bool = False,
++) -> Optional["RouterReplayController"]:
++    """Install Rollout Routing Replay hooks onto ``model``."""
++    if not plan.enabled:
++        return None
++    if getattr(model, "_router_replay_controller", None) is not None:
++        raise RuntimeError("Rollout Routing Replay is already installed on this model.")
++
++    targets_and_mods, total_decoder_layers = _resolve_router_targets(model, plan.apply_modules, plan.num_experts)
++    owned_ids = _collect_owned_module_ids(model, [t.fqn for t, _ in targets_and_mods])
++    controller = RouterReplayController(
++        [t for t, _ in targets_and_mods],
++        total_decoder_layers,
++        num_experts=plan.num_experts,
++        cp_rank=cp_rank,
++        cp_size=cp_size,
++        zigzag=zigzag,
++        owned_module_ids=owned_ids,
++    )
++
++    for target, mod in targets_and_mods:
++        mod.forward = _RouterForwardWrapper(mod, controller, target)
++
++    def _root_pre_hook(_module: nn.Module, args: tuple, kwargs: dict):
++        if "routed_experts" in kwargs:
++            kwargs = dict(kwargs)
++            controller.set_routed_experts(kwargs.pop("routed_experts"), device=_find_input_device(args, kwargs))
++        else:
++            controller.clear()
++        return args, kwargs
++
++    model.register_forward_pre_hook(_root_pre_hook, with_kwargs=True, prepend=True)
++    setattr(model, "supports_rollout_router_replay", True)
++    setattr(model, "_router_replay_controller", controller)
++
++    print_rank(
++        logger.info,
++        f"[Rollout Routing Replay] Enabled {plan.mode} on {len(targets_and_mods)} router(s) "
++        f"(total_decoder_layers={total_decoder_layers}).",
++    )
++    return controller
++
++
++def resolve_router_replay(
++    native_indices: torch.Tensor,
++    layer_idx: Optional[int] = None,
++    *,
++    controller: Optional["RouterReplayController"] = None,
++) -> torch.Tensor:
++    """Replace native top-k expert indices with active rollout routes."""
++    controller = _ACTIVE_CONTROLLER.get() if controller is None else controller
++    if controller is None or not controller.is_active:
++        return native_indices
++    if layer_idx is None:
++        target = _ACTIVE_TARGET.get()
++        if target is None:
++            raise ValueError("layer_idx is required when calling resolve_router_replay() outside a wrapped router.")
++        return controller.resolve_experts(native_indices, target)
++    return controller.resolve_by_layer_index(native_indices, layer_idx)
++
++
++@dataclass(frozen=True)
++class _RouteSnapshot:
++    routes: torch.Tensor
++    use_absolute_layer_idx: bool
++    num_tokens: int
++    top_k: int
++
++
++class _ReplaySnapshotContext(AbstractContextManager):
++    """Re-entrant context binding a frozen snapshot for checkpoint recomputation."""
++
++    def __init__(self, scoped_var: ContextVar[Any], snapshot: Optional[_RouteSnapshot]) -> None:
++        self._scoped_var = scoped_var
++        self._snapshot = snapshot
++        self._tokens: List[Any] = []
++
++    def __enter__(self) -> "_ReplaySnapshotContext":
++        self._tokens.append(self._scoped_var.set(self._snapshot))
++        return self
++
++    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
++        if self._tokens:
++            self._scoped_var.reset(self._tokens.pop())
++
++
++class RouterReplayController:
++    """Per-model controller coordinating Rollout Routing Replay."""
++
++    def __init__(
++        self,
++        targets: Sequence["_RouterTarget"],
++        total_decoder_layers: int,
++        *,
++        num_experts: int,
++        cp_rank: int = 0,
++        cp_size: int = 1,
++        zigzag: bool = False,
++        owned_module_ids: Optional[Sequence[int]] = None,
++    ) -> None:
++        self.targets: Tuple[_RouterTarget, ...] = tuple(targets)
++        self.total_decoder_layers = total_decoder_layers
++        self.num_experts = num_experts
++        self.cp_rank = cp_rank
++        self.cp_size = cp_size
++        self.zigzag = zigzag
++
++        self._layer_to_target: Dict[int, _RouterTarget] = {t.layer_idx: t for t in self.targets}
++        self._active_snapshot: Optional[_RouteSnapshot] = None
++        self._scoped_snapshot: ContextVar[Any] = ContextVar(f"router_replay_snapshot_{id(self)}", default=_UNSET)
++        self._resolve_count: int = 0
++        self._owned_module_ids: set[int] = set(owned_module_ids) if owned_module_ids is not None else set()
++
++    def _current_snapshot(self) -> Optional[_RouteSnapshot]:
++        scoped = self._scoped_snapshot.get()
++        return self._active_snapshot if scoped is _UNSET else scoped
++
++    @property
++    def is_active(self) -> bool:
++        return self._current_snapshot() is not None
++
++    @property
++    def num_moe_layers(self) -> int:
++        return len(self.targets)
++
++    @property
++    def resolve_count(self) -> int:
++        return self._resolve_count
++
++    def set_routed_experts(
++        self, routed_experts: Optional[torch.Tensor], *, device: Optional[torch.device] = None
++    ) -> None:
++        """Freeze rollout routes for the current forward pass, or clear when ``None``."""
++        if routed_experts is None:
++            self.clear()
++            return
++        if not isinstance(routed_experts, torch.Tensor) or routed_experts.is_nested:
++            raise TypeError("routed_experts must be a dense torch.Tensor or None.")
++        if routed_experts.dtype not in _VALID_ROUTE_DTYPES:
++            raise TypeError(f"routed_experts must use integer dtype, got {routed_experts.dtype}.")
++        if routed_experts.ndim != 4:
++            raise ValueError(
++                f"routed_experts must be 4D [batch, seq, num_layers, top_k], got shape {tuple(routed_experts.shape)}."
++            )
++
++        num_slots = routed_experts.shape[-2]
++        if num_slots == self.total_decoder_layers:
++            use_absolute_layer_idx = True
++        elif num_slots == self.num_moe_layers:
++            use_absolute_layer_idx = False
++        else:
++            raise ValueError(
++                f"routed_experts layer slots ({num_slots}) must match "
++                f"total_decoder_layers={self.total_decoder_layers} or num_moe_layers={self.num_moe_layers}."
++            )
++
++        routes = routed_experts.detach().clone()
++        if routes.dtype in (torch.uint8, torch.int16):
++            routes = routes.to(dtype=torch.int32)
++        if device is not None and routes.device != device:
++            routes = routes.to(device=device, non_blocking=True)
++
++        self._active_snapshot = _RouteSnapshot(
++            routes=routes,
++            use_absolute_layer_idx=use_absolute_layer_idx,
++            num_tokens=int(routes.shape[0] * routes.shape[1]),
++            top_k=int(routes.shape[-1]),
++        )
++
++    def capture_replay_context(self, module: Optional[nn.Module] = None) -> AbstractContextManager:
++        """Capture the current snapshot for checkpoint recomputation."""
++        if module is not None and self._owned_module_ids and id(module) not in self._owned_module_ids:
++            return nullcontext()
++        return _ReplaySnapshotContext(self._scoped_snapshot, self._active_snapshot)
++
++    def resolve_experts(self, native_indices: torch.Tensor, target: "_RouterTarget") -> torch.Tensor:
++        """Return replayed expert IDs with device-side fallback on sentinel/duplicate rows."""
++        snapshot = self._current_snapshot()
++        if snapshot is None:
++            return native_indices
++        if native_indices.shape[-1] != snapshot.top_k:
++            raise ValueError(
++                f"Router {target.fqn} top_k={native_indices.shape[-1]} != routed_experts top_k={snapshot.top_k}."
++            )
++
++        slot_idx = target.layer_idx if snapshot.use_absolute_layer_idx else target.moe_idx
++        replayed = snapshot.routes[:, :, slot_idx, :]
++        global_tokens = int(replayed.shape[0] * replayed.shape[1])
++        local_tokens = native_indices.numel() // snapshot.top_k
++        if global_tokens != local_tokens:
++            if self.cp_size > 1 and global_tokens == local_tokens * self.cp_size:
++                replayed = _slice_sequence_for_cp(replayed, self.cp_rank, self.cp_size, self.zigzag)
++            else:
++                raise ValueError(
++                    f"routed_experts token count {global_tokens} does not match {target.fqn} "
++                    f"token count {local_tokens} (cp_size={self.cp_size})."
++                )
++
++        replayed = replayed.reshape(native_indices.shape)
++        if replayed.device != native_indices.device:
++            replayed = replayed.to(device=native_indices.device)
++
++        fallback_mask = ((replayed < 0) | (replayed >= self.num_experts)).any(dim=-1, keepdim=True)
++        if snapshot.top_k > 1:
++            sorted_replayed = torch.sort(replayed, dim=-1).values
++            fallback_mask = fallback_mask | (sorted_replayed[..., 1:] == sorted_replayed[..., :-1]).any(
++                dim=-1, keepdim=True
++            )
++        if replayed.dtype != native_indices.dtype:
++            replayed = replayed.to(dtype=native_indices.dtype)
++        self._resolve_count += 1
++        return torch.where(fallback_mask, native_indices, replayed)
++
++    def resolve_by_layer_index(self, native_indices: torch.Tensor, layer_idx: int) -> torch.Tensor:
++        """Resolve replay indices by registered decoder ``layer_idx``."""
++        snapshot = self._current_snapshot()
++        if snapshot is None:
++            return native_indices
++        target = self._layer_to_target.get(layer_idx)
++        if target is None:
++            raise ValueError(f"layer_idx={layer_idx} is not registered in RouterReplayController.")
++        return self.resolve_experts(native_indices, target)
++
++    def clear(self) -> None:
++        self._active_snapshot = None
++
++
++class _RouterForwardWrapper:
++    """Thin wrapper binding controller/target context and verifying resolve_router_replay() is called."""
++
++    def __init__(self, module: nn.Module, controller: RouterReplayController, target: "_RouterTarget") -> None:
++        self._orig_forward = module.forward
++        self.controller = controller
++        self.target = target
++        self.__signature__ = inspect.signature(self._orig_forward)
++
++    def __call__(self, *args, **kwargs):
++        if not self.controller.is_active:
++            return self._orig_forward(*args, **kwargs)
++        before = self.controller.resolve_count
++        ctrl_tok = _ACTIVE_CONTROLLER.set(self.controller)
++        tgt_tok = _ACTIVE_TARGET.set(self.target)
++        try:
++            out = self._orig_forward(*args, **kwargs)
++        finally:
++            _ACTIVE_TARGET.reset(tgt_tok)
++            _ACTIVE_CONTROLLER.reset(ctrl_tok)
++        if self.controller.resolve_count == before:
++            raise RuntimeError(
++                f"Rollout Routing Replay active on {self.target.fqn!r} (layer_idx={self.target.layer_idx}), "
++                "but resolve_router_replay() was not called."
++            )
++        return out
++
++
++@dataclass(frozen=True)
++class _RouterTarget:
++    fqn: str
++    layer_idx: int
++    moe_idx: int
++    num_experts: int
++
++
++def _resolve_router_targets(
++    model: nn.Module,
++    apply_modules: Sequence[str],
++    num_experts: Optional[int],
++) -> Tuple[List[Tuple[_RouterTarget, nn.Module]], int]:
++    if not apply_modules:
++        raise ValueError("router_replay_plan.apply_modules must be non-empty when enabled.")
++    if not isinstance(num_experts, int) or isinstance(num_experts, bool) or num_experts <= 0:
++        raise ValueError("router_replay_plan.num_experts must be a positive integer when enabled.")
++
++    raw_targets: List[Tuple[str, nn.Module]] = []
++    seen_ids: set[int] = set()
++    named = list(model.named_modules())
++    for pattern in apply_modules:
++        for name, mod in named:
++            if module_name_match(pattern, name) and id(mod) not in seen_ids:
++                seen_ids.add(id(mod))
++                raw_targets.append((name, mod))
++    if not raw_targets:
++        raise RuntimeError(f"Rollout Routing Replay matched no modules for apply_modules={list(apply_modules)!r}.")
++
++    candidate_slots = [_find_layer_slot_candidates(model, fqn) for fqn, _ in raw_targets]
++    has_resolved = any(bool(slots) for slots in candidate_slots)
++    if has_resolved and any(not slots for slots in candidate_slots):
++        raise ValueError("Cannot mix nn.ModuleList router targets with targets lacking a layer index.")
++
++    chosen_depth = 0
++    if has_resolved:
++        for depth in range(min(len(slots) for slots in candidate_slots)):
++            depth_indices = [slots[depth][0] for slots in candidate_slots]
++            if len(set(depth_indices)) == len(depth_indices):
++                chosen_depth = depth
++                break
++
++    resolved = [
++        (slots[chosen_depth][0] if slots else None, slots[chosen_depth][1] if slots else None, fqn, mod)
++        for (fqn, mod), slots in zip(raw_targets, candidate_slots)
++    ]
++    if has_resolved:
++        resolved.sort(key=lambda item: item[0])
++        layer_indices = [int(item[0]) for item in resolved]
++        if len(set(layer_indices)) != len(layer_indices):
++            raise ValueError(f"Duplicate layer_idx matched for router replay: {layer_indices}.")
++        max_container_len = max((item[1] for item in resolved if item[1] is not None), default=0)
++        max_layer_bound = max(layer_indices) + 1
++        total_decoder_layers = max(max_container_len, max_layer_bound)
++    else:
++        layer_indices = list(range(len(resolved)))
++        total_decoder_layers = len(resolved)
++
++    targets = [
++        (_RouterTarget(fqn=fqn, layer_idx=layer_idx, moe_idx=moe_idx, num_experts=num_experts), mod)
++        for moe_idx, ((_, _, fqn, mod), layer_idx) in enumerate(zip(resolved, layer_indices))
++    ]
++    return targets, total_decoder_layers
++
++
++def _collect_owned_module_ids(model: nn.Module, target_fqns: Sequence[str]) -> set[int]:
++    owned: set[int] = {id(model)}
++    for fqn in target_fqns:
++        parts = fqn.split(".") if fqn else []
++        for end in range(1, len(parts) + 1):
++            owned.add(id(model.get_submodule(".".join(parts[:end]))))
++    return owned
++
++
++def _find_layer_slot_candidates(model: nn.Module, fqn: str) -> List[Tuple[int, int]]:
++    parts = fqn.split(".")
++    positional_slots: List[Tuple[int, int]] = []
++    for idx in range(len(parts) - 1, -1, -1):
++        if not parts[idx].isdigit():
++            continue
++        container = model if idx == 0 else model.get_submodule(".".join(parts[:idx]))
++        if isinstance(container, nn.ModuleList):
++            slot_idx = int(parts[idx])
++            layer_idx = getattr(container[slot_idx], "layer_idx", None)
++            if isinstance(layer_idx, int) and not isinstance(layer_idx, bool) and layer_idx >= 0:
++                return [(layer_idx, len(container))]
++            positional_slots.append((slot_idx, len(container)))
++    return positional_slots
++
++
++def _find_layer_slot(model: nn.Module, fqn: str) -> Tuple[Optional[int], Optional[int]]:
++    candidates = _find_layer_slot_candidates(model, fqn)
++    return candidates[0] if candidates else (None, None)
++
++
++def _slice_sequence_for_cp(tensor: torch.Tensor, cp_rank: int, cp_size: int, zigzag: bool) -> torch.Tensor:
++    if cp_size <= 1:
++        return tensor
++    seq_len = tensor.shape[1]
++    if not zigzag:
++        if seq_len % cp_size != 0:
++            raise ValueError(f"Sequence length {seq_len} is not divisible by cp_size={cp_size}.")
++        chunk = seq_len // cp_size
++        return tensor.narrow(1, cp_rank * chunk, chunk)
++    parts = 2 * cp_size
++    if seq_len % parts != 0:
++        raise ValueError(f"Sequence length {seq_len} is not divisible by 2 * cp_size={parts} for zigzag CP.")
++    chunk = seq_len // parts
++    return torch.cat(
++        (tensor.narrow(1, cp_rank * chunk, chunk), tensor.narrow(1, (parts - 1 - cp_rank) * chunk, chunk)), dim=1
++    )
++
++
++def _find_input_device(args: tuple, kwargs: dict) -> Optional[torch.device]:
++    for val in (
++        kwargs.get("input_ids"),
++        kwargs.get("inputs_embeds"),
++        kwargs.get("hidden_states"),
++        *args,
++        *kwargs.values(),
++    ):
++        if isinstance(val, torch.Tensor):
++            return val.device
++    return None
