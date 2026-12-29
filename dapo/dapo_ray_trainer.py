@@ -122,7 +122,8 @@ class RayDAPOTrainer(RayPPOTrainer):
         # add tqdm
         progress_bar = tqdm(total=self.total_training_steps, initial=self.global_steps, desc="Training Progress")
 
-        # we start from step 1
+        # Derive the epoch from completed steps before advancing to the next update.
+        current_epoch = self.global_steps // len(self.train_dataloader)
         self.global_steps += 1
         self.gen_steps += 1
         last_val_metrics = None
@@ -139,7 +140,6 @@ class RayDAPOTrainer(RayPPOTrainer):
         batch = None
         num_prompt_in_batch = 0
         num_gen_batches = 0
-        current_epoch = self.global_steps // len(self.train_dataloader)
 
         for epoch in range(current_epoch, self.config.trainer.total_epochs):
             for batch_dict in self.train_dataloader:
