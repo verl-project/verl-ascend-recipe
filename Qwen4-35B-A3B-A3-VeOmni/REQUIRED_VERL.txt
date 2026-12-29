@@ -1,0 +1,30 @@
+# All four component histories are hosted on separate branches of this fork.
+# The root installer handles only the verl package.
+UPSTREAM=https://github.com/JeffDamon/verl-ascend-recipe.git
+MODE=pinned_commit
+COMMIT=d5185ecc9dd7c2c14ed3abcedacefd947dc69a0a
+PIP_INSTALL=pip install verl@git+https://github.com/JeffDamon/verl-ascend-recipe.git@d5185ecc9dd7c2c14ed3abcedacefd947dc69a0a
+RECIPE_FOLDER=Qwen4-35B-A3B-A3-VeOmni
+
+VERL_BRANCH=qwen4-ascend-a3-veomni/verl
+VERL_MAIN=https://github.com/verl-project/verl.git
+VERL_BASE=a36088ec1cc5d5d7c5752876ce67df1a54da1adb
+VERL_TREE=2b8d1316ce26347ab101669bf7a012ad9eb17cb9
+
+VEOMNI_BRANCH=qwen4-ascend-a3-veomni/veomni
+VEOMNI_MAIN=https://github.com/ByteDance-Seed/VeOmni.git
+VEOMNI_BASE=1f557cba23191bba15b28728f3e201e96083b3fa
+VEOMNI_COMMIT=d04bbaa0e856d39fa95ea5cd0e7908971c0e5874
+VEOMNI_TREE=62bfe1da465b13486c6c2ae6f2ee3def37982152
+
+VLLM_BRANCH=qwen4-ascend-a3-veomni/vllm
+VLLM_MAIN=https://github.com/vllm-project/vllm.git
+VLLM_BASE=65ada0c40e18d1100deee9c3deb351326a309e82
+VLLM_COMMIT=65ada0c40e18d1100deee9c3deb351326a309e82
+VLLM_TREE=0139b019ed5ca13cc61937a8c0acb001fe0d750f
+
+VLLM_ASCEND_BRANCH=qwen4-ascend-a3-veomni/vllm-ascend
+VLLM_ASCEND_MAIN=https://github.com/vllm-project/vllm-ascend.git
+VLLM_ASCEND_BASE=62dd0873ce1920746012acff12dbf57ef7f0fdc2
+VLLM_ASCEND_COMMIT=215e90939d499cf0c34771e189396d7faaa57059
+VLLM_ASCEND_TREE=e784cea98ac934b6378046b747d4a911ab15d7de
