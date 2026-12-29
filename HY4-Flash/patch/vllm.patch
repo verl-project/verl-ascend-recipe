@@ -1,0 +1,43 @@
+--- a/vllm/models/hy_v4_flash/model.py
++++ b/vllm/models/hy_v4_flash/model.py
+@@ -266,8 +266,8 @@
+             loaded.add(name)
+         return loaded
+ 
+-    def verify_loaded_parts(self) -> None:
+-        for layer_id in self.config.engram_layer_ids or ():
++    def verify_loaded_parts(self, *, require_engram: bool = True) -> None:
++        for layer_id in (self.config.engram_layer_ids or ()) if require_engram else ():
+             prefix = f"layers.{layer_id - 1}.engram_layer."
+             required = {
+                 prefix + "lookup_table",
+@@ -346,8 +346,8 @@
+         )
+ 
+     @contextmanager
+-    def weight_loading_session(self):
+-        """Audit the complete stream, including interleaved VL tower weights."""
++    def weight_loading_session(self, *, audit_complete_checkpoint: bool = True):
++        """Track duplicate keys and audit complete cold-load streams."""
+         outermost = self._weight_loading_depth == 0
+         if outermost:
+             self.model.loaded_parts.clear()
+@@ -356,7 +356,7 @@
+         self._weight_loading_depth += 1
+         try:
+             yield
+-            if outermost:
++            if outermost and audit_complete_checkpoint:
+                 from vllm.model_executor.model_loader.default_loader import (
+                     DefaultModelLoader,
+                 )
+@@ -377,7 +377,8 @@
+                 DefaultModelLoader(self._load_config).track_weights_loading(
+                     self, self._loaded_weights.copy(), quantized=True
+                 )
+-                self.model.verify_loaded_parts()
++            if outermost:
++                self.model.verify_loaded_parts(require_engram=audit_complete_checkpoint)
+         finally:
+             self._weight_loading_depth -= 1
+             if outermost:

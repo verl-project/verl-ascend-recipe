@@ -1,0 +1,266 @@
+--- a/verl/workers/engine/fsdp/fsdp_turbo_impl.py
++++ b/verl/workers/engine/fsdp/fsdp_turbo_impl.py
+@@ -12,10 +12,15 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import copy
++import math
+ from contextlib import contextmanager
+ 
+ import torch
+-
++import torch.distributed as dist
++from torch.distributed.tensor import DTensor
++
++from verl.utils.device import get_device_id, get_device_name
+ from verl.utils.fsdp_utils import fsdp2_load_full_state_dict
+ 
+ from ..base import EngineRegistry
+@@ -34,7 +39,24 @@
+         from fsdp_turbo.utils.device import set_accelerator_compatible
+ 
+         set_accelerator_compatible()
+-        self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, self.engine_config.turbo_config)
++        config = self.engine_config.turbo_config
++        self.hy4 = getattr(getattr(self.model_config, "hf_config", None), "model_type", None) == "hy_v4_flash"
++        if self.hy4:
++            config = copy.deepcopy(config)
++            config.setdefault("model", {})["engram_storage_backend"] = "host_offload"
++            parallel = config["distributed"]
++            layer = "model.language_model.layers.{*}"
++            blocks = [layer, "model.vision_tower", "model.language_model.embed_tokens", "lm_head"]
++            parallel["fsdp_plan"].update(
++                apply_modules={name: {"reshard_after_forward": True} for name in blocks},
++                hook_modules=[layer, "model.vision_tower"],
++                cast_forward_inputs=False, output_dtype=None,
++            )
++            experts = [layer + ".mlp.experts"]
++            parallel.setdefault("ep_plan", {}).update(
++                apply_modules=experts, apply_efsdp_modules=experts, use_swiglu=False,
++            )
++        self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, config)
+         self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
+             self.engine_config.offload_policy or self.engine_config.forward_only
+         )
+@@ -44,6 +66,19 @@
+             self._process_ulysses_config()
+ 
+     def _build_module(self):
++        if self.hy4:
++            from fsdp_turbo.models.hunyuan.hy4_flash import build_hy4_flash_model
++            from fsdp_turbo.utils.model import set_attn_implementation
++
++            config = self.model_config.hf_config
++            set_attn_implementation(config, "eager")
++            config.text_config.use_cache = False
++            module = build_hy4_flash_model(
++                config, parameter_dtype=torch.float32, engram_storage_backend="host_offload", initialize_host_weights=False
++            )
++            module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
++            return module
++
+         from fsdp_turbo.models.utils import get_model_by_name
+         from fsdp_turbo.utils.model import set_fused_overrides
+ 
+@@ -69,6 +104,31 @@
+     def _build_fsdp_module(self, module):
+         from fsdp_turbo.fsdp_turbo import FSDPTurbo
+ 
++        if self.hy4:
++            from fsdp_turbo.models.hunyuan.hy4_flash import initialize_hy4_flash_model, initialize_hy4_flash_runtime
++            from fsdp_turbo.models.hunyuan.hy4_flash.engram import iter_host_engram_tables
++            from fsdp_turbo.models.hunyuan.hy4_flash.engram_optimizer import Hy4FlashHostEngramAdamW
++            from fsdp_turbo.models.hunyuan.hy4_flash.state_dict_adapter import load_hy4_flash_weights
++
++            self._is_offload_param = self._is_offload_optimizer = False
++            self._uses_fsdp2_cpu_offload_policy = True
++            self.compute_device = torch.device(get_device_name(), get_device_id())
++            module = FSDPTurbo(self.fsdp_turbo_config, module).model
++            self.tables = iter_host_engram_tables(module)
++            for table in self.tables.values():
++                # The lookup's autograd trigger collects sparse gradients separately.
++                table.weight.requires_grad_(False)
++            initialize_hy4_flash_model(
++                module, device=torch.device("cpu"), initialize_weights=False, buffer_device=self.compute_device
++            )
++            self.names = load_hy4_flash_weights(module, self.model_config.local_path)
++            initialize_hy4_flash_runtime(module, self.compute_device)
++            self.row_optimizer = Hy4FlashHostEngramAdamW(
++                self.tables, lr=3e-4, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0
++            )
++            self.rows = {}
++            return module
++
+         full_state = module.state_dict()
+         module = FSDPTurbo(self.fsdp_turbo_config, module).model
+         offload_policy = None
+@@ -125,6 +185,77 @@
+         # FSDP-Turbo owns gradient synchronization.
+         yield
+ 
++    def optimizer_zero_grad(self):
++        super().optimizer_zero_grad()
++        if self.hy4:
++            self.row_optimizer.zero_grad()
++
++    @torch.no_grad()
++    def _hy4_step(self):
++        from fsdp_turbo.training.clip_grads import clip_grad_by_norm, compute_grad_norm
++        gradients = {name: table.row_gradients() for name, table in self.tables.items()}
++        squared = sum(float(g.square().sum()) for _, g in gradients.values())
++        total = torch.tensor(squared, device=self.compute_device)
++        dist.all_reduce(total)
++        params = list(self.module.parameters())
++        norm = math.hypot(compute_grad_norm(params), math.sqrt(total.item()))
++        if not math.isfinite(norm):
++            raise FloatingPointError(f"Non-finite HY4 gradient norm: {norm}")
++        limit = self.optimizer_config.clip_grad
++        clip_grad_by_norm(params, limit, norm)
++        for name, (ids, grad) in gradients.items():
++            grad.mul_(min(1.0, limit / (norm + 1e-6)))
++            self.rows[name] = ids
++        torch.npu.synchronize()  # Wait for clipped gradients to reach CPU before SGD.
++        self.optimizer.step()
++        self.row_optimizer.step()
++        return norm
++
++    def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
++        if self.hy4:
++            return self._hy4_weights(), None
++        return super().get_per_tensor_param(layered_summon, base_sync_done, **kwargs)
++
++    def _hy4_weights(self):
++        state = self.module.state_dict()
++        for name, key in self.names.items():
++            if ".vision_tower." in name:
++                continue
++            table = name.removesuffix(".weight")
++            if table in self.tables:
++                if table in self.rows:
++                    yield from self._hy4_rows(key, self.tables[table], self.rows[table])
++                continue
++            weight = state[name]
++            if ".mlp.experts." in name:
++                # Both engines own the same 64 contiguous experts per rank.
++                weight = weight.to_local()
++                if weight.shape[0] != 64:
++                    raise ValueError(f"Expected 64 local experts for {key}")
++                key += f".local_ep_{64 * dist.get_rank()}"
++            elif isinstance(weight, DTensor):
++                weight = weight.to(self.compute_device, dtype=torch.bfloat16).full_tensor()
++            yield key, weight.to(device="cpu", dtype=torch.bfloat16 if weight.is_floating_point() else weight.dtype)
++
++    def _hy4_rows(self, key, table, rows):
++        def gather(x):
++            result = x.new_empty((dist.get_world_size() * len(x), *x.shape[1:]))
++            dist.all_gather_into_tensor(result, x)
++            return result.cpu()
++
++        counts = gather(torch.tensor([len(rows)], device=self.compute_device, dtype=torch.int32))
++        # All ranks must enter the same collectives, including owners with no rows.
++        for start in range(0, int(counts.max()), 2048):
++            part = rows[start : start + 2048]
++            ids = torch.full((2048,), -1, device=self.compute_device, dtype=torch.long)
++            values = torch.zeros((2048, table.embedding_dim), device=self.compute_device, dtype=torch.bfloat16)
++            ids[: len(part)].copy_(part + table.row_start)
++            values[: len(part)].copy_(table.weight.index_select(0, part))
++            ids, values = gather(ids), gather(values)
++            valid = ids >= 0
++            yield f"{key}.grpo_rows.{start}.ids", ids[valid]
++            yield f"{key}.grpo_rows.{start}.values", values[valid]
++
+     def optimizer_step(self):
+         """
+         Clip gradients, skip update if non-finite, and step optimizer.
+@@ -133,6 +264,8 @@
+             grad_norm (float): Norm of gradients before clipping.
+         """
+         assert self.optimizer_config.clip_grad is not None
++        if self.hy4:
++            return self._hy4_step()
+ 
+         # getattr fallback: some subclasses (e.g. VeOmniEngine) bypass FSDPEngine.__init__.
+         scaler = getattr(self, "scaler", None)
+--- a/verl/utils/tokenizer/tokenizer.py
++++ b/verl/utils/tokenizer/tokenizer.py
+@@ -226,6 +226,8 @@
+                 from transformers.models.glm46v import Glm46VModel
+ 
+                 model_class = Glm46VModel
++            case "HYV4FlashProcessor":
++                pass  # The model computes positions internally.
+             case "MllamaProcessor":
+                 pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
+             case "Gemma4Processor":
+--- a/verl/workers/rollout/vllm_rollout/vllm_async_server.py
++++ b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
+@@ -1198,7 +1198,7 @@
+             #    MooncakeStoreConnector) is invalidated along with the
+             #    local prefix cache — RL-correct hard-reset at every
+             #    weight update boundary, no extra kwargs needed.
+-            if _VLLM_VERSION >= version.parse("0.32.0"):
++            if "mode" in inspect.signature(self.engine.pause_generation).parameters:
+                 await self.engine.pause_generation(mode="abort", clear_cache=reset_prefix_cache)
+             else:
+                 await self.engine.pause_generation(
+--- a/verl/workers/rollout/vllm_rollout/vllm_rollout.py
++++ b/verl/workers/rollout/vllm_rollout/vllm_rollout.py
+@@ -140,7 +140,7 @@
+         job_id = ray.get_runtime_context().get_job_id()
+         self.zmq_handle = f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{self.replica_rank}-rank-{local_rank}.sock"
+ 
+-        self.use_shm = not is_support_ipc()
++        self.use_shm = os.getenv("HY4_GRPO") == "1" or not is_support_ipc()
+         self._delta_weight_transfer_engine_initialized = False
+         if self.use_shm:
+             logger.warning(
+--- a/verl/workers/rollout/vllm_rollout/utils.py
++++ b/verl/workers/rollout/vllm_rollout/utils.py
+@@ -266,6 +266,46 @@
+             # vLLM workers may leave self.device unset on non-CUDA platforms (e.g. NPU);
+             # fall back to the worker's local rank on the current accelerator.
+             self.device = torch.device(f"{get_device_name()}:{self.local_rank}")
++
++        if os.getenv("HY4_GRPO") == "1":
++            model = self.model_runner.get_model()
++            language = model.language_model.model
++            receiver = BucketedWeightReceiver(zmq_handle=self._get_zmq_handle(), device=self.device, use_shm=use_shm)
++            pending = {}
++            with model.rl_weight_loading_session() as load:
++                @torch.no_grad()
++                def load_bucket(weights, is_last):
++                    dense = []
++                    for name, value in weights:
++                        if ".grpo_rows." in name:
++                            key, field = name.rsplit(".", 1)
++                            if field == "ids":
++                                pending[key] = value.cpu()
++                                continue
++                            rows = pending.pop(key)
++                            layer = language.layers[int(name.split(".")[2])]
++                            embedding = layer.engram_layer.multi_head_embedding
++                            local = (rows >= embedding.vocab_start) & (rows < embedding.vocab_end)
++                            indices = rows[local] - embedding.vocab_start
++                            embedding.embedding.weight.index_copy_(0, indices, value.cpu()[local])
++                        elif ".local_ep_" in name:
++                            key, offset = name.split(".local_ep_")
++                            experts = language.layers[int(key.split(".")[2])].mlp.experts.routed_experts
++                            mapping = experts.expert_map_manager.expert_map.cpu()
++                            owned = (mapping >= 0).nonzero(as_tuple=True)[0]
++                            if not torch.equal(owned[mapping[owned].argsort()], torch.arange(64) + int(offset)):
++                                raise ValueError(f"HY4 expert ownership mismatch: {name}")
++                            target = experts.w13_weight if key.endswith(".gate_up_proj") else experts.w2_weight
++                            target.copy_(value.transpose(1, 2))
++                        else:
++                            dense.append((name, value))
++                    if dense:
++                        load(dense)
++                    if is_last and pending:
++                        raise ValueError("Incomplete HY4 row update")
++
++                receiver.receive_weights(on_bucket_received=load_bucket)
++            return
+ 
+         # =========================== step 1: prepare for weight loading ===========================
+         quant_reload_states = None

@@ -1,0 +1,71 @@
+--- a/fsdp_turbo/models/hunyuan/hy4_flash/state_dict_adapter.py
++++ b/fsdp_turbo/models/hunyuan/hy4_flash/state_dict_adapter.py
+@@ -55,13 +55,14 @@
+     checkpoint_dir: str | Path,
+     *,
+     rows_per_chunk: int = 65_536,
+-) -> None:
++) -> dict[str, str]:
+     """Load all persistent model state from a local published or native checkpoint.
+ 
+     FSDP2 storage must already be materialized. Each process reads only
+     its destination slices. The pinned Transformers renaming rules are used
+     for the published layout. Only native tied aliases and the serving
+     draft layers recognized by Transformers are exempt from exact key coverage.
++    Return the native-to-checkpoint names for subsequent rollout updates.
+     """
+     checkpoint_dir = Path(checkpoint_dir)
+     shards = _checkpoint_shards(checkpoint_dir)
+@@ -130,3 +131,4 @@
+                 for start in range(0, local.shape[0], chunk):
+                     stop = min(start + chunk, local.shape[0])
+                     local[start:stop].copy_(source[(slice(offset[0] + start, offset[0] + stop), *trailing)])
++    return covered
+--- a/fsdp_turbo/models/hunyuan/hy4_flash/engram.py
++++ b/fsdp_turbo/models/hunyuan/hy4_flash/engram.py
+@@ -42,7 +42,7 @@
+         owner_ids = received[is_row] - table.row_start
+         vectors = table.weight.new_zeros((received.numel(), table.embedding_dim))
+         vectors[is_row] = table.weight.detach().index_select(0, owner_ids)
+-        vectors = vectors.to(row_ids.device)
++        vectors = vectors.to(device=row_ids.device, dtype=torch.bfloat16)
+ 
+         response = vectors.new_empty((send_ids.numel(), table.embedding_dim))
+         dist.all_to_all_single(response, vectors, send_sizes, recv_sizes, group=group)
+@@ -57,6 +57,7 @@
+     def backward(ctx, gradient):
+         sample_positions, is_row, owner_ids = ctx.saved_tensors
+         table = ctx.table
++        gradient = gradient.to(table.weight.dtype)
+         requests_grad = gradient.new_zeros((sum(ctx.send_sizes), table.embedding_dim))
+         requests_grad.index_add_(0, sample_positions, gradient.reshape(-1, table.embedding_dim))
+         owner_grad = gradient.new_empty((sum(ctx.recv_sizes), table.embedding_dim))
+@@ -66,7 +67,7 @@
+ 
+ 
+ class HostEngramEmbedding(nn.Module):
+-    """Store an EP-owned BF16 table on CPU and collect only its active row gradients."""
++    """Store an EP-owned table on CPU and collect only its active row gradients."""
+ 
+     uses_host_offload = True
+ 
+@@ -97,7 +98,7 @@
+         self._rows_per_owner = (self.num_embeddings + mesh.size() - 1) // mesh.size()
+         self.row_start = mesh.get_local_rank() * self._rows_per_owner
+         local_rows = max(0, min(self._rows_per_owner, self.num_embeddings - self.row_start))
+-        local_weight = torch.empty(local_rows, self.embedding_dim, device="cpu", dtype=torch.bfloat16)
++        local_weight = torch.empty(local_rows, self.embedding_dim, device="cpu", dtype=self.weight.dtype)
+         if self._initialize_weight:
+             generator = torch.Generator(device="cpu")
+             generator.manual_seed((torch.initial_seed() + 10007 * self.layer_id + self.row_start) % 2**64)
+--- a/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
++++ b/fsdp_turbo/distributed/fine_grained_fully_shard/param_group.py
+@@ -125,7 +125,7 @@
+                         target.data.copy_(src, non_blocking=True)
+                         continue
+                 with torch.no_grad():
+-                    unsharded_param = src.to(self.device, non_blocking=True)
++                    unsharded_param = src.to(self.device, dtype=fsdp_param.param_dtype or src.dtype, non_blocking=True)
+                 if fsdp_param.is_dtensor:
+                     unsharded_param = _from_local_no_grad(unsharded_param, fsdp_param._tp_spec)
+                 fsdp_param._unsharded_param = unsharded_param
