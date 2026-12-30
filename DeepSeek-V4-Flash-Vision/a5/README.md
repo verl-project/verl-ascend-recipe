@@ -54,12 +54,12 @@ vLLM-Ascend #26717 固定到 e364d877，取 vl_model.py、attention/utils.py、m
 
 ### 从干净源码回放
 
-[REQUIRED_VERL.txt](REQUIRED_VERL.txt) 只指定 veRL 基础版本。请用 [回放脚本](replay_source_patches.py) 将源码检出到新目录，自动应用 3 个上游单提交和 #9285 的 7 个提交合并差异，从 #7483 仅应用 single_turn_agent_loop.py，从 #26717 取四个文件的净差异，从 #26205 仅取 vision.py，直接检出 2 个 MR，在 !315 上回移 !299 的模型和 Provider，应用 3 份源码补丁。无需手动重复应用。
+[REQUIRED_VERL.txt](REQUIRED_VERL.txt) 只指定 veRL 基础版本。请用 [回放脚本](replay_source_patches.py) 将源码检出到新目录。脚本按锁文件应用上游变更和 3 份本地补丁，校验全部 10 个仓的 Git tree。
 
 ```bash
 # 离线检查清单、文件集合与摘要
 python3 replay_source_patches.py
-# 联网拉取源码、顺序应用 3 个上游单提交和 #9285 的 7 个提交合并差异，从 #7483 仅应用 single_turn_agent_loop.py，从 #26717 取四个文件的净差异，从 #26205 仅取 vision.py，直接检出 2 个 MR，在 !315 上回移 !299 的模型和 Provider，应用 3 份源码补丁并验证 10 个 Git tree
+# 联网回放并验证源码
 python3 replay_source_patches.py --output "$PWD/sources"
 export VERL_DIR="$PWD/sources/verl"
 bridge="$PWD/sources/MindSpeed-Bridge"
@@ -192,27 +192,16 @@ export RAY_NODE_IPS=192.0.2.10,192.0.2.11,192.0.2.12,192.0.2.13
 export EXTENSIONS_DIR=/shared/dsv4/extensions/run-01
 export OUTPUT_ROOT=/shared/dsv4/runs/run-01
 
-python launch_dsv4_vision_a5_grpo.py --dry-run
-python launch_dsv4_vision_a5_grpo.py --check-config
-python launch_dsv4_vision_a5_grpo.py --launch
+bash launch_dsv4_vision_a5_grpo.sh --dry-run
+bash launch_dsv4_vision_a5_grpo.sh --check-config
+bash launch_dsv4_vision_a5_grpo.sh --launch
 ```
 
-[启动脚本](launch_dsv4_vision_a5_grpo.py) 内含训练、Rollout 和通信参数。可用 `--example` 查看示例。
+[启动脚本](launch_dsv4_vision_a5_grpo.sh) 内含训练、Rollout 和通信参数。可用 `--example` 查看示例。
 
 ## 验证
 
-当前配方包含 [veRL #9513](https://github.com/verl-project/verl/pull/9513) 的计数修复，排除不从 checkpoint 加载的专家路由缓冲区 `expert_ids_per_ep_rank`。该修复已完成单机 8 卡 3 步对照，完整权重四机验证仍待完成。!457 相对 Bridge 子模块基线多 145 个提交，覆盖 522 个文件。回放会核对子模块基线，实际构建使用 upstream_mr.commit 锁定的完整源码。
-
-### 历史单机 CountBenchQA（2026-12-26，veRL cc4a859f）
-
-veRL 补丁 +165/-30，vLLM-Ascend 补丁 +170/-36。两轮使用 8 张 A5、TP1/PP1/EP8、BF16、batch 8，均完成 10 步，训练退出码为 0。精度指标取 10 步平均，性能取第 2–10 步平均。
-
-| 单机版本 | Pearson | 概率绝对差 | 对数概率绝对差 | 秒/步 | tokens/s/卡 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 原推理版本，veRL +161 | 0.99983260 | 0.00298285 | 0.02549554 | 157.06 | 38.81 |
-| 新推理版本，Ascend +170 | 0.99985083 | 0.00287300 | 0.02449737 | 127.29 | 47.65 |
-
-新版本使用前缀缓存、单机专家映射和训练侧 Bridge 覆盖。单机专用适配已移除。该结果不覆盖当前四机完整权重配置、checkpoint 保存和续训。
+当前配方包含 [veRL #9513](https://github.com/verl-project/verl/pull/9513) 的计数修复，排除不从 checkpoint 加载的专家路由缓冲区 `expert_ids_per_ep_rank`。该修复已完成单机 8 卡 3 步对照，完整权重四机验证仍待完成。
 
 ### 四机完整 BF16 实测记录（Geo3K，full03）
 
@@ -246,92 +235,3 @@ veRL 补丁 +165/-30，vLLM-Ascend 补丁 +170/-36。两轮使用 8 张 A5、TP1
 | 第 81–100 步 | 187.30 s | 857.17 | 26.79 |
 
 四机吞吐按累计 `perf/total_num_tokens` 除以累计 `timing_s/step` 计算，每卡值再除以 32。首步耗时 1220.76 秒。单独评测共 1054.65 秒，未计入训练步耗时。本轮未验证 checkpoint 保存与恢复。
-
-## 补丁维护
-
-部署现有版本只需按第 1–3 节操作。以下命令用于维护 [源码锁](source-lock-post7.json) 和 [补丁目录](../patch/)。每个仓库按数组顺序应用补丁，路径相对补丁目录。跨仓库改动分别导出。Bridge 子仓库需在对应的 `3rdparty/<仓库名>` 内执行 Git 命令。
-
-<details>
-<summary>展开查看追加、合并与版本升级命令</summary>
-
-### 追加增量补丁
-
-以 vLLM-Ascend 为例。在同一个 Bash 会话中分段执行。指定新的回放目录和未占用的补丁文件名。
-
-```bash
-set -euo pipefail
-export REPO=vllm-ascend
-export EXTRA=vllm-ascend-followup.patch
-export SRC="$PWD/sources-edit/$REPO"
-python3 replay_source_patches.py --output "$PWD/sources-edit"
-BEFORE=$(git -C "$SRC" write-tree)
-export BEFORE
-git -C "$SRC" diff --exit-code
-```
-
-回放使用 `git apply --index`，原补丁已在暂存区。此时 HEAD 仍是上游基础提交。先记录上面的树，再编辑源码。下方用一个文件演示，按实际改动替换路径，新增文件也要明确加入暂存区。
-
-```bash
-git -C "$SRC" add -- vllm_ascend/attention/dsa_v1.py
-git -C "$SRC" diff --exit-code
-git -C "$SRC" diff --cached --check "$BEFORE"
-git -C "$SRC" diff --cached --stat "$BEFORE"
-AFTER=$(git -C "$SRC" write-tree)
-export AFTER
-test -n "$AFTER" && test -n "$BEFORE"
-test "$AFTER" != "$BEFORE"
-test ! -e "../patch/$EXTRA"
-git -C "$SRC" diff --cached --binary --full-index --no-ext-diff --no-textconv "$BEFORE" > "../patch/$EXTRA"
-```
-
-以 `BEFORE` 为基准可排除原补丁。用下面的命令将新文件追加到对应数组末尾，更新摘要和最终树。摘要按数组顺序对所有补丁原始字节直接拼接后计算，文件之间不加分隔符。
-
-```bash
-python3 - <<'PY'
-import hashlib, json, os
-from pathlib import Path
-
-lock = Path('source-lock-post7.json')
-data = json.loads(lock.read_text(encoding='utf-8'))
-pin = data['sources'][os.environ['REPO']]
-assert pin['expected_candidate_tree'] == os.environ['BEFORE']
-series = pin.setdefault('candidate_patch_series', [])
-extra = os.environ['EXTRA']
-assert extra not in series and Path(extra).name == extra and extra.endswith('.patch')
-series.append(extra)
-payload = b''.join((Path('../patch') / name).read_bytes() for name in series)
-pin['candidate_patch_series_sha256'] = hashlib.sha256(payload).hexdigest()
-pin['expected_candidate_tree'] = os.environ['AFTER']
-data['runtime_validated'] = False
-lock.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-PY
-python3 replay_source_patches.py
-python3 replay_source_patches.py --output "$PWD/sources-verify"
-```
-
-离线模式检查文件集合、摘要和提交格式。指定新的输出目录才会按 commit 拉取仓库，逐份执行 `git apply --index --check`、`git apply --index`，逐仓比较 `git write-tree`。核对目标仓库打印的树等于 `AFTER`。验证失败时先排查基线、补丁顺序、漏加文件或换行符。不要仅改预期树来消除报错。
-
-### 合并补丁或升级版本
-
-如果希望维持每仓一份补丁，在上面完成暂存后改用以下命令生成完整替换版本。选择追加和替换中的一种。
-
-```bash
-git -C "$SRC" diff --cached --binary --full-index --no-ext-diff --no-textconv HEAD > "$PWD/replacement.patch"
-git -C "$SRC" write-tree
-sha256sum "$PWD/replacement.patch"
-```
-
-先核实 HEAD 等于目标基础提交，再以该文件替换原仓库补丁。将该仓库的数组改为只列完整补丁，去掉已合并的旧增量文件。用命令输出更新预期树和 SHA-256，重新执行两种校验。使用新基线时，在新提交上重建和审查差异，已经由上游提供的改动无需保留。
-
-- 升级 veRL 时同步修改 [REQUIRED_VERL.txt](REQUIRED_VERL.txt) 的 COMMIT 与 PIP_INSTALL、锁文件和版本表。
-- 升级训练子仓库时核对 MindSpeed-Bridge 对应 gitlink 和子仓库 commit，检查训练端导出及推理端重载。
-- 升级 vLLM 或 vLLM-Ascend 时共同核对接口、主机扩展、A5 OPP 和依赖版本。重新构建受影响的 wheel 和原生产物，并按第 1 节 检查每台机器的实际导入路径。
-- 提交补丁和锁文件时同步更新版本表、补丁数量与验收范围。回放成功后还需重新执行适用的 CPU 检查和设备验收。
-
-### 更新 Processor
-
-构建前核对 processor.base_asset_sha256，构建后核对 processor.processor_source_sha256，并验证相邻多图的展开和折叠。
-
-
-
-</details>
