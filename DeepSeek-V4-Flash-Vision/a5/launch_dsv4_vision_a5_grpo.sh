@@ -1,34 +1,15 @@
 #!/usr/bin/env bash
-# Four-node A5 GRPO. Only --launch starts training.
 set -euo pipefail
 
-if [[ $# != 1 || ! $1 =~ ^--(example|dry-run|check-config|launch)$ ]]; then
-    echo "Usage: $0 --example | --dry-run | --check-config | --launch" >&2
-    exit 2
-fi
-mode=$1
-inputs=(MODEL_PATH TRAIN_FILE VAL_FILE OUTPUT_ROOT EXTENSIONS_DIR HC_POST_LIBRARY
-        LEGACY_PYTHONPATH RAY_ADDRESS COMM_IFACE VERL_DIR)
-if [[ $mode == --example ]]; then
-    for name in "${inputs[@]}"; do export "$name=/legacy/${name,,}"; done
-    RAY_ADDRESS=192.0.2.10:26950
-    COMM_IFACE=eth0
-    TRAINING_STEPS=100
-    RUN_TOKEN=example-run
-else
-    for name in "${inputs[@]}"; do
-        [[ -n ${!name:-} ]] || { echo "Missing $name" >&2; exit 2; }
-    done
-    TRAINING_STEPS=${TRAINING_STEPS-100}
-    [[ $TRAINING_STEPS =~ ^[1-9][0-9]*$ ]] || { echo "Invalid TRAINING_STEPS" >&2; exit 2; }
-    OUTPUT_ROOT=$(realpath -m -- "$OUTPUT_ROOT")
-    RUN_TOKEN=$(python -c 'import uuid; print(uuid.uuid4())')
-fi
-if [[ $mode == --check-config ]]; then
-    scratch=$(mktemp -d /tmp/dsv4-config.XXXXXXXX)
-    trap 'rm -rf -- "$scratch"' EXIT
-    OUTPUT_ROOT=$scratch
-fi
+# Do not turn an obsolete --dry-run invocation into a training run.
+(( $# == 0 )) || { echo "Usage: bash $0" >&2; exit 2; }
+for name in MODEL_PATH TRAIN_FILE VAL_FILE OUTPUT_ROOT EXTENSIONS_DIR HC_POST_LIBRARY \
+            LEGACY_PYTHONPATH RAY_ADDRESS COMM_IFACE VERL_DIR; do
+    [[ -n ${!name:-} ]] || { echo "Missing $name" >&2; exit 2; }
+done
+TRAINING_STEPS=${TRAINING_STEPS:-100}
+OUTPUT_ROOT=$(realpath -m -- "$OUTPUT_ROOT")
+RUN_TOKEN=$(python -c 'import uuid; print(uuid.uuid4())')
 
 unset DSV4_XFER_SENDER_EXPERT_FILTER DSV4_FIXED_TILE_GEMM DSV4_MHC_PRE_BLOCK \
     DSV4_ALIGN_COMPRESSOR DSV4_COMPRESSOR_PER_REQUEST DSV4_COMPRESSOR_CHUNK \
@@ -45,7 +26,6 @@ export ASCEND_PROCESS_LOG_PATH="$OUTPUT_ROOT/ascend-logs"
 args=(-m verl.trainer.main_ppo --config-path=config --config-name=ppo_megatron_trainer.yaml)
 string_arg() {
     local value=$2
-    [[ $value != *\\* ]] || { echo "Use Linux paths without backslashes for $1" >&2; exit 2; }
     args+=("$1=\"${value//\"/\\\"}\"")
 }
 worker() {
@@ -304,74 +284,6 @@ args+=(
 worker VLLM_USE_V2_MODEL_RUNNER "1"
 string_arg hydra.run.dir "${OUTPUT_ROOT}/hydra"
 
-if [[ $mode == --example || $mode == --dry-run ]]; then
-    python -c 'import json, sys; print(json.dumps([sys.executable, *sys.argv[1:]], indent=2))' "${args[@]}"
-    exit 0
-fi
-
-python - "$mode" <<'PY'
-import ipaddress
-import json
-import os
-import sys
-from importlib.metadata import version
-from pathlib import Path
-
-def check_files(values):
-    model = Path(values["MODEL_PATH"])
-    cfg = json.loads((model / "config.json").read_text())
-    if (cfg.get("num_hidden_layers"), cfg.get("n_routed_experts")) != (43, 256):
-        raise ValueError("Expected the complete 43-layer, 256-expert BF16 checkpoint")
-    index = json.loads((model / "model.safetensors.index.json").read_text())
-    shards = set(index["weight_map"].values())
-    if len(shards) != 48 or not all((model / shard).is_file() for shard in shards):
-        raise ValueError("Expected all 48 checkpoint shards")
-    for path in [Path(values[key]) for key in ("TRAIN_FILE", "VAL_FILE", "HC_POST_LIBRARY")] + [
-        model / "processor_config.json",
-        Path(values["VERL_DIR"]) / "verl/trainer/main_ppo.py",
-    ]:
-        if not path.is_file():
-            raise ValueError(f"Missing file: {path}")
-    if not Path(values["EXTENSIONS_DIR"]).is_dir():
-        raise ValueError("EXTENSIONS_DIR must be a dedicated copy of the legacy extension cache")
-
-
-def check_cluster(address):
-    import ray
-
-    head, port = address.rsplit(":", 1)
-    head = str(ipaddress.IPv4Address(head))
-    if not 1 <= int(port) <= 65535:
-        raise ValueError("Invalid Ray head port")
-    nodes = [str(ipaddress.IPv4Address(ip.strip())) for ip in os.environ["RAY_NODE_IPS"].split(",")]
-    if len(nodes) != 4 or len(set(nodes)) != 4 or head not in nodes:
-        raise ValueError("RAY_NODE_IPS must contain the four distinct Ray addresses, including the head")
-    try:
-        ray.init(address=address, log_to_driver=False)
-        resources = {
-            node["NodeManagerAddress"]: node["Resources"].get("NPU", 0) for node in ray.nodes() if node["Alive"]
-        }
-        if resources != dict.fromkeys(nodes, 8):
-            raise ValueError(f"Expected exactly four Ray nodes with eight NPUs each, found {resources}")
-    finally:
-        ray.shutdown()
-
-
-check_files(os.environ)
-if version("torch-npu") != "2.10.0.post7":
-    sys.exit("Expected torch-npu 2.10.0.post7")
-if sys.argv[1] == "--launch":
-    check_cluster(os.environ["RAY_ADDRESS"])
-PY
-
-if [[ $mode == --launch ]]; then
-    mkdir -p -- "$(dirname -- "$OUTPUT_ROOT")"
-    mkdir -- "$OUTPUT_ROOT"
-fi
 mkdir -p -- "$OUTPUT_ROOT"/{rollout-text,checkpoints,runtime/config-locks,runtime/hf,cache,ray-data,triton,ascend-logs}
 cd -- "$VERL_DIR"
-if [[ $mode == --check-config ]]; then
-    python "${args[@]}" --cfg job
-else
-    exec python "${args[@]}" >"$OUTPUT_ROOT/console.log" 2>&1
-fi
+exec python "${args[@]}" >>"$OUTPUT_ROOT/console.log" 2>&1

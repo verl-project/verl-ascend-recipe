@@ -103,7 +103,7 @@ PY
 
 图片展开沿用锁定版 vLLM 的 mm_preprocess.py。图片角色使用词表内 ID 129257 至 129261。请勿直接传入参考实现的 vocab_size + type（129280 至 129284），该格式不在本配方的输入范围内。
 
-按[公开输入准备包](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1)内的说明构建 Processor 和 BF16 权重。从解压后的准备包运行 `python check_checkpoint.py /path/to/bf16-model`。转换器会删除配对的 .scale 张量。推理使用上游加载器，未转换的量化权重、混有 .weight_scale 的目录均不适用。启动器只检查模型配置和分片完整性，不能代替权重检查。 Processor 必须使用准备包生成的完整目录，包含 `processor_config.json` 的 `auto_map` 和配套源码；加载统一使用 `AutoProcessor.from_pretrained()`。
+按[公开输入准备包](https://github.com/RiceOnlyPig/verl-ascend-recipe/releases/tag/c05-post4-draft-inputs-v1)内的说明构建 Processor 和 BF16 权重。从解压后的准备包运行 `python check_checkpoint.py /path/to/bf16-model`。转换器会删除配对的 .scale 张量。推理使用上游加载器，未转换的量化权重、混有 .weight_scale 的目录均不适用。Processor 必须使用准备包生成的完整目录，包含 `processor_config.json` 的 `auto_map` 和配套源码；加载统一使用 `AutoProcessor.from_pretrained()`。
 
 使用校验过的原始输入包直接构建 Processor。
 
@@ -167,7 +167,7 @@ PY
 
 ## 3. 启动四机任务
 
-在 head 节点设置完下方变量后运行 `--dry-run` 核对参数。下方 `--check-config` 检查文件、torch-npu 和 Hydra 配置，未执行模型前向。仅在检查通过且节点就绪后执行 `--launch`。训练日志位于 `$OUTPUT_ROOT/console.log`。
+[启动脚本](launch_dsv4_vision_a5_grpo.sh) 只检查必需环境变量是否已设置，随后直接启动训练。日志追加到 `$OUTPUT_ROOT/console.log`。
 
 四个节点使用同一运行环境、源码和共享输入路径，各有八张可见 A5 卡。以下为示例地址。每个 worker 的 `NODE_IP` 填自己的地址，`COMM_IFACE` 填四节点共用的通信网卡名。
 
@@ -188,16 +188,11 @@ ray start --address="$RAY_HEAD_IP:$RAY_PORT" --node-ip-address="$NODE_IP" --reso
 ```bash
 export COMM_IFACE=eth0
 export RAY_ADDRESS="$RAY_HEAD_IP:$RAY_PORT"
-export RAY_NODE_IPS=192.0.2.10,192.0.2.11,192.0.2.12,192.0.2.13
 export EXTENSIONS_DIR=/shared/dsv4/extensions/run-01
 export OUTPUT_ROOT=/shared/dsv4/runs/run-01
 
-bash launch_dsv4_vision_a5_grpo.sh --dry-run
-bash launch_dsv4_vision_a5_grpo.sh --check-config
-bash launch_dsv4_vision_a5_grpo.sh --launch
+bash launch_dsv4_vision_a5_grpo.sh
 ```
-
-[启动脚本](launch_dsv4_vision_a5_grpo.sh) 内含训练、Rollout 和通信参数。可用 `--example` 查看示例。
 
 ## 验证
 
