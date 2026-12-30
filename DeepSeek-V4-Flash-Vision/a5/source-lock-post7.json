@@ -1,6 +1,6 @@
 {
   "status": "four_node_full_weights_pending",
-  "recipe_runtime": "thd_r3_bs32_pp4_tp1",
+  "recipe_runtime": "thd_r3_bs32_pp2_tp1",
   "sources": {
     "verl": {
       "repository": "https://github.com/verl-project/verl.git",

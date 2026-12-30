@@ -8,7 +8,7 @@
 
 ## 1. 准备源码和运行环境
 
-候选版本固定 veRL e7dff250，使用原版 Processor，Megatron-Bridge fcbb6031 仅保留 Qwen3-ASR 修复，Megatron-LM ba7b5ebc 仅保留 NVRX 修复。Ray worker 的 PYTHONPATH 需包含实际 HF_MODULES_CACHE 目录。历史验收数据不代表 V7.3。
+候选版本固定 veRL e7dff250，使用原版 Processor，Megatron-Bridge fcbb6031 仅保留 Qwen3-ASR 修复，Megatron-LM ba7b5ebc 仅保留 NVRX 修复。Ray worker 的 PYTHONPATH 需包含实际 HF_MODULES_CACHE 目录。四机实测范围见[验证](#验证)。
 
 ### 训练和推理版本
 
@@ -16,7 +16,7 @@
 | --- | --- |
 | 系统 | Linux AArch64，Python 3.12，CANN 9.2.1，PyTorch 2.10.0，torch-npu 2.10.0.post7 |
 | Transformers | 5.19.0，与 vLLM-Ascend 一致。Bridge 使用下述配方覆盖，待 A5 验收 |
-| 训练与参考模型 | veRL + Megatron-LM，use_mbridge=True，TP1 / PP4 / CP1 / EP8 / ETP1 |
+| 训练与参考模型 | veRL + Megatron-LM，use_mbridge=True，TP1 / PP2 / CP1 / EP16 / ETP1 |
 | 推理 | vLLM + vLLM-Ascend，Worker V2，TP1 / DP32 / EP32。R3 的 AuxOutput Connector 需要开启前缀缓存 |
 
 下表按[源码锁](source-lock-post7.json)列出全部 10 个仓库。提交短码用于阅读，回放使用完整 commit。MindSpeed-Bridge 的基线为 `26.3.0_v0.5.0`，其余 6 个训练依赖位于该仓库的 `3rdparty/` 下。锁中的 `patch_prs` 记录来源，回放脚本在子模块基线上依次应用 upstream_commits 指定的上游提交（含测试），再应用剩余本地补丁，核对最终 Git 树。无需手工 cherry-pick。
@@ -201,7 +201,7 @@ python launch_dsv4_vision_a5_grpo.py --launch
 
 ## 验证
 
-下方训练数据来自原配方。veRL #9168、#9620、两个 Megatron 修复及 TransformerEngineNPU !457 的组合尚未完成 A5 训练验收。!457 相对 Bridge 子模块基线多 145 个提交，覆盖 522 个文件。回放会核对子模块基线，实际构建使用 upstream_mr.commit 锁定的完整源码。
+当前配方包含 [veRL #9513](https://github.com/verl-project/verl/pull/9513) 的计数修复，排除不从 checkpoint 加载的专家路由缓冲区 `expert_ids_per_ep_rank`。该修复已完成单机 8 卡 3 步对照，完整权重四机验证仍待完成。!457 相对 Bridge 子模块基线多 145 个提交，覆盖 522 个文件。回放会核对子模块基线，实际构建使用 upstream_mr.commit 锁定的完整源码。
 
 ### 历史单机 CountBenchQA（2026-12-26，veRL cc4a859f）
 
@@ -212,30 +212,40 @@ veRL 补丁 +165/-30，vLLM-Ascend 补丁 +170/-36。两轮使用 8 张 A5、TP1
 | 原推理版本，veRL +161 | 0.99983260 | 0.00298285 | 0.02549554 | 157.06 | 38.81 |
 | 新推理版本，Ascend +170 | 0.99985083 | 0.00287300 | 0.02449737 | 127.29 | 47.65 |
 
-新版本使用前缀缓存、单机专家映射和训练侧 Bridge 覆盖。单机专用适配已移除。该结果不覆盖完整权重 PP4、checkpoint 保存和续训。
+新版本使用前缀缓存、单机专家映射和训练侧 Bridge 覆盖。单机专用适配已移除。该结果不覆盖当前四机完整权重配置、checkpoint 保存和续训。
 
-### 历史 post7 完整权重验收（旧推理版本）
+### 四机完整 BF16 实测记录（Geo3K，full03）
+
+`full03` 基于 `ee91294` 和当时的运行时覆盖，使用历史专家布局恢复路径，主进程退出码为 0。下表记录该次实验的启动参数。当前启动器已同步这些训练和推理参数，未引入历史源码覆盖。该次运行早于 #9513 计数修复，不能用于判断该修复在四机上的效果。
+
+| 项目 | 实测配置 |
+| --- | --- |
+| 规模与数据 | 4 × 8 A5，完整 BF16，Geo3K，默认奖励，GRPO，BS32，每题 8 条，输入上限 1024，输出上限 512 |
+| Actor / Ref | TP1、PP2、CP1、EP16、ETP1，THD，Actor 开启 R3，MTP 关闭 |
+| 动态分批 | Actor、Ref、旧策略 logp 均开启，每卡 token 上限分别为 1536、3072、1536，配置的 microbatch 分别为 1、1、2 |
+| 推理 | V2，TP1、DP32、EP32，显存比例 0.50，最大并发 8，token 预算 4096，前缀缓存开启，分块预填充关闭 |
+| 图与采样 | `FULL_DECODE_ONLY`，捕获 1、2、4、8，temperature 1.0，top_p 1.0，top_k −1 |
+| 训练计划 | 学习率 1e-6，mini-batch 32，4 epochs，最多 100 步，每 10 步评测，关闭 checkpoint 保存 |
 
 ![四机完整 BF16 权重 100 步训练趋势](training-100steps.png)
 
-[逐步数据](training-100steps.csv)来自旧版 Geo3K 四机 32 卡运行，含当时的 IPC 和缓存保护。每 10 步评测一次。图中深色曲线为后向 5 步均值。
+[逐步数据](training-100steps.csv)含 100 条训练记录和 10 次测试结果。未评测的步数留空。图中深线为最近 5 步均值，测试准确率按实际评测点连线。
 
-| 指标 | 结果 |
-| --- | ---: |
-| 完成步数 / 主进程退出码 | 100 / 0 |
-| Step 100 reward | 0.678516 |
-| Step 100 测试集准确率 | 67.6872% |
-| Step 100 Pearson | 0.998528 |
-| Step 100 log_ppl_diff mean | 0.00069144 |
-| 100 步最低 Pearson | 0.998518 |
-| 100 步内最大的逐步 log_ppl_diff mean | 0.00129035 |
-| 最后 20 步平均 step 时间 | 231.27 s |
-| 最后 20 步全机 / 每卡吞吐 | 592.55 / 18.52 tokens/s |
-| 全程训练 step 全机 / 每卡吞吐 | 566.42 / 17.70 tokens/s |
+| 指标 | 第 100 步 | 100 步均值 |
+| --- | ---: | ---: |
+| 训练 reward | 0.703125 | 0.556348 |
+| 训推 Pearson | 0.998885 | 0.998923 |
+| log_ppl_diff mean | 0.00077784 | 0.00083808 |
 
-吞吐定义为累计 `perf/total_num_tokens` 除以累计 `timing_s/step`，每卡值再除以 32；不含单独评测时间，不是纯生成吞吐或 MFU。
-每一步均满足 Pearson ≥ 0.99、log_ppl_diff mean ≤ 0.01。平均 step 尚未达到 200 秒目标。
-最终评测后有 DataLoader worker 清理警告，主进程正常退出；本轮没有验证 checkpoint 保存与恢复。
+第 100 步 Geo3K 测试准确率为 **67.2379%**。全程最低 Pearson 为 0.998555，100 步均满足 Pearson > 0.995 且 log_ppl_diff mean ≤ 0.01。
+
+| 统计区间 | 平均训练步耗时 | 四机合计 tokens/s | 每卡 tokens/s |
+| --- | ---: | ---: | ---: |
+| 第 1–100 步 | 201.48 s | 781.57 | 24.42 |
+| 第 2–100 步 | 191.18 s | 822.28 | 25.70 |
+| 第 81–100 步 | 187.30 s | 857.17 | 26.79 |
+
+四机吞吐按累计 `perf/total_num_tokens` 除以累计 `timing_s/step` 计算，每卡值再除以 32。首步耗时 1220.76 秒。单独评测共 1054.65 秒，未计入训练步耗时。本轮未验证 checkpoint 保存与恢复。
 
 ## 补丁维护
 
