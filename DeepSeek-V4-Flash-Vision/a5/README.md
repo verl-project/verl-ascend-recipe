@@ -67,11 +67,23 @@ third_party="$bridge/3rdparty"
 export LEGACY_PYTHONPATH="$VERL_DIR:$bridge:$third_party/Megatron-LM:$third_party/Megatron-Bridge/src:$third_party/MindSpeed:$third_party/MegatronAdaptor:$third_party/TransformerEngineNPU"
 ```
 
-在独立的 A5 构建环境里，从本目录使用 [a5-overrides.txt](a5-overrides.txt) 统一安装版本。MindSpeed-Bridge 的 requirements.txt 声明 5.3.0，Megatron-Bridge 的 pyproject.toml 声明 >=5.8.1,<5.9.0。这里保留上游源码，通过 uv 显式覆盖这些约束。其他包若也使用 uv 安装，请传入相同的覆盖文件，避免 veRL 的项目级配置改写版本。请先检查解析计划是否更换 torch 或 torch-npu。
+MindSpeed-Bridge 要求 Transformers 5.3.0，Megatron-Bridge 要求 `>=5.8.1,<5.9.0`。在独立的 A5 构建环境中用 uv 统一覆盖版本。先检查预览结果，确认不会替换 torch 或 torch-npu 后再执行安装。
 
 ```bash
-uv --no-config pip install --dry-run --overrides a5-overrides.txt -r "$bridge/requirements.txt"
-uv --no-config pip install --overrides a5-overrides.txt -r "$bridge/requirements.txt"
+overrides=$(mktemp)
+cat > "$overrides" <<'EOF'
+transformers[kernels]==5.19.0
+tokenizers==0.23.3
+huggingface-hub==1.33.0
+EOF
+uv --no-config pip install --dry-run --overrides "$overrides" -r "$bridge/requirements.txt"
+```
+
+在同一个 Bash 会话中执行安装。用 uv 安装其他相关依赖时也传入 `--overrides "$overrides"`，全部安装完后删除临时文件。
+
+```bash
+uv --no-config pip install --overrides "$overrides" -r "$bridge/requirements.txt"
+rm -f -- "$overrides"
 ```
 
 ARM64、Python 3.12、torch 2.10.0 的纯 wheel 解析在 manylinux 2.39 上通过。manylinux 2.28 缺少适配的 nvidia-resiliency-ext wheel，须先确认目标镜像已有兼容依赖或可用构建产物。该检查只覆盖 Bridge requirements.txt，不代表整套 A5 环境可安装。
@@ -213,7 +225,7 @@ bash launch_dsv4_vision_a5_grpo.sh
 
 ![四机完整 BF16 权重 100 步训练趋势](training-100steps.png)
 
-[逐步数据](training-100steps.csv)含 100 条训练记录和 10 次测试结果。未评测的步数留空。图中深线为最近 5 步均值，测试准确率按实际评测点连线。
+全程训练 100 步，每 10 步评测一次。图中深线为最近 5 步均值，测试准确率按实际评测点连线。
 
 | 指标 | 第 100 步 | 100 步均值 |
 | --- | ---: | ---: |
