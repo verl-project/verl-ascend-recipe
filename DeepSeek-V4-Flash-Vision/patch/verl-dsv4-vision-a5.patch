@@ -102,3 +102,26 @@ index dc7a3f81e3bcc8f76f82e11aa1b226735ef125fa..c2c9d8f4d904b6e0550210746c90611b
 +
 +        return logprobs_from_logits_naive(logits.float(), labels)
      return -tensor_parallel.vocab_parallel_cross_entropy(vocab_parallel_logits=logits, target=labels)
+diff --git a/verl/workers/rollout/vllm/patch/npu_patch.py b/verl/workers/rollout/vllm/patch/npu_patch.py
+index 96450fb03a2b25eab6b072c77c9aefcc498afef7..d015e6ba548cb67bc651e90948795b28ac29b3aa 100644
+--- a/verl/workers/rollout/vllm/patch/npu_patch.py
++++ b/verl/workers/rollout/vllm/patch/npu_patch.py
+@@ -346,6 +346,18 @@ def _prepare_quantized_reload(models, patches):
+ @contextmanager
+ def ascend_weight_reload(runner, models, reload_context):
+     """Adapt Ascend quantization around the native vLLM reload lifecycle."""
++    # veRL #9513: this non-persistent routing buffer has no checkpoint shard.
++    try:
++        from vllm.model_executor.model_loader.reload import meta as reload_meta
++    except ImportError:
++        reload_meta = None
++
++    if reload_meta is not None:
++        for attr in ("SKIP_LOAD_TENSORS", "SKIP_TENSORS"):
++            skip_set = getattr(reload_meta, attr, None)
++            if isinstance(skip_set, set):
++                skip_set.add("expert_ids_per_ep_rank")
++
+     with ExitStack() as patches:
+         direct_mxfp4 = _prepare_quantized_reload(models, patches) if runner.vllm_config.quant_config is not None else ()
+         with reload_context as copy_views:

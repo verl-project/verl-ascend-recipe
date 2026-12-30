@@ -5,11 +5,11 @@
     "verl": {
       "repository": "https://github.com/verl-project/verl.git",
       "commit": "e7dff25022de99cd5bf71dbb843373a5bf826539",
-      "expected_candidate_tree": "ef49e39184953339eaeaef1eb05611c9b2c277a2",
+      "expected_candidate_tree": "db5b9678ad72f0124b274038cb91d110c436b297",
       "candidate_patch_series": [
         "verl-dsv4-vision-a5.patch"
       ],
-      "candidate_patch_series_sha256": "43bb19706d8307977f053bdda817603dbdb24c37277acc3736e28c3ceeb50d85",
+      "candidate_patch_series_sha256": "65f1014fded9bf7f7facda699a881601b2ba333862dceea9af8b46851651ea8f",
       "upstream_commits": [
         {
           "pr": 9620,
