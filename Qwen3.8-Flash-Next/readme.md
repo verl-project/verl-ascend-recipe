@@ -97,6 +97,20 @@ bash "$RECIPE_DIR/examples/run_qwen3_8_flash_next_veomni.sh"
 - `qsa_attention_implementation=torch_npu`：使用 VeOmni 的 NPU QSA 实现。
 - 示例启用 R3 router replay，需要训练和 rollout 两端都有对应实现。
 
+## 可选：验证冻结 QSA 索引的批量选块
+
+[qsa_prefix_bench.py](examples/qsa_prefix_bench.py) 用相同的合成查询和压缩键，比较逐行和批量两种选块方式。只需 PyTorch；上卡时另需匹配的 torch_npu。在本目录执行：
+
+```bash
+python -m pytest -q examples/test_qsa_prefix_bench.py
+python examples/qsa_prefix_bench.py --device cpu --tokens 512
+python examples/qsa_prefix_bench.py --device npu --tokens 12822 --topk 512 --chunk-rows 64
+```
+
+每行只对因果前缀中的完整块打分。批量实现复用同一批中最长的键前缀，屏蔽每行不可见的块。第 k 和 k+1 名分数接近时，按该行的实际可见长度重算。脚本在预热后同步计时，并逐行比较块集合；集合不一致时直接报错。回退阈值是启发式的，不能替代逐行校验。
+
+只适用于无填充、无缓存、单序列、单 KV 头的冻结索引器。返回的块编号以 `-1` 补齐；构造注意力掩码时，调用方还须保留末尾不足一块的可见 token。此脚本不修改 VeOmni 的训练后端，耗时不包括投影、池化、注意力和反向传播。用真实轨迹替换合成输入时，还需比较完整掩码、动作概率、损失及参数梯度。
+
 ## 训练效果与验证范围
 
 源 PR 报告：在 4 台 Ascend 910C 上训练 Geo3K，reward 上升，`rollout_probs_diff_mean < 0.01`。曲线见 [源 PR](https://github.com/verl-project/verl/pull/8583)。
