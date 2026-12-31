@@ -1,0 +1,6 @@
+UPSTREAM=https://github.com/verl-project/verl.git
+MODE=pinned_commit
+COMMIT=23af6a7a2e8d6efeeb2adbe5d1689c7a24f503a3
+PIP_INSTALL=pip install verl@git+https://github.com/verl-project/verl.git@23af6a7a2e8d6efeeb2adbe5d1689c7a24f503a3
+INTEGRATION_BASE=hunyuan4-preview-ascend:deps-v19
+PATCH_PREIMAGES=baseline.sha256
